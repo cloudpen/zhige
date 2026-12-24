@@ -35,7 +35,7 @@ final class MainWindowContentView: NSView {
     }
 }
 
-final class MainWindowController: NSWindowController, CanvasViewDelegate, SidebarDelegate, NSTextFieldDelegate, NSSearchFieldDelegate {
+final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasViewDelegate, SidebarDelegate, NSTextFieldDelegate, NSSearchFieldDelegate {
     private var collection: WorkspaceCollection
     private let canvas: CanvasView
     private let sidebar = SidebarView(colors: Formatters.colorForTheme(.dark))
@@ -68,6 +68,7 @@ final class MainWindowController: NSWindowController, CanvasViewDelegate, Sideba
     private let searchTableView = SearchPanelTableView()
     private var searchHits: [FileSearchHit] = []
     private var searchDebounce: Timer?
+    private var persistDebounce: Timer?
     private var searchScope: FileSearchScope = .openCards
     private var includeSearchContent = false
     private let shortcutOverlay = NSView()
@@ -95,9 +96,17 @@ final class MainWindowController: NSWindowController, CanvasViewDelegate, Sideba
         window.minSize = NSSize(width: 980, height: 600)
         window.isMovableByWindowBackground = false
         super.init(window: window)
+        window.delegate = self
         canvas.delegate = self
         sidebar.delegate = self
-        canvas.onDirty = { [weak self] in self?.persist() }
+        canvas.onDirty = { [weak self] in
+            guard let self = self else { return }
+            self.persistDebounce?.invalidate()
+            self.persistDebounce = Timer.scheduledTimer(withTimeInterval: 0.20, repeats: false) { [weak self] _ in
+                self?.persistDebounce = nil
+                self?.persist()
+            }
+        }
         setupUI()
         setupMenus()
         setupShortcutMonitor()
@@ -124,9 +133,16 @@ final class MainWindowController: NSWindowController, CanvasViewDelegate, Sideba
     }
 
     deinit {
+        persistDebounce?.invalidate()
         if let monitor = controlMonitor { NSEvent.removeMonitor(monitor) }
         if let observer = appearanceObserver { DistributedNotificationCenter.default.removeObserver(observer) }
         for observer in volumeObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        persistDebounce?.invalidate()
+        persistDebounce = nil
+        persist()
     }
 
     private func persist() {
