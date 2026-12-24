@@ -10,6 +10,8 @@ protocol FileListViewDelegate: AnyObject {
     func fileListView(_ view: FileListView, didRequestSort field: SortField)
     func fileListView(_ view: FileListView, didChangeFilter kind: FileFilterKind, ext: String?)
     func fileListView(_ view: FileListView, didResizeColumns sizeWidth: CGFloat?, dateWidth: CGFloat?)
+    func fileListView(_ view: FileListView, didDropURLs urls: [URL], into directory: URL,
+                      from sourceNodeID: UUID?, copy: Bool)
 }
 
 struct FilterAction {
@@ -45,6 +47,9 @@ final class FileListRowView: NSTableRowView {
     var branchColor: NSColor?
     var rowIndex: Int = 0
     var isDarkTheme: Bool = false
+    var isDropTarget: Bool = false {
+        didSet { if oldValue != isDropTarget { needsDisplay = true } }
+    }
 
     override func drawSelection(in dirtyRect: NSRect) {
         guard let c = rowColors else { return }
@@ -72,6 +77,15 @@ final class FileListRowView: NSTableRowView {
         if let bc = branchColor {
             bc.withAlphaComponent(isDarkTheme ? 0.28 : 0.24).setFill()
             bounds.fill()
+        }
+        // 拖放指向此目录行时给出明确落点提示
+        if isDropTarget {
+            (branchColor ?? NSColor.controlAccentColor).withAlphaComponent(0.30).setFill()
+            bounds.fill()
+            (branchColor ?? NSColor.controlAccentColor).setStroke()
+            let border = NSBezierPath(rect: bounds.insetBy(dx: 0.75, dy: 0.75))
+            border.lineWidth = 1.5
+            border.stroke()
         }
     }
     override func draw(_ dirtyRect: NSRect) {
@@ -288,6 +302,11 @@ final class FileListHeaderView: NSView {
 
 final class FileListTableView: NSTableView {
     var onQuickLook: (() -> Void)?
+    var onCopy: (() -> Void)?
+    var onPaste: (() -> Void)?
+    var onDragEnd: (() -> Void)?
+    var validateDropHandler: ((NSDraggingInfo, Int) -> NSDragOperation)?
+    var acceptDropHandler: ((NSDraggingInfo, Int) -> Bool)?
     private(set) var contextRow: Int = -1
 
     override var acceptsFirstResponder: Bool { true }
@@ -306,10 +325,47 @@ final class FileListTableView: NSTableView {
             onQuickLook?()
             return
         }
+        if event.modifierFlags.contains(.command) {
+            if event.keyCode == 8 { // ⌘C
+                onCopy?()
+                return
+            }
+            if event.keyCode == 9 { // ⌘V
+                onPaste?()
+                return
+            }
+        }
         super.keyDown(with: event)
     }
 
     override func menu(for event: NSEvent) -> NSMenu? { menu }
+
+    private func handleValidate(_ info: NSDraggingInfo) -> NSDragOperation {
+        let row = row(at: convert(info.draggingLocation, from: nil))
+        return validateDropHandler?(info, row) ?? []
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { handleValidate(sender) }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { handleValidate(sender) }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        super.draggingExited(sender)
+        onDragEnd?()
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { true }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let row = row(at: convert(sender.draggingLocation, from: nil))
+        let ok = acceptDropHandler?(sender, row) ?? false
+        onDragEnd?()
+        return ok
+    }
+
+    override func concludeDragOperation(_ sender: NSDraggingInfo?) {
+        super.concludeDragOperation(sender)
+        onDragEnd?()
+    }
 
     override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel) -> Bool { true }
 
@@ -323,7 +379,8 @@ final class FileListTableView: NSTableView {
 
 // MARK: - 文件列表
 
-final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSDraggingSource, NSMenuDelegate {
+final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate,
+                          NSDraggingSource, NSMenuDelegate {
     let nodeID: UUID
     weak var delegate: FileListViewDelegate?
     var directoryURL: URL
@@ -358,6 +415,7 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     let tableView = FileListTableView()
     private let mainColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(rawValue: "main"))
     private var watcher: DirectoryWatcher?
+    private var dropTargetRow: Int = -1
 
     init(nodeID: UUID, directoryURL: URL, colors: ThemeColors, accent: NSColor,
          filterKind: FileFilterKind = .all, filterExtension: String? = nil,
@@ -452,6 +510,9 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         tableView.allowsEmptySelection = true
         tableView.dataSource = self
         tableView.delegate = self
+        tableView.validateDropHandler = { [weak self] info, row in self?.validateDrop(info, row: row) ?? [] }
+        tableView.acceptDropHandler = { [weak self] info, row in self?.acceptDrop(info, row: row) ?? false }
+        tableView.registerForDraggedTypes([.fileURL, internalDragType])
         tableView.target = self
         tableView.doubleAction = #selector(doubleClickRow)
         tableView.onQuickLook = { [weak self] in
@@ -459,6 +520,9 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             let urls = self.selectedURLs()
             if !urls.isEmpty { QuickLookCenter.shared.present(urls, toggle: true) }
         }
+        tableView.onCopy = { [weak self] in self?.copySelected() }
+        tableView.onPaste = { [weak self] in self?.pasteHere() }
+        tableView.onDragEnd = { [weak self] in self?.setDropTargetRow(-1) }
         let menu = NSMenu()
         menu.delegate = self
         tableView.menu = menu
@@ -737,6 +801,62 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         context == .outsideApplication ? [.copy, .move] : [.move, .copy]
     }
 
+    // MARK: - 拖拽目标（拖到目录行进入该子目录，拖到列表空白处进入卡片根目录）
+
+    private func draggedURLs(from info: NSDraggingInfo) -> ([URL], UUID?) {
+        let pb = info.draggingPasteboard
+        var urls: [URL] = []
+        for item in pb.pasteboardItems ?? [] {
+            if let str = item.string(forType: .fileURL), let url = URL(string: str), url.isFileURL {
+                urls.append(url)
+            }
+        }
+        let source = pb.string(forType: internalDragType).flatMap { UUID(uuidString: $0) }
+        return (urls, source)
+    }
+
+    private func setDropTargetRow(_ row: Int) {
+        guard row != dropTargetRow else { return }
+        let old = dropTargetRow
+        dropTargetRow = row
+        for r in [old, row] where r >= 0 && r < entries.count {
+            (tableView.rowView(atRow: r, makeIfNecessary: false) as? FileListRowView)?.isDropTarget = (r == row)
+        }
+    }
+
+    private func dropDirectory(forRow row: Int) -> URL {
+        if row >= 0, row < entries.count, entries[row].isDirectory { return entries[row].url }
+        return directoryURL
+    }
+
+    private func validateDrop(_ info: NSDraggingInfo, row: Int) -> NSDragOperation {
+        guard !isExternalMode else { return [] }
+        let (urls, _) = draggedURLs(from: info)
+        guard !urls.isEmpty else { setDropTargetRow(-1); return [] }
+        let dest = dropDirectory(forRow: row)
+        let invalid = urls.contains { url in
+            let prefix = url.path.hasSuffix("/") ? url.path : url.path + "/"
+            return dest.path == url.path || dest.path.hasPrefix(prefix)
+        }
+        guard !invalid else { setDropTargetRow(-1); return [] }
+        let op: NSDragOperation = NSEvent.modifierFlags.contains(.option)
+            ? .copy
+            : (info.draggingSourceOperationMask.contains(.move) ? .move : .copy)
+        setDropTargetRow(dest.path == directoryURL.path ? -1 : row)
+        return op
+    }
+
+    private func acceptDrop(_ info: NSDraggingInfo, row: Int) -> Bool {
+        guard !isExternalMode else { return false }
+        let (urls, source) = draggedURLs(from: info)
+        guard !urls.isEmpty else { setDropTargetRow(-1); return false }
+        let dest = dropDirectory(forRow: row)
+        let copy = NSEvent.modifierFlags.contains(.option)
+        delegate?.fileListView(self, didDropURLs: urls, into: dest, from: source, copy: copy)
+        setDropTargetRow(-1)
+        return true
+    }
+
     // MARK: - 右键菜单
 
     private static let archiveExtensions: Set<String> = [
@@ -758,8 +878,8 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         let hasTarget = !urls.isEmpty
         let archives = urls.filter { Self.isArchive($0) }
 
-        func add(_ title: String, _ action: Selector, enabled: Bool = true) {
-            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        func add(_ title: String, _ action: Selector, keyEquivalent: String = "", enabled: Bool = true) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: keyEquivalent)
             item.target = self
             item.isEnabled = enabled
             menu.addItem(item)
@@ -774,14 +894,16 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
         add("在 Finder 中显示", #selector(revealSelected), enabled: hasTarget)
         add("快速查看", #selector(quickLookSelected), enabled: hasTarget)
+        menu.addItem(NSMenuItem.separator())
+        add("复制", #selector(copySelected), keyEquivalent: "c", enabled: hasTarget)
 
         if isExternalMode {
-            // 搜索结果卡片只读，不提供会改写其假装目录的操作
-            menu.addItem(NSMenuItem.separator())
+            // 搜索结果卡片只读，可复制结果项但不提供粘贴等改写操作
             add("拷贝路径", #selector(copyPath), enabled: urls.count == 1)
             return
         }
 
+        add("粘贴", #selector(pasteHere), keyEquivalent: "v", enabled: !clipboardFileURLs().isEmpty)
         menu.addItem(NSMenuItem.separator())
 
         add("新建文件夹", #selector(newFolderHere))
@@ -932,6 +1054,43 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         guard let url = targetURLs().first else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(url.path, forType: .string)
+    }
+
+    // MARK: - 复制 / 粘贴文件项
+
+    private func clipboardFileURLs() -> [URL] {
+        let pb = NSPasteboard.general
+        var urls: [URL] = []
+        for item in pb.pasteboardItems ?? [] {
+            if let str = item.string(forType: .fileURL), let url = URL(string: str), url.isFileURL {
+                urls.append(url)
+            }
+        }
+        return urls
+    }
+
+    @objc private func copySelected() {
+        let urls = targetURLs()
+        guard !urls.isEmpty else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        let items = urls.map { url -> NSPasteboardItem in
+            let item = NSPasteboardItem()
+            item.setString(url.absoluteString, forType: .fileURL)
+            return item
+        }
+        pb.writeObjects(items)
+    }
+
+    @objc private func pasteHere() {
+        guard !isExternalMode else { return }
+        let urls = clipboardFileURLs()
+        guard !urls.isEmpty else { return }
+        let failures = Store.shared.copy(urls: urls, into: directoryURL)
+        reload()
+        if !failures.isEmpty {
+            showError("粘贴失败", "\(failures.count) 个项目未能粘贴到“\(directoryURL.lastPathComponent)”。")
+        }
     }
 
     // MARK: - 压缩 / 解压缩 / 终端

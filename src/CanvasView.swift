@@ -5,6 +5,11 @@ protocol CanvasViewDelegate: AnyObject {
     func canvasViewDidSelect(_ urls: [URL])
 }
 
+/// 逻辑坐标画布容器：通过 bounds 变换统一完成缩放平移，子卡片内部保持 1:1 等比布局
+final class CardStageView: NSView {
+    override var isFlipped: Bool { true }
+}
+
 /// 单卡聚焦时覆盖其他卡片的暗色遮罩，吞掉鼠标与滚轮事件
 final class CanvasDimOverlay: NSView {
     override func mouseDown(with event: NSEvent) {}
@@ -189,12 +194,14 @@ final class CanvasView: NSView, NodeViewDelegate {
     private struct CardAnimation {
         let from: NSRect
         let to: NSRect
+        let inStage: Bool
         let fromAlpha: CGFloat
         let toAlpha: CGFloat
         let begin: TimeInterval
         let duration: TimeInterval
         let removeOnFinish: Bool
     }
+    private let cardStage = CardStageView()
     private var cardAnimations: [UUID: CardAnimation] = [:]
     private var animationTimer: Timer?
     private var maximizedNodeID: UUID?
@@ -208,6 +215,9 @@ final class CanvasView: NSView, NodeViewDelegate {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.masksToBounds = true
+        cardStage.wantsLayer = true
+        cardStage.layer?.masksToBounds = true
+        addSubview(cardStage)
         setupNodes()
         if workspace.nodes.isEmpty {
             addNode(at: NSHomeDirectory(), parentID: nil)
@@ -263,7 +273,7 @@ final class CanvasView: NSView, NodeViewDelegate {
         view.style = workspace.appearance
         view.applyTheme(colors: colors, style: workspace.appearance, compact: false,
                         sortField: workspace.sortField, ascending: workspace.sortAscending)
-        addSubview(view)
+        cardStage.addSubview(view)
         nodeViews[node.id] = view
     }
 
@@ -282,9 +292,33 @@ final class CanvasView: NSView, NodeViewDelegate {
         NSPoint(x: (screen.x - pan.x) / zoom, y: (screen.y - pan.y) / zoom)
     }
 
-    /// 卡片逻辑尺寸（bounds 坐标系，frame 按画布缩放换算）
+    /// 卡片逻辑尺寸（在 cardStage 中 1:1 布局）
     private func cardSize(for node: CanvasNode) -> NSSize {
         NSSize(width: CGFloat(node.width), height: CGFloat(node.height))
+    }
+
+    /// 将屏幕坐标矩形换算为逻辑坐标容器中的矩形
+    private func logicalFrame(fromScreen f: NSRect) -> NSRect {
+        NSRect(x: (f.origin.x - pan.x) / zoom,
+               y: (f.origin.y - pan.y) / zoom,
+               width: f.width / zoom,
+               height: f.height / zoom)
+    }
+
+    private func screenFrame(fromLogical f: NSRect) -> NSRect {
+        NSRect(x: f.origin.x * zoom + pan.x,
+               y: f.origin.y * zoom + pan.y,
+               width: f.width * zoom,
+               height: f.height * zoom)
+    }
+
+    /// 只更新逻辑容器的 bounds 完成平移与缩放，不触碰卡片布局与列表数据
+    private func syncCardStage() {
+        let f = bounds
+        if cardStage.frame != f { cardStage.frame = f }
+        let b = NSRect(x: -pan.x / zoom, y: -pan.y / zoom,
+                       width: f.width / zoom, height: f.height / zoom)
+        if cardStage.bounds != b { cardStage.bounds = b }
     }
 
     var visibleNodeViews: [NodeView] { Array(nodeViews.values) }
@@ -436,17 +470,14 @@ final class CanvasView: NSView, NodeViewDelegate {
     func relayout() {
         cancelAnimations()
         recomputePositions()
+        syncCardStage()
         let compact = false
         for node in workspace.nodes {
-            let size = cardSize(for: node)
-            let screen = screenPoint(for: logicalPosition(of: node))
             guard let view = nodeViews[node.id] else { continue }
-            let minimized = node.minimized
-            view.isHidden = minimized
+            view.isHidden = node.minimized
             view.alphaValue = 1
             view.zoomScale = zoom
-            view.setCardSize(size)
-            view.frame.origin = screen
+            view.setLogicalFrame(NSRect(origin: logicalPosition(of: node), size: cardSize(for: node)))
             if view.compact != compact {
                 view.applyTheme(colors: colors, style: workspace.appearance, compact: compact,
                                 sortField: view.fileList.sortField, ascending: view.fileList.sortAscending)
@@ -455,19 +486,17 @@ final class CanvasView: NSView, NodeViewDelegate {
         syncMinimizedIcons()
         syncOpenBranchColors()
         if let mid = maximizedNodeID, let mv = nodeViews[mid] {
+            if mv.superview !== self { addSubview(mv) }
             mv.frame = maximizedFrame()
             mv.alphaValue = 1
         }
         needsDisplay = true
     }
 
-    /// 平移画布：只改卡片 frame.origin 与图标位置，不触发布局与列表重绘
-    private func updatePan() {
-        for node in workspace.nodes {
-            guard let view = nodeViews[node.id], !node.minimized else { continue }
-            let p = screenPoint(for: logicalPosition(of: node))
-            if view.frame.origin != p { view.frame.origin = p }
-        }
+    /// 平移与缩放：只更新逻辑容器 bounds 与最小化图标位置，卡片内部零重排
+    private func syncViewport() {
+        syncCardStage()
+        for view in nodeViews.values { view.zoomScale = zoom }
         syncMinimizedIcons()
         needsDisplay = true
     }
@@ -538,7 +567,9 @@ final class CanvasView: NSView, NodeViewDelegate {
         relayout()
         if let view = nodeViews[nodeID] {
             let target = view.frame
-            view.frame = NSRect(x: target.midX - 16, y: target.midY - 16, width: 32, height: 32)
+            let side = 32 / zoom
+            view.frame = NSRect(x: target.midX - side / 2, y: target.midY - side / 2,
+                                width: side, height: side)
             view.alphaValue = 0
             startAnimation(to: currentTargetFrames(), duration: 0.26)
         }
@@ -566,6 +597,7 @@ final class CanvasView: NSView, NodeViewDelegate {
 
     override func layout() {
         super.layout()
+        syncCardStage()
         if !dimOverlay.isDescendant(of: self) { return }
         dimOverlay.frame = bounds
         if let mid = maximizedNodeID, let mv = nodeViews[mid], !cardAnimations.keys.contains(mid) {
@@ -591,7 +623,8 @@ final class CanvasView: NSView, NodeViewDelegate {
         if maximizedNodeID == nodeID { return }
         if maximizedNodeID != nil { restoreMaximized(animated: false) }
         cancelAnimations()
-        maximizeSavedFrame = view.frame
+        let current = screenFrame(fromLogical: view.frame)
+        maximizeSavedFrame = current
         maximizedNodeID = nodeID
         view.isMaximized = true
         view.compact = false
@@ -600,10 +633,10 @@ final class CanvasView: NSView, NodeViewDelegate {
         dimOverlay.alphaValue = 0
         addSubview(dimOverlay)
         addSubview(view)
-        let maxFrame = maximizedFrame()
-        view.bounds = NSRect(origin: .zero, size: maxFrame.size)
+        view.frame = current
+        view.bounds = NSRect(origin: .zero, size: current.size)
         var targets = currentTargetFrames()
-        targets[nodeID] = maxFrame
+        targets[nodeID] = maximizedFrame()
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.28
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -616,17 +649,18 @@ final class CanvasView: NSView, NodeViewDelegate {
 
     func restoreMaximized(animated: Bool = true) {
         guard let mid = maximizedNodeID, let view = nodeViews[mid] else { return }
+        let currentScreen = view.frame
         maximizedNodeID = nil
         maximizeSavedFrame = nil
         view.isMaximized = false
-        if let node = workspace.nodes.first(where: { $0.id == mid }) {
-            let s = cardSize(for: node)
-            view.bounds = NSRect(origin: .zero,
-                                 size: NSSize(width: s.width * zoom, height: s.height * zoom))
-        }
-        let compact = false
-        view.applyTheme(colors: colors, style: workspace.appearance, compact: compact,
+        view.applyTheme(colors: colors, style: workspace.appearance, compact: false,
                         sortField: view.fileList.sortField, ascending: view.fileList.sortAscending)
+        if dimOverlay.isDescendant(of: cardStage) {
+            cardStage.addSubview(view, positioned: .below, relativeTo: dimOverlay)
+        } else {
+            cardStage.addSubview(view)
+        }
+        view.setLogicalFrame(logicalFrame(fromScreen: currentScreen))
         let targets = currentTargetFrames()
         if animated {
             startAnimation(to: targets, duration: 0.26)
@@ -639,11 +673,9 @@ final class CanvasView: NSView, NodeViewDelegate {
                 self.dimOverlay.removeFromSuperview()
             })
         } else {
-            cancelAnimations()
-            for (id, v) in nodeViews { v.frame = targets[id] ?? v.frame }
+            relayout()
             dimOverlay.alphaValue = 0
             dimOverlay.removeFromSuperview()
-            needsDisplay = true
         }
         delegate?.canvasViewDidChange(self)
         onDirty?()
@@ -722,12 +754,24 @@ final class CanvasView: NSView, NodeViewDelegate {
         for view in nodeViews.values { view.fileList.suppressDoubleClickUntil = until }
     }
 
-    private func startAnimation(to targets: [UUID: NSRect], duration: TimeInterval) {
+    /// targets 为屏幕坐标目标帧，按卡片所在容器自动换算为逻辑或屏幕坐标
+    private func startAnimation(to screenTargets: [UUID: NSRect], duration: TimeInterval) {
         syncOpenBranchColors()
         let now = Date().timeIntervalSinceReferenceDate
         let compact = false
         for (id, view) in nodeViews {
-            guard let to = targets[id] else { continue }
+            guard let screen = screenTargets[id] else { continue }
+            let inStage = (id != maximizedNodeID)
+            let to = inStage ? logicalFrame(fromScreen: screen) : screen
+            if inStage && view.superview !== cardStage {
+                if dimOverlay.isDescendant(of: cardStage) {
+                    cardStage.addSubview(view, positioned: .below, relativeTo: dimOverlay)
+                } else {
+                    cardStage.addSubview(view)
+                }
+            } else if !inStage && view.superview !== self {
+                addSubview(view)
+            }
             view.zoomScale = zoom
             if view.compact != compact {
                 view.applyTheme(colors: colors, style: workspace.appearance, compact: compact,
@@ -739,8 +783,9 @@ final class CanvasView: NSView, NodeViewDelegate {
             if sameFrame && view.alphaValue > 0.99 {
                 cardAnimations.removeValue(forKey: id)
             } else {
-                cardAnimations[id] = CardAnimation(from: from, to: to, fromAlpha: view.alphaValue,
-                                                   toAlpha: 1, begin: now, duration: duration,
+                cardAnimations[id] = CardAnimation(from: from, to: to, inStage: inStage,
+                                                   fromAlpha: view.alphaValue, toAlpha: 1,
+                                                   begin: now, duration: duration,
                                                    removeOnFinish: false)
             }
         }
@@ -851,11 +896,13 @@ final class CanvasView: NSView, NodeViewDelegate {
         if let target = targets[node.id], let view = nodeViews[node.id] {
             let origin: NSRect
             if let pid = parentID, let pv = nodeViews[pid] {
-                origin = NSRect(x: pv.frame.maxX - 6,
-                                y: min(pv.frame.maxY - 40, pv.frame.minY + 48),
-                                width: 28 * zoom, height: 36 * zoom)
+                let parentScreen = screenFrame(fromLogical: pv.frame)
+                origin = logicalFrame(fromScreen: NSRect(x: parentScreen.maxX - 6,
+                                                        y: min(parentScreen.maxY - 40, parentScreen.minY + 48),
+                                                        width: 28, height: 36))
             } else {
-                origin = NSRect(x: target.midX - 14, y: target.midY - 14, width: 28, height: 28)
+                origin = logicalFrame(fromScreen: NSRect(x: target.midX - 14, y: target.midY - 14,
+                                                        width: 28, height: 28))
             }
             view.frame = origin
             view.alphaValue = 0
@@ -909,7 +956,8 @@ final class CanvasView: NSView, NodeViewDelegate {
             targets = currentTargetFrames()
         }
         if let target = targets[node.id], let view = nodeViews[node.id] {
-            view.frame = NSRect(x: target.midX - 14, y: target.midY - 14, width: 28, height: 28)
+            view.frame = logicalFrame(fromScreen: NSRect(x: target.midX - 14, y: target.midY - 14,
+                                                        width: 28, height: 28))
             view.alphaValue = 0
         }
         startAnimation(to: targets, duration: 0.30)
@@ -940,16 +988,21 @@ final class CanvasView: NSView, NodeViewDelegate {
             minimizedIcons[nid]?.removeFromSuperview()
             minimizedIcons.removeValue(forKey: nid)
             guard let view = nodeViews[nid] else { continue }
-            let dest: NSRect
+            let screenFrom = screenFrame(fromLogical: view.frame)
+            let destScreen: NSRect
             if let pid = workspace.nodes.first(where: { $0.id == nid })?.parentID,
                let pv = nodeViews[pid] {
-                dest = NSRect(x: pv.frame.maxX - 6,
-                              y: min(pv.frame.maxY - 38, pv.frame.minY + 48),
-                              width: 24, height: 32)
+                let parentScreen = screenFrame(fromLogical: pv.frame)
+                destScreen = NSRect(x: parentScreen.maxX - 6,
+                                    y: min(parentScreen.maxY - 38, parentScreen.minY + 48),
+                                    width: 24, height: 32)
             } else {
-                dest = NSRect(x: view.frame.midX - 12, y: view.frame.midY - 12, width: 24, height: 24)
+                destScreen = NSRect(x: screenFrom.midX - 12, y: screenFrom.midY - 12,
+                                    width: 24, height: 24)
             }
-            cardAnimations[nid] = CardAnimation(from: view.frame, to: dest,
+            cardAnimations[nid] = CardAnimation(from: view.frame,
+                                                to: logicalFrame(fromScreen: destScreen),
+                                                inStage: true,
                                                 fromAlpha: view.alphaValue, toAlpha: 0,
                                                 begin: now, duration: 0.20, removeOnFinish: true)
         }
@@ -1015,7 +1068,7 @@ final class CanvasView: NSView, NodeViewDelegate {
         workspace.zoom = Double(max(0.24, min(1.6, z)))
         workspace.panX = Double((bounds.width - (maxX - minX) * zoom) / 2 - minX * zoom)
         workspace.panY = Double((bounds.height - (maxY - minY) * zoom) / 2 - minY * zoom)
-        relayout()
+        syncViewport()
         delegate?.canvasViewDidChange(self)
         onDirty?()
     }
@@ -1028,8 +1081,7 @@ final class CanvasView: NSView, NodeViewDelegate {
         workspace.zoom = clamped
         workspace.panX = Double(anchor.x - logical.x * zoom)
         workspace.panY = Double(anchor.y - logical.y * zoom)
-        for view in nodeViews.values { view.zoomScale = zoom }
-        relayout()
+        syncViewport()
         delegate?.canvasViewDidChange(self)
         onDirty?()
     }
@@ -1066,8 +1118,10 @@ final class CanvasView: NSView, NodeViewDelegate {
         }
         // 画布为 flipped 坐标系，NSView.hitTest 使用左下原点，容易命中镜像位置；
         // 直接按 flipped 坐标判断卡片与浮层，确保空白处按下必定启动平移
-        let onCard = nodeViews.values.contains { !$0.isHidden && $0.frame.contains(p) }
-            || minimizedIcons.values.contains { $0.frame.contains(p) }
+        let onCard = workspace.nodes.contains { node in
+            guard let v = nodeViews[node.id], !v.isHidden else { return false }
+            return nodeFrame(for: node).contains(p)
+        } || minimizedIcons.values.contains { $0.frame.contains(p) }
         let onOverlay = (!(searchResultsOverlay?.isHidden ?? true) && (searchResultsOverlay?.frame.contains(p) ?? false))
             || (!(shortcutOverlayView?.isHidden ?? true) && (shortcutOverlayView?.frame.contains(p) ?? false))
         if !onCard && !onOverlay {
@@ -1083,7 +1137,7 @@ final class CanvasView: NSView, NodeViewDelegate {
         workspace.panX += Double(p.x - start.x)
         workspace.panY += Double(p.y - start.y)
         panStart = p
-        updatePan()
+        syncViewport()
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -1101,7 +1155,7 @@ final class CanvasView: NSView, NodeViewDelegate {
             // 画布 y 向下：滚轮向上（deltaY > 0）应让内容下移以露出上方区域
             workspace.panX -= Double(event.deltaX)
             workspace.panY += Double(event.deltaY)
-            updatePan()
+            syncViewport()
             onDirty?()
         }
     }
@@ -1263,7 +1317,7 @@ final class CanvasView: NSView, NodeViewDelegate {
         let logicalY = (p.y - m.oy) / m.scale
         workspace.panX = Double(bounds.width / 2 - logicalX * zoom)
         workspace.panY = Double(bounds.height / 2 - logicalY * zoom)
-        updatePan()
+        syncViewport()
         onDirty?()
     }
 
@@ -1326,15 +1380,43 @@ final class CanvasView: NSView, NodeViewDelegate {
         onDirty?()
     }
 
-    func nodeView(_ view: NodeView, didDropFiles urls: [URL], from sourceNodeID: UUID?, copy: Bool) {
-        let dest = view.nodeURL
+    func nodeView(_ view: NodeView, didDropFiles urls: [URL], into dest: URL,
+                  from sourceNodeID: UUID?, copy: Bool) {
         let perform: ([URL]) -> Void = { [weak self] items in
             guard let self = self else { return }
+            // 目录被移动时同步改写已打开卡片及其子卡片的路径，避免卡片指向失效位置
+            var relocations: [(from: String, to: String)] = []
+            if !copy {
+                for url in items {
+                    var isDir: ObjCBool = false
+                    guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir),
+                          isDir.boolValue else { continue }
+                    let target = Store.shared.uniqueDestination(for: url, in: dest)
+                    relocations.append((url.path, target.path))
+                }
+            }
             let failures = copy
                 ? Store.shared.copy(urls: items, into: dest)
                 : Store.shared.move(urls: items, into: dest)
-            if let source = sourceNodeID { self.nodeViews[source]?.refresh() }
-            view.refresh()
+            if !failures.isEmpty {
+                let failedPaths = Set(failures.map { $0.0.path })
+                relocations.removeAll { failedPaths.contains($0.from) }
+            }
+            if !relocations.isEmpty {
+                for i in self.workspace.nodes.indices {
+                    var path = self.workspace.nodes[i].path
+                    for (from, to) in relocations where path == from || path.hasPrefix(from + "/") {
+                        path = to + path.dropFirst(from.count)
+                        break
+                    }
+                    guard path != self.workspace.nodes[i].path else { continue }
+                    self.workspace.nodes[i].path = path
+                    self.nodeViews[self.workspace.nodes[i].id]?.updateNodeURL(URL(fileURLWithPath: path))
+                }
+            }
+            self.refreshAll()
+            self.syncOpenBranchColors()
+            self.needsDisplay = true
             if !failures.isEmpty {
                 let alert = NSAlert()
                 alert.messageText = "部分文件操作失败"
@@ -1342,9 +1424,14 @@ final class CanvasView: NSView, NodeViewDelegate {
                 alert.runModal()
             }
             self.delegate?.canvasViewDidChange(self)
+            self.onDirty?()
         }
         guard !copy else { perform(urls); return }
-        let moving = urls.filter { $0.deletingLastPathComponent().path != dest.path }
+        let moving = urls.filter { url in
+            guard url.deletingLastPathComponent().path != dest.path else { return false }
+            let prefix = url.path.hasSuffix("/") ? url.path : url.path + "/"
+            return !(dest.path == url.path || dest.path.hasPrefix(prefix))
+        }
         guard !moving.isEmpty else { return }
         let alert = NSAlert()
         alert.alertStyle = .warning

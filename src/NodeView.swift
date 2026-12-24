@@ -10,7 +10,8 @@ protocol NodeViewDelegate: AnyObject {
     func nodeViewDidRequestRestore(_ view: NodeView)
     func nodeViewDidRequestMinimize(_ view: NodeView)
     func nodeView(_ view: NodeView, didOpenFolder url: URL)
-    func nodeView(_ view: NodeView, didDropFiles urls: [URL], from sourceNodeID: UUID?, copy: Bool)
+    func nodeView(_ view: NodeView, didDropFiles urls: [URL], into directory: URL,
+                  from sourceNodeID: UUID?, copy: Bool)
     func nodeViewDidChange(_ view: NodeView)
     func nodeView(_ view: NodeView, didSelect urls: [URL])
     func nodeView(_ view: NodeView, didRequestSort field: SortField)
@@ -349,9 +350,8 @@ final class NodeView: NSView, FileListViewDelegate {
     var includeContent: Bool = false
     var isPinned: Bool = false
     var isSearchCard: Bool { searchQuery != nil }
-    var logicalSize: NSSize {
-        NSSize(width: bounds.width / max(0.1, zoomScale), height: bounds.height / max(0.1, zoomScale))
-    }
+    /// 卡片位于逻辑坐标容器中，bounds 与 frame 保持 1:1，内部所有视图按逻辑尺寸布局
+    var logicalSize: NSSize { bounds.size }
     weak var delegate: NodeViewDelegate?
 
     static let cardWidth: CGFloat = 456
@@ -423,10 +423,18 @@ final class NodeView: NSView, FileListViewDelegate {
         if isSearchCard { refresh() }
     }
 
-    /// size 为逻辑尺寸（未乘画布缩放），此处换算为屏幕帧尺寸
+    /// 在逻辑坐标容器中的完整定位（frame 与 bounds 同为逻辑尺寸）
+    func setLogicalFrame(_ f: NSRect) {
+        bounds = NSRect(origin: .zero, size: f.size)
+        frame = f
+        resizeHandle.needsDisplay = true
+    }
+
+    /// size 为逻辑尺寸，保持 frame 与 bounds 一致
     func setCardSize(_ size: NSSize) {
+        bounds = NSRect(origin: .zero, size: size)
         var f = frame
-        f.size = NSSize(width: size.width * zoomScale, height: size.height * zoomScale)
+        f.size = size
         frame = f
         resizeHandle.needsDisplay = true
     }
@@ -577,6 +585,11 @@ final class NodeView: NSView, FileListViewDelegate {
         delegate?.nodeView(self, didResizeColumns: sizeWidth, dateWidth: dateWidth)
     }
 
+    func fileListView(_ view: FileListView, didDropURLs urls: [URL], into directory: URL,
+                      from sourceNodeID: UUID?, copy: Bool) {
+        delegate?.nodeView(self, didDropFiles: urls, into: directory, from: sourceNodeID, copy: copy)
+    }
+
     // MARK: - 拖拽目标
 
     private func extractDrop(_ info: NSDraggingInfo) -> (urls: [URL], source: UUID?) {
@@ -627,7 +640,7 @@ final class NodeView: NSView, FileListViewDelegate {
         let (urls, source) = extractDrop(sender)
         guard !urls.isEmpty else { return false }
         let copy = dropOperation(sender) == .copy
-        delegate?.nodeView(self, didDropFiles: urls, from: source, copy: copy)
+        delegate?.nodeView(self, didDropFiles: urls, into: nodeURL, from: source, copy: copy)
         return true
     }
 
