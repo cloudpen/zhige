@@ -20,6 +20,19 @@
 
 交互细节参照 macOS Finder：侧栏彩色分区图标、红黄绿窗口按钮顺序、空格快速查看、Finder 标签色、拖放与废纸篓语义、双击标题栏缩放窗口。配色取低饱和晴蓝起点与宣纸质感，界面文字遵循黑体、宋体、仿宋一类字体，不使用楷体。
 
+## 文件搜索功能的参考来源
+
+文件搜索模块 `src/FileSearch.swift` 是在检索 GitHub 上 macOS 文件搜索项目之后实现的，技术路线与语法设计参考了以下开源项目，代码为独立编写，未直接复制其源码：
+
+| 参考项目 | 具体引用内容 |
+| --- | --- |
+| [appledragon/everythingByMdfind](https://github.com/appledragon/everythingByMdfind) | 以 `mdfind` 调用 Spotlight 索引的检索路径；文件名与内容双模式，`kMDItemFSName`、`kMDItemTextContent`、`kMDItemContentType`、`kMDItemFSSize` 等元数据字段；按大小、类型、范围筛选与多字段排序 |
+| [vitorgalvao/mdscriptfilter](https://github.com/vitorgalvao/mdscriptfilter) | Swift 侧元数据查询谓词与搜索范围设计（`kMDItemDisplayName`、`kMDItemContentTypeTree`、`searchScopes`），以及结果项的名称、路径、图标组织方式；本机实测 `NSMetadataQuery` 返回 0 条，故未沿用其 API，改走命令行 `mdfind` |
+| [oil-oil/oil-find](https://github.com/oil-oil/oil-find) | 查询语法 `ext:`、`kind:`、`size:`、`dm:`、`file:`、`folder:`、`tag:` 的划分；连续子串匹配、相关性评分排序与命中片段高亮 |
+| [alesloa/everything-mac](https://github.com/alesloa/everything-mac) | 结果表的 Name / Path / Size / Kind / Date Modified 列组织，以及空格快速查看的交互约定 |
+
+调研范围还涉及 [cktang88/tinyfind](https://github.com/cktang88/tinyfind) 的多词路径匹配与容错思路，以及 `oil-find` 的 FSEvents 自维护索引；本项目最终采用「当前目录以 kqueue 实时监听、全盘检索交由 Spotlight」的分工，未自建全盘索引。底层元数据字段与查询表达式语法参照 Apple 官方的 Spotlight Query 规范。
+
 ## 技术实现
 
 | 层面 | 采用的技术与实现 |
@@ -27,7 +40,7 @@
 | 语言与界面 | Swift 5 + AppKit，纯代码构建 UI，无 Storyboard 与 XIB；`NSWindow`、`NSView`、`NSTableView`、`NSScrollView`、`NSSegmentedControl`、`NSMenu` |
 | 图形绘制 | CoreGraphics 自绘分支导线、整行高亮、卡片边框、最小化图标与小地图；翻转坐标系画布与缩放平移变换；SF Symbols 配合 `NSImage.SymbolConfiguration(paletteColors:)` 渲染彩色侧栏图标 |
 | 文件监听 | `DirectoryWatcher.swift` 基于 kqueue 监听目录变动，删除与移动同步刷新，并兼容废纸篓操作 |
-| 全文检索 | `FileSearch.swift` 调用 `/usr/bin/mdfind -0 -onlyin` 使用 Spotlight 索引，支持 `tag:` 与高级查询、评分排序、命中高亮；`NSMetadataQuery` 在本机返回 0 条，故改用命令行 `mdfind`，先交付部分结果再补齐完整结果 |
+| 全文检索 | `FileSearch.swift` 调用 `/usr/bin/mdfind -0 -onlyin` 使用 Spotlight 索引，支持 `tag:` 与高级查询、评分排序、命中高亮；`NSMetadataQuery` 在本机返回 0 条，故改用命令行 `mdfind`，先交付部分结果再补齐完整结果。技术路线详见上节「文件搜索功能的参考来源」 |
 | Finder 标签色 | `FinderColors.swift` 读取扩展属性 `com.apple.metadata:_kMDItemUserTags` 与 `com.apple.finder.plist` 的标签偏好，将七色映射到分支导线、行高亮与列表色点 |
 | 系统能力 | Quick Look / QuickLookUI 实现空格预览；`NSWorkspace` 处理默认程序、打开方式、终端、压缩解压与卷卸载；监听 `didMountNotification` / `didUnmountNotification` 实时更新侧栏 |
 | 动画 | `Timer` 以 60 fps 驱动目录开合与卡片最大化、恢复的缓动过渡 |
