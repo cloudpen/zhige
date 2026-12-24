@@ -47,6 +47,12 @@
 | 配置持久化 | 工作区以 JSON 存于 `~/Library/Application Support/BranchCanvas/workspaces.json`，新增字段均兼容旧配置解码；侧栏显示项目独立持久化 |
 | 构建打包 | `build.sh` 调用 `swiftc -O` 编译 `src/*.swift`，链接 AppKit、QuickLook、QuickLookUI，生成 `枝格.app`；`make_icon.py` 生成 `AppIcon.icns` |
 
+## 下载与安装
+
+从 [Releases](https://github.com/cloudpen/zhige/releases) 下载 `Zhige.dmg`。镜像内含 `枝格.app` 与本 `README.md`：打开镜像后，将 `枝格.app` 拖入「应用程序」即可；若系统提示无法验证开发者，可在 Finder 中按住 Control 点击应用并选择「打开」。
+
+需要 macOS 13.0 及以上。应用为本地运行，所有文件操作均在你本机完成，不上传任何数据。
+
 ## 构建与运行
 
 需要 macOS 13.0 及以上，并安装 Xcode 命令行工具（`xcode-select --install`）。
