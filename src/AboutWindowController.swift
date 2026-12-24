@@ -111,7 +111,9 @@ final class AboutWindowController: NSWindowController {
             ("视图与外观",
              "卡片可自由拖动大小、调整列宽与字号（9–16 pt 或自定义）；主题支持跟随系统，另备多种卡片配色、16 色蓝起始分支色，并可联动 Finder 标签色。"),
             ("侧栏与卷管理",
-             "工作区、文件夹视图、收藏、位置、标签分区可按需显隐；外置磁盘、U 盘与 DMG 安装包挂载后自动出现，点击侧栏退出按钮即可安全卸载。")
+             "工作区、文件夹视图、收藏、位置、标签分区可按需显隐；外置磁盘、U 盘与 DMG 安装包挂载后自动出现，点击侧栏退出按钮即可安全卸载。"),
+            ("文件操作记录",
+             "在「文件」菜单中开启「记录文件操作」后，移动、复制、新建、重命名、移到废纸篓、压缩与解压缩均按时间留痕；「操作记录…」（⇧⌘L）可按类型与关键词查询，悬停查看完整路径，也可一键清空。")
         ]
         for (title, body) in features {
             stack.addArrangedSubview(featureBlock(title, body))
@@ -124,7 +126,7 @@ final class AboutWindowController: NSWindowController {
         footer.heightAnchor.constraint(equalToConstant: 1).isActive = true
         stack.addArrangedSubview(footer)
 
-        let hint = NSTextField(wrappingLabelWithString: "按住 Control 查看快捷键一览；⌘O 打开文件夹，⇧⌘F 聚焦搜索。")
+        let hint = NSTextField(wrappingLabelWithString: "按住 Control 查看快捷键一览；⌘O 打开文件夹，⇧⌘F 聚焦搜索，⇧⌘L 查看操作记录。")
         hint.font = AppFonts.font(11)
         hint.textColor = .secondaryLabelColor
         hint.maximumNumberOfLines = 0

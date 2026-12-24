@@ -107,8 +107,13 @@ final class Store {
         for url in urls {
             if url.deletingLastPathComponent().path == directory.path { continue }
             let dest = uniqueDestination(for: url, in: directory)
-            do { try fm.moveItem(at: url, to: dest) }
-            catch { failures.append((url, error)) }
+            do {
+                try fm.moveItem(at: url, to: dest)
+                OperationLog.shared.record(.move, sources: [url], destination: dest)
+            } catch {
+                failures.append((url, error))
+                OperationLog.shared.record(.move, sources: [url], destination: dest, succeeded: false)
+            }
         }
         return failures
     }
@@ -118,8 +123,13 @@ final class Store {
         let fm = FileManager.default
         for url in urls {
             let dest = uniqueDestination(for: url, in: directory)
-            do { try fm.copyItem(at: url, to: dest) }
-            catch { failures.append((url, error)) }
+            do {
+                try fm.copyItem(at: url, to: dest)
+                OperationLog.shared.record(.copy, sources: [url], destination: dest)
+            } catch {
+                failures.append((url, error))
+                OperationLog.shared.record(.copy, sources: [url], destination: dest, succeeded: false)
+            }
         }
         return failures
     }
@@ -134,17 +144,30 @@ final class Store {
         }
         do {
             try fm.createDirectory(at: candidate, withIntermediateDirectories: false)
+            OperationLog.shared.record(.createFolder, sources: [candidate], destination: candidate)
             return candidate
-        } catch { return nil }
+        } catch {
+            OperationLog.shared.record(.createFolder, sources: [candidate], destination: candidate, succeeded: false)
+            return nil
+        }
     }
 
     func rename(_ url: URL, to newName: String) -> Bool {
         guard !newName.isEmpty, newName != "/" else { return false }
         let dest = url.deletingLastPathComponent().appendingPathComponent(newName)
         guard dest.path != url.path else { return true }
-        guard !FileManager.default.fileExists(atPath: dest.path) else { return false }
-        do { try FileManager.default.moveItem(at: url, to: dest); return true }
-        catch { return false }
+        guard !FileManager.default.fileExists(atPath: dest.path) else {
+            OperationLog.shared.record(.rename, sources: [url], destination: dest, succeeded: false)
+            return false
+        }
+        do {
+            try FileManager.default.moveItem(at: url, to: dest)
+            OperationLog.shared.record(.rename, sources: [url], destination: dest)
+            return true
+        } catch {
+            OperationLog.shared.record(.rename, sources: [url], destination: dest, succeeded: false)
+            return false
+        }
     }
 
     func trash(_ urls: [URL]) -> Bool {
@@ -155,10 +178,12 @@ final class Store {
             do {
                 // 同步移入废纸篓，保证返回时文件已从原目录消失
                 try fm.trashItem(at: url, resultingItemURL: nil)
+                OperationLog.shared.record(.trash, sources: [url])
             } catch {
                 allOK = false
                 // 个别卷不支持 trashItem 时交给系统废纸篓
                 NSWorkspace.shared.recycle([url])
+                OperationLog.shared.record(.trash, sources: [url])
             }
         }
         return allOK

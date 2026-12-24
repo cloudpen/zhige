@@ -10,6 +10,13 @@ final class CardStageView: NSView {
     override var isFlipped: Bool { true }
 }
 
+/// 独立导线层：只重绘贝塞尔曲线，不牵动画布点阵、小地图与卡片布局
+final class ConnectionOverlayView: NSView {
+    var onDraw: (() -> Void)?
+    override var isFlipped: Bool { true }
+    override func draw(_ dirtyRect: NSRect) { onDraw?() }
+}
+
 /// 单卡聚焦时覆盖其他卡片的暗色遮罩，吞掉鼠标与滚轮事件
 final class CanvasDimOverlay: NSView {
     override func mouseDown(with event: NSEvent) {}
@@ -202,6 +209,7 @@ final class CanvasView: NSView, NodeViewDelegate {
         let removeOnFinish: Bool
     }
     private let cardStage = CardStageView()
+    private let connectionOverlay = ConnectionOverlayView()
     private var cardAnimations: [UUID: CardAnimation] = [:]
     private var animationTimer: Timer?
     private var maximizedNodeID: UUID?
@@ -218,6 +226,8 @@ final class CanvasView: NSView, NodeViewDelegate {
         cardStage.wantsLayer = true
         cardStage.layer?.masksToBounds = true
         addSubview(cardStage)
+        connectionOverlay.onDraw = { [weak self] in self?.drawConnections() }
+        addSubview(connectionOverlay, positioned: .below, relativeTo: cardStage)
         setupNodes()
         if workspace.nodes.isEmpty {
             addNode(at: NSHomeDirectory(), parentID: nil)
@@ -231,6 +241,24 @@ final class CanvasView: NSView, NodeViewDelegate {
     var zoom: CGFloat { CGFloat(workspace.zoom) }
     var pan: NSPoint { NSPoint(x: CGFloat(workspace.panX), y: CGFloat(workspace.panY)) }
 
+    /// 画布背景色：跟随主题、预设莫兰迪色或自定义颜色
+    var canvasBackgroundColor: NSColor {
+        switch workspace.canvasBackground {
+        case .theme: return colors.canvas
+        case .custom: return colorFromHex(workspace.customCanvasColor) ?? colors.canvas
+        default: return workspace.canvasBackground.presetColor ?? colors.canvas
+        }
+    }
+
+    /// 底纹点线颜色随背景明暗自适应，深底用浅点、浅底用深点
+    private var canvasDotColor: NSColor {
+        let bg = canvasBackgroundColor.usingColorSpace(.sRGB) ?? canvasBackgroundColor
+        let lum = 0.2126 * bg.redComponent + 0.7152 * bg.greenComponent + 0.0722 * bg.blueComponent
+        return lum < 0.42
+            ? NSColor(white: 1, alpha: 0.11)
+            : NSColor(white: 0, alpha: 0.09)
+    }
+
     func replaceWorkspace(_ ws: Workspace) {
         restoreMaximized(animated: false)
         cancelAnimations()
@@ -241,6 +269,7 @@ final class CanvasView: NSView, NodeViewDelegate {
         workspace = ws
         FinderColors.enabled = ws.allowFinderColors
         setupNodes()
+        syncNodeRelations()
         relayout()
         ensureVisible()
     }
@@ -341,6 +370,14 @@ final class CanvasView: NSView, NodeViewDelegate {
 
     private func logicalPosition(of node: CanvasNode) -> NSPoint {
         cachedPositions[node.id] ?? NSPoint(x: CGFloat(node.x), y: CGFloat(node.y))
+    }
+
+    /// 导线绘制使用的实时卡片帧：开合动画期间跟随卡片实际位置，避免线与卡片脱节
+    private func visualFrame(for node: CanvasNode) -> NSRect {
+        if let view = nodeViews[node.id], let anim = cardAnimations[node.id] {
+            return anim.inStage ? screenFrame(fromLogical: view.frame) : view.frame
+        }
+        return nodeFrame(for: node)
     }
 
     // MARK: - 树状递归布局（保证父子并排、兄弟不重叠）
@@ -490,6 +527,7 @@ final class CanvasView: NSView, NodeViewDelegate {
             mv.frame = maximizedFrame()
             mv.alphaValue = 1
         }
+        updateConnections()
         needsDisplay = true
     }
 
@@ -498,6 +536,7 @@ final class CanvasView: NSView, NodeViewDelegate {
         syncCardStage()
         for view in nodeViews.values { view.zoomScale = zoom }
         syncMinimizedIcons()
+        updateConnections()
         needsDisplay = true
     }
 
@@ -598,6 +637,7 @@ final class CanvasView: NSView, NodeViewDelegate {
     override func layout() {
         super.layout()
         syncCardStage()
+        updateConnections()
         if !dimOverlay.isDescendant(of: self) { return }
         dimOverlay.frame = bounds
         if let mid = maximizedNodeID, let mv = nodeViews[mid], !cardAnimations.keys.contains(mid) {
@@ -725,6 +765,40 @@ final class CanvasView: NSView, NodeViewDelegate {
         needsDisplay = true
     }
 
+    /// 启动时或切换工作区后校正已保存的父子关系，保证旧版工作区也能正确连线
+    func repairNodeRelations() {
+        if syncNodeRelations() { relayout() }
+    }
+
+    /// 按磁盘目录层级重建卡片父子关系，确保移动/改名后导线与分支高亮指向新的上级卡片
+    @discardableResult
+    private func syncNodeRelations() -> Bool {
+        var idByPath: [String: UUID] = [:]
+        for node in workspace.nodes where !node.isSearchCard {
+            if idByPath[node.path] == nil { idByPath[node.path] = node.id }
+        }
+        var changed = false
+        for i in workspace.nodes.indices {
+            let node = workspace.nodes[i]
+            if node.isSearchCard {
+                if node.parentID != nil {
+                    workspace.nodes[i].parentID = nil
+                    changed = true
+                }
+                continue
+            }
+            let parentPath = (node.path as NSString).deletingLastPathComponent
+            let parentID = idByPath[parentPath]
+            if parentID == node.id { continue }
+            if workspace.nodes[i].parentID != parentID {
+                workspace.nodes[i].parentID = parentID
+                changed = true
+            }
+        }
+        if changed { onDirty?() }
+        return changed
+    }
+
     private func syncOpenBranchColors() {
         var map: [UUID: [String: NSColor]] = [:]
         for node in workspace.nodes {
@@ -790,6 +864,7 @@ final class CanvasView: NSView, NodeViewDelegate {
             }
         }
         needsDisplay = true
+        updateConnections()
         if animationTimer == nil {
             let timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
                 self?.tickAnimations()
@@ -805,7 +880,7 @@ final class CanvasView: NSView, NodeViewDelegate {
         for (id, anim) in cardAnimations {
             let raw = anim.duration > 0 ? (now - anim.begin) / anim.duration : 1
             let t = max(0, min(1, raw))
-            let e = 1 - pow(1 - t, 3)
+            let e = 1 - pow(1 - t, 4)
             let f = NSRect(
                 x: anim.from.origin.x + (anim.to.origin.x - anim.from.origin.x) * e,
                 y: anim.from.origin.y + (anim.to.origin.y - anim.from.origin.y) * e,
@@ -827,7 +902,7 @@ final class CanvasView: NSView, NodeViewDelegate {
             animationTimer?.invalidate()
             animationTimer = nil
         }
-        needsDisplay = true
+        updateConnections()
     }
 
     private func adjustPanToReveal(_ rect: NSRect) {
@@ -837,8 +912,13 @@ final class CanvasView: NSView, NodeViewDelegate {
         else if rect.maxX > bounds.width - 24 { dx = bounds.width - 24 - rect.maxX }
         if rect.minY < 24 { dy = 24 - rect.minY }
         else if rect.maxY > bounds.height - 24 { dy = bounds.height - 24 - rect.maxY }
+        guard dx != 0 || dy != 0 else { return }
         workspace.panX += Double(dx)
         workspace.panY += Double(dy)
+        // 平移后必须同步逻辑容器 bounds，否则卡片渲染位置与导线换算所用 pan 不一致
+        syncCardStage()
+        updateConnections()
+        needsDisplay = true
     }
 
     func applyAppearance() {
@@ -1163,10 +1243,9 @@ final class CanvasView: NSView, NodeViewDelegate {
     // MARK: - 绘制
 
     override func draw(_ dirtyRect: NSRect) {
-        colors.canvas.setFill()
+        canvasBackgroundColor.setFill()
         bounds.fill()
         drawPattern()
-        drawConnections()
         drawMiniMap()
     }
 
@@ -1174,8 +1253,8 @@ final class CanvasView: NSView, NodeViewDelegate {
         let spacing: CGFloat = max(14, 26 * zoom)
         let offsetX = pan.x.truncatingRemainder(dividingBy: spacing)
         let offsetY = pan.y.truncatingRemainder(dividingBy: spacing)
-        colors.dot.setFill()
-        colors.dot.setStroke()
+        canvasDotColor.setFill()
+        canvasDotColor.setStroke()
 
         switch workspace.pattern {
         case .dots:
@@ -1213,14 +1292,21 @@ final class CanvasView: NSView, NodeViewDelegate {
         }
     }
 
+    /// 只标记轻量导线层重绘，不牵动画布点阵、小地图与卡片布局
+    private func updateConnections() {
+        if connectionOverlay.frame != bounds { connectionOverlay.frame = bounds }
+        connectionOverlay.needsDisplay = true
+    }
+
     private func drawConnections() {
         for node in workspace.nodes {
             guard let pid = node.parentID,
                   let parent = workspace.nodes.first(where: { $0.id == pid }),
                   let parentView = nodeViews[pid],
-                  let childView = nodeViews[node.id] else { continue }
-            let parentFrame = nodeFrame(for: parent)
-            let childFrame = nodeFrame(for: node)
+                  let childView = nodeViews[node.id],
+                  !childView.isHidden, childView.alphaValue > 0.01 else { continue }
+            let parentFrame = visualFrame(for: parent)
+            let childFrame = visualFrame(for: node)
             let p1 = parentFrame.origin
             let p2 = childFrame.origin
             let ps = parentFrame.size
@@ -1230,33 +1316,40 @@ final class CanvasView: NSView, NodeViewDelegate {
             case .treeDown:
                 start = NSPoint(x: p1.x + ps.width / 2, y: p1.y + ps.height)
                 end = NSPoint(x: p2.x + cs.width / 2, y: p2.y)
-                c1 = NSPoint(x: start.x, y: start.y + (end.y - start.y) * 0.5)
-                c2 = NSPoint(x: end.x, y: end.y - (end.y - start.y) * 0.5)
+                let dy = end.y - start.y
+                c1 = NSPoint(x: start.x, y: start.y + dy * 0.55)
+                c2 = NSPoint(x: end.x, y: end.y - dy * 0.55)
             case .radial:
                 start = NSPoint(x: p1.x + ps.width / 2, y: p1.y + ps.height / 2)
                 end = NSPoint(x: p2.x + cs.width / 2, y: p2.y + cs.height / 2)
-                c1 = NSPoint(x: (start.x + end.x) / 2, y: start.y)
-                c2 = NSPoint(x: (start.x + end.x) / 2, y: end.y)
+                let mx = (start.x + end.x) / 2
+                c1 = NSPoint(x: mx, y: start.y)
+                c2 = NSPoint(x: mx, y: end.y)
             default:
                 if !parent.minimized, let rowY = parentView.fileList.rowCenterY(for: node.path) {
                     // rowCenterY 为卡片逻辑坐标，需按当前画布缩放换算到屏幕坐标
                     let scale = ps.height / max(1, parentView.bounds.height)
-                    let y = p1.y + (36 + rowY) * scale
-                    start = NSPoint(x: p1.x + ps.width,
-                                    y: min(p1.y + ps.height - 8, max(p1.y + 36 * scale, y)))
+                    let tableTop = p1.y + (36 + 32) * scale
+                    let tableBottom = p1.y + ps.height - 8 * scale
+                    let y = min(tableBottom, max(tableTop, p1.y + (36 + rowY) * scale))
+                    start = NSPoint(x: p1.x + ps.width, y: y)
                 } else {
                     start = NSPoint(x: p1.x + ps.width, y: p1.y + ps.height / 2)
                 }
                 end = NSPoint(x: p2.x, y: p2.y + cs.height / 2)
-                let dx = max(38, (end.x - start.x) * 0.5)
-                c1 = NSPoint(x: start.x + dx, y: start.y)
-                c2 = NSPoint(x: end.x - dx, y: end.y)
+                // 控制点沿起止方向水平伸展，避免间距收窄或反向时曲线回折
+                let span = end.x - start.x
+                let handle = max(24, min(abs(span) * 0.5, 96))
+                let sign: CGFloat = span >= 0 ? 1 : -1
+                c1 = NSPoint(x: start.x + handle * sign, y: start.y)
+                c2 = NSPoint(x: end.x - handle * sign, y: end.y)
             }
             let path = NSBezierPath()
             path.move(to: start)
             path.curve(to: end, controlPoint1: c1, controlPoint2: c2)
+            path.lineCapStyle = .round
             childView.branchColor.withAlphaComponent(0.9).setStroke()
-            path.lineWidth = max(1.6, min(3, 2.2 * zoom))
+            path.lineWidth = max(1.8, min(3.2, 2.4 * zoom))
             path.stroke()
         }
     }
@@ -1414,9 +1507,9 @@ final class CanvasView: NSView, NodeViewDelegate {
                     self.nodeViews[self.workspace.nodes[i].id]?.updateNodeURL(URL(fileURLWithPath: path))
                 }
             }
+            self.syncNodeRelations()
             self.refreshAll()
-            self.syncOpenBranchColors()
-            self.needsDisplay = true
+            self.relayout()
             if !failures.isEmpty {
                 let alert = NSAlert()
                 alert.messageText = "部分文件操作失败"
@@ -1450,7 +1543,19 @@ final class CanvasView: NSView, NodeViewDelegate {
 
     func nodeViewDidChange(_ view: NodeView) {
         if minimizedIcons[view.nodeID] != nil { syncMinimizedIcons() }
+        if syncNodeRelations() {
+            relayout()
+        } else {
+            syncOpenBranchColors()
+            updateConnections()
+            needsDisplay = true
+        }
         delegate?.canvasViewDidChange(self)
+    }
+
+    func nodeViewDidScroll(_ view: NodeView) {
+        updateConnections()
+        needsDisplay = true
     }
 
     func nodeView(_ view: NodeView, didSelect urls: [URL]) {

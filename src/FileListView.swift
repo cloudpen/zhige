@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 protocol FileListViewDelegate: AnyObject {
     func fileListView(_ view: FileListView, didOpenFolder url: URL, from nodeID: UUID)
     func fileListViewDidChange(_ view: FileListView)
+    func fileListViewDidScroll(_ view: FileListView)
     func fileListView(_ view: FileListView, didSelect urls: [URL])
     func fileListView(_ view: FileListView, didRequestSort field: SortField)
     func fileListView(_ view: FileListView, didChangeFilter kind: FileFilterKind, ext: String?)
@@ -305,9 +306,57 @@ final class FileListTableView: NSTableView {
     var onCopy: (() -> Void)?
     var onPaste: (() -> Void)?
     var onDragEnd: (() -> Void)?
+    var dragHoverHandler: ((Bool) -> Void)?
+    var resolveDropRow: ((NSPoint) -> Int)?
     var validateDropHandler: ((NSDraggingInfo, Int) -> NSDragOperation)?
     var acceptDropHandler: ((NSDraggingInfo, Int) -> Bool)?
     private(set) var contextRow: Int = -1
+    private var dragStartWindow: NSPoint?
+    private var dragOriginRow: Int = -1
+    private var dragInitialSelection: IndexSet = []
+    private var customDragStarted = false
+
+    override func mouseDown(with event: NSEvent) {
+        super.mouseDown(with: event)
+        dragStartWindow = event.locationInWindow
+        dragOriginRow = row(at: convert(event.locationInWindow, from: nil))
+        dragInitialSelection = selectedRowIndexes
+        customDragStarted = false
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let start = dragStartWindow, !customDragStarted else { return }
+        let cur = event.locationInWindow
+        guard abs(cur.x - start.x) > 2.5 || abs(cur.y - start.y) > 2.5 else { return }
+        customDragStarted = true
+        let rows = dragInitialSelection.contains(dragOriginRow)
+            ? dragInitialSelection : IndexSet(integer: dragOriginRow)
+        guard !rows.isEmpty else { return }
+        let provider = dataSource as? FileListView
+        let items = rows.compactMap { provider?.draggingItem(forRow: $0) }
+        guard !items.isEmpty else { return }
+        beginDraggingSession(with: items, event: event, source: self)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        dragStartWindow = nil
+        dragOriginRow = -1
+        dragInitialSelection = []
+        customDragStarted = false
+        super.mouseUp(with: event)
+    }
+
+    override func draggingSession(_ session: NSDraggingSession,
+                                  sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        [.move, .copy]
+    }
+
+    override func draggingSession(_ session: NSDraggingSession,
+                                  endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        customDragStarted = false
+        dragHoverHandler?(false)
+        onDragEnd?()
+    }
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -340,13 +389,25 @@ final class FileListTableView: NSTableView {
 
     override func menu(for event: NSEvent) -> NSMenu? { menu }
 
-    private func handleValidate(_ info: NSDraggingInfo) -> NSDragOperation {
-        let row = row(at: convert(info.draggingLocation, from: nil))
-        return validateDropHandler?(info, row) ?? []
+    private func dropRow(for info: NSDraggingInfo) -> Int {
+        let p = convert(info.draggingLocation, from: nil)
+        return resolveDropRow?(p) ?? row(at: p)
     }
 
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { handleValidate(sender) }
-    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { handleValidate(sender) }
+    private func handleValidate(_ info: NSDraggingInfo) -> NSDragOperation {
+        let op = validateDropHandler?(info, dropRow(for: info)) ?? []
+        dragHoverHandler?(op != [])
+        return op
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        _ = super.draggingEntered(sender)
+        return handleValidate(sender)
+    }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        _ = super.draggingUpdated(sender)
+        return handleValidate(sender)
+    }
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
         super.draggingExited(sender)
@@ -356,9 +417,11 @@ final class FileListTableView: NSTableView {
     override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { true }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        let row = row(at: convert(sender.draggingLocation, from: nil))
+        let row = dropRow(for: sender)
         let ok = acceptDropHandler?(sender, row) ?? false
+        _ = super.performDragOperation(sender)
         onDragEnd?()
+        dragHoverHandler?(false)
         return ok
     }
 
@@ -379,10 +442,11 @@ final class FileListTableView: NSTableView {
 
 // MARK: - 文件列表
 
-final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate,
-                          NSDraggingSource, NSMenuDelegate {
+final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
     let nodeID: UUID
     weak var delegate: FileListViewDelegate?
+    var zoomScale: CGFloat = 1
+    var onDragHover: ((Bool) -> Void)?
     var directoryURL: URL
     var colors: ThemeColors
     var sortField: SortField = .date
@@ -512,6 +576,8 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         tableView.delegate = self
         tableView.validateDropHandler = { [weak self] info, row in self?.validateDrop(info, row: row) ?? [] }
         tableView.acceptDropHandler = { [weak self] info, row in self?.acceptDrop(info, row: row) ?? false }
+        tableView.resolveDropRow = { [weak self] p in self?.resolvedDropRow(at: p) ?? -1 }
+        tableView.dragHoverHandler = { [weak self] on in self?.onDragHover?(on) }
         tableView.registerForDraggedTypes([.fileURL, internalDragType])
         tableView.target = self
         tableView.doubleAction = #selector(doubleClickRow)
@@ -522,11 +588,17 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         }
         tableView.onCopy = { [weak self] in self?.copySelected() }
         tableView.onPaste = { [weak self] in self?.pasteHere() }
-        tableView.onDragEnd = { [weak self] in self?.setDropTargetRow(-1) }
+        tableView.onDragEnd = { [weak self] in
+            self?.setDropTargetRow(-1)
+            self?.onDragHover?(false)
+        }
         let menu = NSMenu()
         menu.delegate = self
         tableView.menu = menu
         scrollView.documentView = tableView
+        NotificationCenter.default.addObserver(self, selector: #selector(listDidScroll),
+                                               name: NSView.boundsDidChangeNotification,
+                                               object: scrollView.contentView)
 
         mainColumn.width = 456
         mainColumn.resizingMask = NSTableColumn.ResizingOptions.autoresizingMask
@@ -786,22 +858,61 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         }
     }
 
+    @objc private func listDidScroll() {
+        delegate?.fileListViewDidScroll(self)
+    }
+
     // MARK: - 拖拽源
 
-    func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> (any NSPasteboardWriting)? {
-        guard row < entries.count else { return nil }
-        let url = entries[row].url
+    func pasteboardItem(forRow row: Int) -> NSPasteboardItem? {
+        guard row >= 0, row < entries.count else { return nil }
         let item = NSPasteboardItem()
-        item.setString(url.absoluteString, forType: .fileURL)
+        item.setString(entries[row].url.absoluteString, forType: .fileURL)
         item.setString(nodeID.uuidString, forType: internalDragType)
         return item
     }
 
-    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
-        context == .outsideApplication ? [.copy, .move] : [.move, .copy]
+    func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> (any NSPasteboardWriting)? {
+        pasteboardItem(forRow: row)
+    }
+
+    /// 自定义拖拽提前触发，附带图标与文件名的拖影，保证拖动反馈清晰
+    func draggingItem(forRow row: Int) -> NSDraggingItem? {
+        guard let item = pasteboardItem(forRow: row) else { return nil }
+        let di = NSDraggingItem(pasteboardWriter: item)
+        let entry = entries[row]
+        let font = AppFonts.font(12, weight: .medium)
+        let name = entry.name as NSString
+        let width = min(260, max(130, name.size(withAttributes: [.font: font]).width + 46))
+        let image = NSImage(size: NSSize(width: width, height: 32))
+        image.lockFocus()
+        NSWorkspace.shared.icon(forFile: entry.url.path).draw(in: NSRect(x: 3, y: 4, width: 24, height: 24))
+        name.draw(in: NSRect(x: 34, y: 7, width: width - 38, height: 20),
+                  withAttributes: [.font: font, .foregroundColor: NSColor.labelColor])
+        image.unlockFocus()
+        di.setDraggingFrame(NSRect(x: 0, y: 0, width: width, height: 32), contents: image)
+        return di
     }
 
     // MARK: - 拖拽目标（拖到目录行进入该子目录，拖到列表空白处进入卡片根目录）
+
+    /// 低缩放下行高很小，按屏幕像素折算容差，自动吸附到邻近的目录行
+    private func resolvedDropRow(at point: NSPoint) -> Int {
+        let exact = tableView.row(at: point)
+        let rowH = max(1, tableView.rowHeight)
+        let tolerance = max(rowH * 0.85, 20 / max(0.22, zoomScale))
+        var bestRow = -1
+        var bestDist = CGFloat.greatestFiniteMagnitude
+        for i in 0..<entries.count where entries[i].isDirectory {
+            let center = CGFloat(i) * rowH + rowH / 2
+            let d = abs(center - point.y)
+            if d <= tolerance && d < bestDist {
+                bestDist = d
+                bestRow = i
+            }
+        }
+        return bestRow >= 0 ? bestRow : exact
+    }
 
     private func draggedURLs(from info: NSDraggingInfo) -> ([URL], UUID?) {
         let pb = info.draggingPasteboard
@@ -1158,6 +1269,7 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             }
             try? fm.removeItem(at: tmp)
         }
+        OperationLog.shared.record(.compress, sources: urls, destination: zipURL)
         reload()
         _ = selectAndScroll(to: zipURL)
     }
@@ -1174,12 +1286,16 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                 let result = ext == "zip"
                     ? runTool("/usr/bin/ditto", ["-x", "-k", archive.path, dest.path])
                     : runTool("/usr/bin/tar", ["-xf", archive.path, "-C", dest.path])
-                if !result.0 {
+                if result.0 {
+                    OperationLog.shared.record(.extract, sources: [archive], destination: dest)
+                } else {
                     try? fm.removeItem(at: dest)
                     NSWorkspace.shared.open(archive)
+                    OperationLog.shared.record(.extract, sources: [archive], destination: dest, succeeded: false)
                     showError("无法解压缩", "\(archive.lastPathComponent)：\(result.1)\n已交给系统默认应用尝试打开。")
                 }
             } catch {
+                OperationLog.shared.record(.extract, sources: [archive], succeeded: false)
                 showError("解压缩失败", error.localizedDescription)
                 break
             }

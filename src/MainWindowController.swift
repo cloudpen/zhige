@@ -39,7 +39,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     private var collection: WorkspaceCollection
     private let canvas: CanvasView
     private let sidebar = SidebarView(colors: Formatters.colorForTheme(.dark))
-    private let sideContainer = NSView()
+    private let sideContainer = NSVisualEffectView()
     private let sideScroll = NSScrollView()
     private let toolbar = NSView()
     private var layoutBtn = NSButton()
@@ -54,6 +54,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     private var helpBtn = NSButton()
     private var sideWidthConstraint: NSLayoutConstraint?
     private var sidebarMenuItem: NSMenuItem?
+    private var operationLogMenuItem: NSMenuItem?
     private let searchResults = FlippedContainerView()
     private let searchHeader = NSView()
     private let searchScopeControl = NSSegmentedControl(
@@ -80,6 +81,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     init() {
         let loaded = Store.shared.loadCollection()
         AppFonts.set(loaded.fontSize)
+        OperationLog.shared.enabled = loaded.logFileOperations
         self.collection = loaded
         let canvas = CanvasView(workspace: loaded.workspaces[loaded.activeIndex])
         self.canvas = canvas
@@ -93,6 +95,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         window.title = ""
         window.titleVisibility = .visible
         window.titlebarAppearsTransparent = true
+        window.isOpaque = false
+        window.backgroundColor = .clear
         window.minSize = NSSize(width: 980, height: 600)
         window.isMovableByWindowBackground = false
         super.init(window: window)
@@ -107,6 +111,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
                 self?.persist()
             }
         }
+        canvas.repairNodeRelations()
         setupUI()
         setupMenus()
         setupShortcutMonitor()
@@ -139,6 +144,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         for observer in volumeObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
     }
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        sideContainer.state = .active
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        sideContainer.state = .inactive
+    }
+
     func windowWillClose(_ notification: Notification) {
         persistDebounce?.invalidate()
         persistDebounce = nil
@@ -154,7 +167,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     private func setupUI() {
         guard let content = window?.contentView else { return }
         sideContainer.translatesAutoresizingMaskIntoConstraints = false
-        sideContainer.wantsLayer = true
+        sideContainer.material = .sidebar
+        sideContainer.blendingMode = .behindWindow
+        sideContainer.state = .active
+        sideContainer.isEmphasized = false
         toolbar.translatesAutoresizingMaskIntoConstraints = false
         canvas.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(canvas)
@@ -402,7 +418,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             ("拖动文件到节点", "移动文件；按住 ⌥ 复制"),
             ("双击文件夹 / 文件", "展开为新分支 / 系统默认打开"),
             ("空格（选中文件）", "Quick Look 快速查看，再按空格或 Esc 关闭"),
-            ("工具栏「外观与字号」", "主题、卡片样式、配色、底纹与界面字号（9–16 pt 或自定义）"),
+            ("工具栏「外观与字号」", "主题、卡片样式、配色、底纹、画布背景色；「字号」子菜单设为 9–16 pt 或自定义"),
             ("卡片右上角筛选按钮", "按扩展名、文件夹或类别筛选，支持按名称筛选"),
             ("拖动表头列分隔线", "调整 Name / Size / Date Modified 列宽"),
             ("文件右键菜单", "打开方式、压缩 / 解压缩、在此处打开终端"),
@@ -491,7 +507,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         sidebarMenuItem?.title = collection.sidebarVisible ? "隐藏左侧面板" : "显示左侧面板"
         window?.appearance = theme == .system ? nil : NSAppearance(named: isDark ? .darkAqua : .aqua)
         toolbar.layer?.backgroundColor = c.cardHeader.cgColor
-        sideContainer.layer?.backgroundColor = c.sidebar.cgColor
+        sideContainer.state = window?.isKeyWindow == true ? .active : .inactive
         sidebar.colors = c
         searchResults.layer?.backgroundColor = c.card.cgColor
         searchResults.layer?.borderColor = Palette.color(0).withAlphaComponent(0.55).cgColor
@@ -545,7 +561,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
                 ("Pictures", home + "/Pictures", "photo.fill", "favPictures"),
                 ("Movies", home + "/Movies", "film", "favMovies"),
                 ("Music", home + "/Music", "music.note", "favMusic"),
-                ("Applications", home + "/Applications", "square.grid.2x2", "favApplications")
+                ("Applications", "/Applications", "square.grid.2x2", "favApplications")
             ]
             for (title, path, sym, key) in common
                 where show[key] && FileManager.default.fileExists(atPath: path) {
@@ -770,6 +786,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         fileMenu.addItem(withTitle: "添加收藏…", action: #selector(addFavorite), keyEquivalent: "")
         fileMenu.addItem(withTitle: "在 Finder 中显示所选", action: #selector(revealSelectedInFinder), keyEquivalent: "r")
         fileMenu.addItem(NSMenuItem.separator())
+        let logItem = NSMenuItem(title: "记录文件操作", action: #selector(toggleOperationLog), keyEquivalent: "")
+        logItem.target = self
+        logItem.state = collection.logFileOperations ? .on : .off
+        fileMenu.addItem(logItem)
+        operationLogMenuItem = logItem
+        let logViewItem = NSMenuItem(title: "操作记录…", action: #selector(showOperationLog), keyEquivalent: "L")
+        logViewItem.keyEquivalentModifierMask = [.command, .shift]
+        logViewItem.target = self
+        fileMenu.addItem(logViewItem)
+        fileMenu.addItem(NSMenuItem.separator())
         fileMenu.addItem(withTitle: "清空画布（不删除文件）", action: #selector(clearCanvas), keyEquivalent: "")
         let fileItem = NSMenuItem()
         fileItem.submenu = fileMenu
@@ -822,6 +848,26 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
 
     @objc private func showAbout() {
         AboutWindowController.shared.show()
+    }
+
+    @objc private func toggleOperationLog(_ sender: NSMenuItem) {
+        collection.logFileOperations.toggle()
+        OperationLog.shared.enabled = collection.logFileOperations
+        sender.state = collection.logFileOperations ? .on : .off
+        OperationLogWindowController.shared.syncEnabled(collection.logFileOperations)
+        persist()
+    }
+
+    @objc private func showOperationLog() {
+        let wc = OperationLogWindowController.shared
+        wc.onToggleEnabled = { [weak self] on in
+            guard let self = self else { return }
+            self.collection.logFileOperations = on
+            OperationLog.shared.enabled = on
+            self.operationLogMenuItem?.state = on ? .on : .off
+            self.persist()
+        }
+        wc.show(enabled: collection.logFileOperations)
     }
 
     @objc func openFolders() {
@@ -1042,27 +1088,40 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         pat.submenu = patSub
         menu.addItem(pat)
 
+        let bg = NSMenuItem(title: "画布背景色", action: nil, keyEquivalent: "")
+        let bgSub = NSMenu()
+        for b in CanvasBackground.allCases {
+            let item = NSMenuItem(title: b.rawValue, action: #selector(setCanvasBackground(_:)), keyEquivalent: "")
+            item.representedObject = b.rawValue
+            item.state = canvas.workspace.canvasBackground == b ? .on : .off
+            item.target = self
+            bgSub.addItem(item)
+        }
+        bg.submenu = bgSub
+        menu.addItem(bg)
+
         let tint = NSMenuItem(title: "子分支继承配色", action: #selector(toggleTint(_:)), keyEquivalent: "")
         tint.state = canvas.workspace.tintSubfolders ? .on : .off
         tint.target = self
         menu.addItem(tint)
 
         menu.addItem(NSMenuItem.separator())
-        let fontTitle = NSMenuItem(title: "字号（当前 \(Int(collection.fontSize.rounded())) pt）", action: nil, keyEquivalent: "")
-        fontTitle.isEnabled = false
-        menu.addItem(fontTitle)
+        let fontItem = NSMenuItem(title: "字号（当前 \(Int(collection.fontSize.rounded())) pt）", action: nil, keyEquivalent: "")
+        let fontSub = NSMenu()
         for size in [9, 10, 11, 12, 13, 14, 15, 16] {
             let item = NSMenuItem(title: "\(size) pt\(size == 11 ? "（默认）" : "")",
                                   action: #selector(selectFontSize(_:)), keyEquivalent: "")
             item.representedObject = size
             item.state = Int(collection.fontSize.rounded()) == size ? .on : .off
             item.target = self
-            menu.addItem(item)
+            fontSub.addItem(item)
         }
-        menu.addItem(NSMenuItem.separator())
+        fontSub.addItem(NSMenuItem.separator())
         let custom = NSMenuItem(title: "自定义字号…", action: #selector(customFontSize), keyEquivalent: "")
         custom.target = self
-        menu.addItem(custom)
+        fontSub.addItem(custom)
+        fontItem.submenu = fontSub
+        menu.addItem(fontItem)
 
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: appearanceBtn.bounds.height - 4), in: appearanceBtn)
     }
@@ -1124,6 +1183,35 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         canvas.workspace.pattern = p
         canvas.needsDisplay = true
         persist()
+    }
+
+    @objc private func setCanvasBackground(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let b = CanvasBackground(rawValue: raw) else { return }
+        if b == .custom {
+            chooseCanvasBackgroundColor()
+            return
+        }
+        canvas.workspace.canvasBackground = b
+        canvas.needsDisplay = true
+        persist()
+    }
+
+    @objc private func chooseCanvasBackgroundColor() {
+        let panel = NSColorPanel.shared
+        panel.showsAlpha = false
+        panel.color = colorFromHex(canvas.workspace.customCanvasColor) ?? canvas.canvasBackgroundColor
+        panel.setTarget(self)
+        panel.setAction(#selector(canvasBackgroundColorChanged(_:)))
+        panel.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc private func canvasBackgroundColorChanged(_ sender: NSColorPanel) {
+        canvas.workspace.customCanvasColor = hexFromColor(sender.color)
+        canvas.workspace.canvasBackground = .custom
+        canvas.needsDisplay = true
+        canvas.onDirty?()
     }
 
     @objc private func toggleTint(_ sender: NSMenuItem) {

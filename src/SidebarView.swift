@@ -191,7 +191,8 @@ final class SidebarView: NSView {
     // MARK: - 绘制
 
     override func draw(_ dirtyRect: NSRect) {
-        colors.sidebar.setFill()
+        // 半透明叠加在 NSVisualEffectView 毛玻璃上，透出桌面壁纸的同时保留主题色调
+        colors.sidebar.withAlphaComponent(0.42).setFill()
         bounds.fill()
 
         for (idx, row) in rows.enumerated() {

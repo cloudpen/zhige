@@ -38,6 +38,50 @@ enum BackgroundPattern: String, Codable, CaseIterable {
     case crosses = "十字"
 }
 
+/// 画布背景色方案（默认跟随主题，可自选莫兰迪色或自定义颜色）
+enum CanvasBackground: String, Codable, CaseIterable {
+    case theme = "跟随主题"
+    case paper = "宣纸"
+    case mist = "雾蓝"
+    case celadon = "青瓷"
+    case sand = "砂岩"
+    case ink = "墨玉"
+    case charcoal = "玄灰"
+    case custom = "自定义…"
+
+    /// 预设背景色；跟随主题与自定义返回 nil
+    var presetColor: NSColor? {
+        switch self {
+        case .paper: return NSColor(srgbRed: 0.945, green: 0.929, blue: 0.902, alpha: 1)
+        case .mist: return NSColor(srgbRed: 0.867, green: 0.894, blue: 0.914, alpha: 1)
+        case .celadon: return NSColor(srgbRed: 0.867, green: 0.902, blue: 0.878, alpha: 1)
+        case .sand: return NSColor(srgbRed: 0.910, green: 0.875, blue: 0.820, alpha: 1)
+        case .ink: return NSColor(srgbRed: 0.149, green: 0.165, blue: 0.180, alpha: 1)
+        case .charcoal: return NSColor(srgbRed: 0.110, green: 0.118, blue: 0.133, alpha: 1)
+        case .theme, .custom: return nil
+        }
+    }
+}
+
+/// 解析 #RRGGBB 格式的 sRGB 颜色
+func colorFromHex(_ hex: String) -> NSColor? {
+    let s = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard s.hasPrefix("#"), s.count == 7,
+          let v = UInt(s.dropFirst(), radix: 16) else { return nil }
+    return NSColor(srgbRed: CGFloat((v >> 16) & 0xFF) / 255,
+                   green: CGFloat((v >> 8) & 0xFF) / 255,
+                   blue: CGFloat(v & 0xFF) / 255, alpha: 1)
+}
+
+/// 将颜色序列化为 #RRGGBB
+func hexFromColor(_ color: NSColor) -> String {
+    let c = color.usingColorSpace(.sRGB) ?? color
+    return String(format: "#%02X%02X%02X",
+                  Int((c.redComponent * 255).rounded()),
+                  Int((c.greenComponent * 255).rounded()),
+                  Int((c.blueComponent * 255).rounded()))
+}
+
 /// 卡片配色方案（在明暗主题基础上叠加色调，宣纸原色为默认）
 enum CardPalette: String, Codable, CaseIterable {
     case paper = "宣纸原色"
@@ -234,6 +278,8 @@ struct Workspace: Codable {
     var theme: CanvasTheme = .dark
     var cardPalette: CardPalette = .paper
     var pattern: BackgroundPattern = .dots
+    var canvasBackground: CanvasBackground = .theme
+    var customCanvasColor: String = ""
     var tintSubfolders: Bool = false
     var allowFinderColors: Bool = false
     var favorites: [String] = []
@@ -246,6 +292,7 @@ struct Workspace: Codable {
 
     enum CodingKeys: String, CodingKey {
         case id, name, nodes, panX, panY, zoom, layoutMode, appearance, theme, cardPalette, pattern
+        case canvasBackground, customCanvasColor
         case tintSubfolders, allowFinderColors, favorites, recents, sortField, sortAscending, updatedAt
     }
 
@@ -262,6 +309,8 @@ struct Workspace: Codable {
         theme = try c.decodeIfPresent(CanvasTheme.self, forKey: .theme) ?? .dark
         cardPalette = try c.decodeIfPresent(CardPalette.self, forKey: .cardPalette) ?? .paper
         pattern = try c.decodeIfPresent(BackgroundPattern.self, forKey: .pattern) ?? .dots
+        canvasBackground = try c.decodeIfPresent(CanvasBackground.self, forKey: .canvasBackground) ?? .theme
+        customCanvasColor = try c.decodeIfPresent(String.self, forKey: .customCanvasColor) ?? ""
         tintSubfolders = try c.decodeIfPresent(Bool.self, forKey: .tintSubfolders) ?? false
         allowFinderColors = try c.decodeIfPresent(Bool.self, forKey: .allowFinderColors) ?? false
         favorites = try c.decodeIfPresent([String].self, forKey: .favorites) ?? []
@@ -306,18 +355,21 @@ struct WorkspaceCollection: Codable {
     var fontSize: Double = 11
     var sidebarVisible: Bool = true
     var sidebarItems: SidebarItems = SidebarItems()
+    var logFileOperations: Bool = false
 
     enum CodingKeys: String, CodingKey {
-        case workspaces, activeIndex, fontSize, sidebarVisible, sidebarItems
+        case workspaces, activeIndex, fontSize, sidebarVisible, sidebarItems, logFileOperations
     }
 
     init() {}
 
-    init(workspaces: [Workspace], activeIndex: Int = 0, fontSize: Double = 11, sidebarVisible: Bool = true) {
+    init(workspaces: [Workspace], activeIndex: Int = 0, fontSize: Double = 11,
+         sidebarVisible: Bool = true, logFileOperations: Bool = false) {
         self.workspaces = workspaces
         self.activeIndex = activeIndex
         self.fontSize = fontSize
         self.sidebarVisible = sidebarVisible
+        self.logFileOperations = logFileOperations
     }
 
     init(from decoder: Decoder) throws {
@@ -327,6 +379,7 @@ struct WorkspaceCollection: Codable {
         fontSize = try c.decodeIfPresent(Double.self, forKey: .fontSize) ?? 11
         sidebarVisible = try c.decodeIfPresent(Bool.self, forKey: .sidebarVisible) ?? true
         sidebarItems = try c.decodeIfPresent(SidebarItems.self, forKey: .sidebarItems) ?? SidebarItems()
+        logFileOperations = try c.decodeIfPresent(Bool.self, forKey: .logFileOperations) ?? false
     }
 }
 
@@ -408,7 +461,7 @@ enum Formatters {
         let (tint, cardMix, headerMix, canvasMix) = baseTheme.resolvedIsDark ? t.dark : t.light
         let canvas: NSColor
         if palette == .ink && !theme.resolvedIsDark {
-            canvas = mix(NSColor(srgbRed: 0.945, green: 0.935, blue: 0.910, alpha: 1), tint, canvasMix)
+            canvas = mix(NSColor.white, tint, canvasMix)
         } else {
             canvas = mix(base.canvas, tint, canvasMix)
         }
@@ -449,7 +502,7 @@ enum Formatters {
             )
         case false:
             return ThemeColors(
-                canvas: NSColor(srgbRed: 0.945, green: 0.935, blue: 0.910, alpha: 1),
+                canvas: .white,
                 sidebar: NSColor(srgbRed: 0.925, green: 0.915, blue: 0.892, alpha: 1),
                 card: NSColor(srgbRed: 0.985, green: 0.980, blue: 0.965, alpha: 1),
                 cardHeader: NSColor(srgbRed: 0.960, green: 0.950, blue: 0.930, alpha: 1),

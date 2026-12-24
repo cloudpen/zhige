@@ -13,6 +13,7 @@ protocol NodeViewDelegate: AnyObject {
     func nodeView(_ view: NodeView, didDropFiles urls: [URL], into directory: URL,
                   from sourceNodeID: UUID?, copy: Bool)
     func nodeViewDidChange(_ view: NodeView)
+    func nodeViewDidScroll(_ view: NodeView)
     func nodeView(_ view: NodeView, didSelect urls: [URL])
     func nodeView(_ view: NodeView, didRequestSort field: SortField)
     func nodeView(_ view: NodeView, didChangeFilter kind: FileFilterKind, ext: String?)
@@ -342,7 +343,9 @@ final class NodeView: NSView, FileListViewDelegate {
         }
     }
     var itemCount: Int = 0
-    var zoomScale: CGFloat = 1
+    var zoomScale: CGFloat = 1 {
+        didSet { fileList.zoomScale = zoomScale }
+    }
     /// 搜索结果卡片参数
     var searchQuery: String?
     var searchScope: String?
@@ -416,6 +419,8 @@ final class NodeView: NSView, FileListViewDelegate {
             resizeHandle.heightAnchor.constraint(equalToConstant: 22)
         ])
         fileList.delegate = self
+        fileList.zoomScale = zoomScale
+        fileList.onDragHover = { [weak self] on in self?.highlighted = on }
         fileList.onFilterStateChanged = { [weak self] in self?.syncFilterButton() }
         itemCount = fileList.entries.count
         header.updateSearchCardState(isSearchCard, pinned: isPinned)
@@ -425,17 +430,19 @@ final class NodeView: NSView, FileListViewDelegate {
 
     /// 在逻辑坐标容器中的完整定位（frame 与 bounds 同为逻辑尺寸）
     func setLogicalFrame(_ f: NSRect) {
-        bounds = NSRect(origin: .zero, size: f.size)
+        // 必须先设 frame 再设 bounds：AppKit 的 setFrame 会按新旧 frame 尺寸比例缩放 bounds，
+        // 若先设 bounds 会被反向缩放，导致最大化恢复等内容被非等比放大并溢出卡片
         frame = f
+        bounds = NSRect(origin: .zero, size: f.size)
         resizeHandle.needsDisplay = true
     }
 
     /// size 为逻辑尺寸，保持 frame 与 bounds 一致
     func setCardSize(_ size: NSSize) {
-        bounds = NSRect(origin: .zero, size: size)
         var f = frame
         f.size = size
         frame = f
+        bounds = NSRect(origin: .zero, size: size)
         resizeHandle.needsDisplay = true
     }
 
@@ -567,6 +574,10 @@ final class NodeView: NSView, FileListViewDelegate {
         itemCount = view.entries.count
         header.needsDisplay = true
         delegate?.nodeViewDidChange(self)
+    }
+
+    func fileListViewDidScroll(_ view: FileListView) {
+        delegate?.nodeViewDidScroll(self)
     }
 
     func fileListView(_ view: FileListView, didSelect urls: [URL]) {
