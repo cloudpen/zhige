@@ -109,11 +109,15 @@ final class AboutWindowController: NSWindowController {
             ("全文检索",
              "输入完毕按回车开始检索，支持文件名、目录名、文件内容与 tag: 标签语法，结果不设条数上限；结果须由用户选择后打开，也可固定为独立卡片并最小化。"),
             ("视图与外观",
-             "卡片可自由拖动大小、调整列宽与字号（9–16 pt 或自定义）；主题支持跟随系统，另备多种卡片配色、16 色蓝起始分支色，并可联动 Finder 标签色。"),
+             "卡片高度默认按内容自动适配：内容少时与内容等高，内容多时不超过一屏，同列多张卡片平均分配一屏高度；也可手动拖动卡片右下角自由调整大小，或在「显示」菜单关闭自动适应。支持调整列宽与字号（9–16 pt 或自定义）；主题跟随系统，另备多种卡片配色、16 色蓝起始分支色，并可联动 Finder 标签色。"),
             ("侧栏与卷管理",
-             "工作区、文件夹视图、收藏、位置、标签分区可按需显隐；外置磁盘、U 盘与 DMG 安装包挂载后自动出现，点击侧栏退出按钮即可安全卸载。"),
+             "工作区、文件夹视图、收藏、位置、标签分区可按需显隐；侧栏工作区可双击或右键重命名（也可用 ⇧⌘R）；外置磁盘、U 盘与 DMG 安装包挂载后自动出现，点击侧栏退出按钮即可安全卸载。"),
             ("文件操作记录",
-             "在「文件」菜单中开启「记录文件操作」后，移动、复制、新建、重命名、移到废纸篓、压缩与解压缩均按时间留痕；「操作记录…」（⇧⌘L）可按类型与关键词查询，悬停查看完整路径，也可一键清空。")
+             "在「文件」菜单中开启“记录文件操作”后，移动、复制、新建、重命名、移到废纸篓、压缩与解压缩均按时间留痕；“操作记录…”（⇧⌘L）可按类型与关键词查询，并写明条目完整位置，也可一键清空。"),
+            ("便捷操作",
+             "⌘Z / ⇧⌘Z 撤销与重做文件操作；画布快照保存并随时恢复卡片布局；按住 Shift 在空白处拖动或点击工具栏框选按钮可多选卡片，支持一起平移、最小化、关闭、改分支色与一键整理；⇧⌘P 打开命令面板直达各项功能。"),
+            ("自动更新",
+             "启动时自动向 GitHub 检查最新 Release（可在「枝格」菜单关闭）；发现新版本时显示更新说明，升级包直接自 GitHub 下载，确认后自动替换安装并重启应用。")
         ]
         for (title, body) in features {
             stack.addArrangedSubview(featureBlock(title, body))
@@ -126,7 +130,7 @@ final class AboutWindowController: NSWindowController {
         footer.heightAnchor.constraint(equalToConstant: 1).isActive = true
         stack.addArrangedSubview(footer)
 
-        let hint = NSTextField(wrappingLabelWithString: "按住 Control 查看快捷键一览；⌘O 打开文件夹，⇧⌘F 聚焦搜索，⇧⌘L 查看操作记录。")
+        let hint = NSTextField(wrappingLabelWithString: "按住 Control 查看快捷键一览；⌘Z 撤销，⇧⌘P 命令面板，⇧⌘L 查看操作记录。")
         hint.font = AppFonts.font(11)
         hint.textColor = .secondaryLabelColor
         hint.maximumNumberOfLines = 0

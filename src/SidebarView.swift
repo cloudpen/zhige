@@ -4,6 +4,8 @@ protocol SidebarDelegate: AnyObject {
     func sidebarDidSelectWorkspace(_ index: Int)
     func sidebarDidCreateWorkspace()
     func sidebarDidCloseWorkspace(_ index: Int)
+    func sidebarDidRequestRenameWorkspace(_ index: Int)
+    func sidebarDidRenameWorkspace(_ index: Int, to name: String)
     func sidebarDidOpenFolder(_ path: String)
     func sidebarDidFocusNode(_ id: UUID)
     func sidebarDidCloseNode(_ id: UUID)
@@ -81,11 +83,21 @@ final class SidebarView: NSView {
         self.rows = rows
         self.activeWorkspaceIndex = activeWorkspaceIndex
         self.activeNodeID = activeNodeID
+        recalculateHeight()
+        needsDisplay = true
+    }
+
+    /// 按实际可见区域重算 documentView 高度；用 clipView 高度而非自身 bounds.height，
+    /// 避免曾经出现滚动条后 documentView 无法缩回、滚动条一直残留。
+    func recalculateHeight() {
         var total: CGFloat = 8
         for row in rows { total += height(for: row) }
         total += 12
-        frame.size = NSSize(width: frame.width, height: max(total, bounds.height))
-        needsDisplay = true
+        let visibleHeight = (superview as? NSClipView)?.bounds.height ?? bounds.height
+        let newHeight = max(total, visibleHeight)
+        if abs(frame.height - newHeight) > 0.5 {
+            frame.size = NSSize(width: frame.width, height: newHeight)
+        }
     }
 
     private func height(for row: SidebarRow) -> CGFloat {
@@ -132,6 +144,11 @@ final class SidebarView: NSView {
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         pressedRow = rowIndex(at: p.y)
+        if event.clickCount == 2, pressedRow >= 0, pressedRow < rows.count,
+           case .workspace(let wsIdx, _, _) = rows[pressedRow], wsIdx >= 0 {
+            delegate?.sidebarDidRequestRenameWorkspace(wsIdx)
+            pressedRow = -1
+        }
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -155,7 +172,33 @@ final class SidebarView: NSView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        let idx = rowIndex(at: p.y)
+        if idx >= 0, idx < rows.count,
+           case .workspace(let wsIdx, _, _) = rows[idx], wsIdx >= 0 {
+            let menu = NSMenu()
+            let rename = NSMenuItem(title: "重命名工作区…", action: #selector(contextRenameWorkspace(_:)), keyEquivalent: "")
+            rename.target = self
+            rename.representedObject = wsIdx
+            menu.addItem(rename)
+            let close = NSMenuItem(title: "关闭工作区", action: #selector(contextCloseWorkspace(_:)), keyEquivalent: "")
+            close.target = self
+            close.representedObject = wsIdx
+            menu.addItem(close)
+            menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+            return
+        }
         delegate?.sidebarDidRequestItemSettings()
+    }
+
+    @objc private func contextRenameWorkspace(_ sender: NSMenuItem) {
+        guard let idx = sender.representedObject as? Int else { return }
+        delegate?.sidebarDidRequestRenameWorkspace(idx)
+    }
+
+    @objc private func contextCloseWorkspace(_ sender: NSMenuItem) {
+        guard let idx = sender.representedObject as? Int else { return }
+        delegate?.sidebarDidCloseWorkspace(idx)
     }
 
     private func handle(_ row: SidebarRow, closeHit: Bool) {

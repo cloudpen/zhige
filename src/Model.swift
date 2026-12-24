@@ -222,6 +222,8 @@ struct CanvasNode: Codable, Identifiable {
     var includeContent: Bool = false
     /// 搜索卡片最小化后以图标形式停留在画布上
     var minimized: Bool = false
+    /// 是否由卡片内容自动决定高度；手动拖动调整大小后改为 false
+    var autoHeight: Bool = true
 
     var isSearchCard: Bool { searchQuery != nil }
 
@@ -240,7 +242,7 @@ struct CanvasNode: Codable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case id, path, x, y, colorIndex, parentID, pinned, width, height
         case filterKind, filterExtension, sizeColumnWidth, dateColumnWidth
-        case searchQuery, searchScope, searchRoots, includeContent, minimized
+        case searchQuery, searchScope, searchRoots, includeContent, minimized, autoHeight
     }
 
     init(from decoder: Decoder) throws {
@@ -263,6 +265,7 @@ struct CanvasNode: Codable, Identifiable {
         searchRoots = try c.decodeIfPresent([String].self, forKey: .searchRoots) ?? []
         includeContent = try c.decodeIfPresent(Bool.self, forKey: .includeContent) ?? false
         minimized = try c.decodeIfPresent(Bool.self, forKey: .minimized) ?? false
+        autoHeight = try c.decodeIfPresent(Bool.self, forKey: .autoHeight) ?? true
     }
 }
 
@@ -349,6 +352,18 @@ struct SidebarItems: Codable {
     }
 }
 
+/// 画布快照：保存某一时刻打开的卡片、位置、缩放与排布方式（不改动实际文件）
+struct CanvasSnapshot: Codable, Identifiable {
+    var id: UUID = UUID()
+    var name: String
+    var createdAt: Date = Date()
+    var nodes: [CanvasNode]
+    var panX: Double
+    var panY: Double
+    var zoom: Double
+    var layoutMode: LayoutMode
+}
+
 struct WorkspaceCollection: Codable {
     var workspaces: [Workspace] = []
     var activeIndex: Int = 0
@@ -356,9 +371,12 @@ struct WorkspaceCollection: Codable {
     var sidebarVisible: Bool = true
     var sidebarItems: SidebarItems = SidebarItems()
     var logFileOperations: Bool = false
+    var autoCardHeight: Bool = true
+    var snapshots: [CanvasSnapshot] = []
 
     enum CodingKeys: String, CodingKey {
         case workspaces, activeIndex, fontSize, sidebarVisible, sidebarItems, logFileOperations
+        case autoCardHeight, snapshots
     }
 
     init() {}
@@ -380,6 +398,8 @@ struct WorkspaceCollection: Codable {
         sidebarVisible = try c.decodeIfPresent(Bool.self, forKey: .sidebarVisible) ?? true
         sidebarItems = try c.decodeIfPresent(SidebarItems.self, forKey: .sidebarItems) ?? SidebarItems()
         logFileOperations = try c.decodeIfPresent(Bool.self, forKey: .logFileOperations) ?? false
+        autoCardHeight = try c.decodeIfPresent(Bool.self, forKey: .autoCardHeight) ?? true
+        snapshots = try c.decodeIfPresent([CanvasSnapshot].self, forKey: .snapshots) ?? []
     }
 }
 

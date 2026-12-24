@@ -656,6 +656,12 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         filterExtension != nil || filterKind != .all || !nameQuery.isEmpty
     }
 
+    /// 完整展示列头、名称筛选栏和所有条目所需的精确高度
+    var requiredListHeight: CGFloat {
+        let filter = nameFilterField.isHidden ? 0 : (nameFilterHeight?.constant ?? 0)
+        return 32 + filter + CGFloat(entries.count) * tableView.rowHeight
+    }
+
     func setFilter(_ kind: FileFilterKind, ext: String? = nil, notify: Bool = false) {
         filterKind = kind
         filterExtension = ext
@@ -774,12 +780,14 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         nameFilterHeight?.constant = 26
         needsLayout = true
         window?.makeFirstResponder(nameFilterField)
+        delegate?.fileListViewDidChange(self)
     }
 
     private func hideNameFilter() {
         nameFilterField.isHidden = true
         nameFilterHeight?.constant = 0
         needsLayout = true
+        delegate?.fileListViewDidChange(self)
     }
 
     @objc private func nameFilterChanged() {

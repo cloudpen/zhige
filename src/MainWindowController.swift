@@ -43,6 +43,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     private let sideScroll = NSScrollView()
     private let toolbar = NSView()
     private var layoutBtn = NSButton()
+    private var selectionModeBtn = NSButton()
     private let searchField = NSSearchField()
     private let zoomLabel = NSTextField(labelWithString: "100%")
     private let sidebarBtn = NSButton()
@@ -55,6 +56,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     private var sideWidthConstraint: NSLayoutConstraint?
     private var sidebarMenuItem: NSMenuItem?
     private var operationLogMenuItem: NSMenuItem?
+    private var undoMenuItem: NSMenuItem?
+    private var redoMenuItem: NSMenuItem?
+    private var snapshotSubmenu: NSMenu?
+    private var autoCardHeightMenuItem: NSMenuItem?
+    private var autoCheckMenuItem: NSMenuItem?
     private let searchResults = FlippedContainerView()
     private let searchHeader = NSView()
     private let searchScopeControl = NSSegmentedControl(
@@ -74,6 +80,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     private var includeSearchContent = false
     private let shortcutOverlay = NSView()
     private var controlMonitor: Any?
+    private var keyMonitor: Any?
     private var appearanceObserver: NSObjectProtocol?
     private var volumeObservers: [NSObjectProtocol] = []
     private var activeNodeID: UUID?
@@ -84,6 +91,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         OperationLog.shared.enabled = loaded.logFileOperations
         self.collection = loaded
         let canvas = CanvasView(workspace: loaded.workspaces[loaded.activeIndex])
+        canvas.autoCardHeightEnabled = loaded.autoCardHeight
         self.canvas = canvas
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1400, height: 860),
@@ -114,6 +122,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         canvas.repairNodeRelations()
         setupUI()
         setupMenus()
+        rebuildSnapshotMenu()
+        UndoStack.shared.onChange = { [weak self] in self?.syncUndoMenu() }
+        syncUndoMenu()
         setupShortcutMonitor()
         setupAppearanceMonitor()
         setupVolumeMonitor()
@@ -125,6 +136,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             let height = min(window.frame.height, f.height - 40)
             window.setFrame(NSRect(x: f.minX + (f.width - width) / 2, y: f.minY + (f.height - height) / 2, width: width, height: height), display: true)
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            guard self != nil else { return }
+            UpdateChecker.shared.checkAutomatically()
+        }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -132,6 +147,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     override func showWindow(_ sender: Any?) {
         super.showWindow(sender)
         DispatchQueue.main.async { [weak self] in
+            self?.canvas.refitCardHeights()
             self?.canvas.ensureVisible()
             self?.refreshSidebar()
         }
@@ -140,12 +156,20 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     deinit {
         persistDebounce?.invalidate()
         if let monitor = controlMonitor { NSEvent.removeMonitor(monitor) }
+        if let monitor = keyMonitor { NSEvent.removeMonitor(monitor) }
         if let observer = appearanceObserver { DistributedNotificationCenter.default.removeObserver(observer) }
         for observer in volumeObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
     }
 
+    func windowDidResize(_ notification: Notification) {
+        sidebar.recalculateHeight()
+        syncSidebarScroller()
+        canvas.refitCardHeights()
+    }
+
     func windowDidBecomeKey(_ notification: Notification) {
         sideContainer.state = .active
+        canvas.refitCardHeights()
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -162,6 +186,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         collection.workspaces[collection.activeIndex] = canvas.workspace
         Store.shared.saveCollection(collection)
         refreshSidebar()
+        rebuildSnapshotMenu()
     }
 
     private func setupUI() {
@@ -181,6 +206,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         sideScroll.drawsBackground = false
         sideScroll.hasVerticalScroller = true
         sideScroll.autohidesScrollers = true
+        sideScroll.scrollerStyle = .overlay
         sideScroll.borderType = .noBorder
         sideScroll.documentView = sidebar
         sideContainer.addSubview(sideScroll)
@@ -265,6 +291,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
 
         layoutBtn = makeIconButton("arrow.triangle.branch", action: #selector(showLayoutMenu),
                                    toolTip: "排布方式、打开文件夹")
+        selectionModeBtn = makeIconButton("rectangle.dashed", action: #selector(toggleSelectionMode),
+                                          toolTip: "框选多张卡片（或按住 Shift 在空白处拖动）", isToggle: true)
 
         searchField.placeholderString = "搜索文件…（回车检索，⇧⌘F）"
         searchField.translatesAutoresizingMaskIntoConstraints = false
@@ -286,7 +314,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
                                  toolTip: "快捷键一览（按住 Control）")
 
         let stack = NSStackView(views: [
-            brand, sidebarBtn, sidebarItemsBtn, layoutBtn, searchField,
+            brand, sidebarBtn, sidebarItemsBtn, layoutBtn, selectionModeBtn, searchField,
             NSView(), zoomOutBtn, zoomLabel, zoomInBtn, fitBtn, appearanceBtn, helpBtn
         ])
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -406,7 +434,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         title.translatesAutoresizingMaskIntoConstraints = false
 
         let items = [
+            ("⇧⌘ R", "重命名当前工作区（也可在侧栏双击或右键工作区）"),
             ("⌘ O", "打开文件夹到画布"),
+            ("⌘ Z / ⇧⌘ Z", "撤销 / 重做文件操作（移动、复制、新建、重命名、移到废纸篓）"),
+            ("⇧⌘ P", "命令面板：搜索并直达各项功能"),
+            ("⇧ 拖动空白处 / 工具栏框选按钮", "框选多张卡片；⌘A 全选，Delete 关闭所选，Esc 取消选择"),
+            ("卡片标题栏右键", "批量最小化、关闭、改分支色；一键整理画布"),
             ("⇧⌘ F", "聚焦文件搜索（当前卡片 / 已打开目录 / 全盘 Spotlight）"),
             ("搜索语法", "ext:pdf  kind:image  size:>10mb  dm:7d  -关键词"),
             ("⌘ 1 / 2 / 3 / 4", "向右 / 向下 / 星形 / 手动排布"),
@@ -414,7 +447,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             ("⌘ ＋ / －", "放大 / 缩小画布"),
             ("滚轮 / 触控板", "平移画布；捏合或 ⌘ 滚轮缩放"),
             ("拖动卡片标题栏", "手动移动节点（自动切换手动排布）"),
-            ("拖动卡片右下角", "自由调节卡片宽高"),
+            ("拖动卡片右下角", "自由调节卡片宽高（手动调整后该卡不再自动适配高度，可在「显示 → 自动调整卡片高度」统一恢复）"),
             ("拖动文件到节点", "移动文件；按住 ⌥ 复制"),
             ("双击文件夹 / 文件", "展开为新分支 / 系统默认打开"),
             ("空格（选中文件）", "Quick Look 快速查看，再按空格或 Esc 关闭"),
@@ -463,6 +496,32 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             self?.shortcutOverlay.isHidden = !event.modifierFlags.contains(.control)
             return event
         }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self = self, self.window?.isKeyWindow == true, !self.isTextEditingActive else { return event }
+            let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if mods == .command && event.charactersIgnoringModifiers?.lowercased() == "a" {
+                self.canvas.selectAllCards()
+                return nil
+            }
+            if event.keyCode == 51 || event.keyCode == 117 {
+                if self.canvas.hasCardSelection {
+                    self.canvas.closeSelectedCards()
+                    return nil
+                }
+            }
+            if event.keyCode == 53 {
+                if self.canvas.isSelectionMode {
+                    self.canvas.toggleSelectionMode()
+                    self.syncSelectionModeControl()
+                    return nil
+                }
+                if self.canvas.hasCardSelection {
+                    self.canvas.clearCardSelection()
+                    return nil
+                }
+            }
+            return event
+        }
     }
 
     private func setupAppearanceMonitor() {
@@ -497,14 +556,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         let c = Formatters.colorForTheme(theme)
         sidebarBtn.state = collection.sidebarVisible ? .on : .off
         sidebarBtn.contentTintColor = collection.sidebarVisible ? Palette.color(0) : c.primary
-        for btn in [sidebarItemsBtn, layoutBtn, zoomOutBtn, zoomInBtn, fitBtn, appearanceBtn, helpBtn] {
+        for btn in [sidebarItemsBtn, layoutBtn, selectionModeBtn, zoomOutBtn, zoomInBtn, fitBtn, appearanceBtn, helpBtn] {
             btn.contentTintColor = c.primary
         }
+        syncSelectionModeControl()
         for btn in [searchPinBtn, searchCloseBtn] {
             btn.contentTintColor = c.primary
         }
         searchContentBtn.contentTintColor = includeSearchContent ? Palette.color(0) : c.primary
         sidebarMenuItem?.title = collection.sidebarVisible ? "隐藏左侧面板" : "显示左侧面板"
+        autoCardHeightMenuItem?.state = collection.autoCardHeight ? .on : .off
         window?.appearance = theme == .system ? nil : NSAppearance(named: isDark ? .darkAqua : .aqua)
         toolbar.layer?.backgroundColor = c.cardHeader.cgColor
         sideContainer.state = window?.isKeyWindow == true ? .active : .inactive
@@ -618,6 +679,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         }
 
         sidebar.refresh(rows: rows, activeWorkspaceIndex: collection.activeIndex, activeNodeID: activeNodeID)
+        syncSidebarScroller()
+        DispatchQueue.main.async { [weak self] in self?.syncSidebarScroller() }
+    }
+
+    /// 内容足以滚动时才显示侧栏滚动条，并清除不再需要滚动时的残留偏移
+    private func syncSidebarScroller() {
+        let clip = sideScroll.contentView
+        let needsScroll = sidebar.frame.height > clip.bounds.height + 1
+        if !needsScroll && clip.bounds.origin != .zero {
+            clip.setBoundsOrigin(.zero)
+        }
+        sideScroll.reflectScrolledClipView(clip)
+        sideScroll.verticalScroller?.isHidden = !needsScroll
     }
 
     // MARK: - SidebarDelegate
@@ -750,6 +824,32 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         }
     }
 
+    func sidebarDidRequestRenameWorkspace(_ index: Int) {
+        guard index >= 0, index < collection.workspaces.count else { return }
+        collection.workspaces[collection.activeIndex] = canvas.workspace
+        let current = collection.workspaces[index].name
+        let alert = NSAlert()
+        alert.messageText = "重命名工作区"
+        alert.informativeText = "工作区名称用于侧栏显示，不会改动磁盘上的文件。"
+        alert.addButton(withTitle: "确定")
+        alert.addButton(withTitle: "取消")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        field.stringValue = current
+        alert.accessoryView = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        sidebarDidRenameWorkspace(index, to: field.stringValue)
+    }
+
+    func sidebarDidRenameWorkspace(_ index: Int, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, index >= 0, index < collection.workspaces.count else { return }
+        collection.workspaces[collection.activeIndex] = canvas.workspace
+        guard trimmed != collection.workspaces[index].name else { return }
+        collection.workspaces[index].name = trimmed
+        if index == collection.activeIndex { canvas.workspace.name = trimmed }
+        persist()
+    }
+
     func sidebarDidRequestItemSettings() {
         makeSidebarItemsMenu().popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
     }
@@ -772,6 +872,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         aboutItem.target = self
         appMenu.addItem(aboutItem)
         appMenu.addItem(NSMenuItem.separator())
+        let checkItem = NSMenuItem(title: "检查更新…", action: #selector(checkForUpdates), keyEquivalent: "")
+        checkItem.target = self
+        appMenu.addItem(checkItem)
+        let autoItem = NSMenuItem(title: "启动时自动检查更新", action: #selector(toggleAutoCheckUpdates), keyEquivalent: "")
+        autoItem.target = self
+        autoItem.state = UpdateChecker.shared.autoCheckEnabled ? .on : .off
+        autoCheckMenuItem = autoItem
+        appMenu.addItem(autoItem)
+        appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "隐藏枝格", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "退出枝格", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -785,6 +894,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         fileMenu.addItem(searchItem)
         fileMenu.addItem(withTitle: "添加收藏…", action: #selector(addFavorite), keyEquivalent: "")
         fileMenu.addItem(withTitle: "在 Finder 中显示所选", action: #selector(revealSelectedInFinder), keyEquivalent: "r")
+        let renameWsItem = NSMenuItem(title: "重命名工作区…", action: #selector(renameWorkspace), keyEquivalent: "R")
+        renameWsItem.keyEquivalentModifierMask = [.command, .shift]
+        renameWsItem.target = self
+        fileMenu.addItem(renameWsItem)
         fileMenu.addItem(NSMenuItem.separator())
         let logItem = NSMenuItem(title: "记录文件操作", action: #selector(toggleOperationLog), keyEquivalent: "")
         logItem.target = self
@@ -801,6 +914,34 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         fileItem.submenu = fileMenu
         main.addItem(fileItem)
 
+        let editMenu = NSMenu(title: "编辑")
+        let undoItem = NSMenuItem(title: "撤销", action: #selector(undoFileOperation), keyEquivalent: "z")
+        undoItem.target = self
+        editMenu.addItem(undoItem)
+        undoMenuItem = undoItem
+        let redoItem = NSMenuItem(title: "重做", action: #selector(redoFileOperation), keyEquivalent: "Z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        redoItem.target = self
+        editMenu.addItem(redoItem)
+        redoMenuItem = redoItem
+        editMenu.addItem(NSMenuItem.separator())
+        let selectAllCardsItem = NSMenuItem(title: "全选卡片", action: #selector(selectAllCards), keyEquivalent: "a")
+        selectAllCardsItem.target = self
+        editMenu.addItem(selectAllCardsItem)
+        for (title, sel) in [
+            ("框选模式", #selector(toggleSelectionMode)),
+            ("最小化所选卡片", #selector(minimizeSelectedCards)),
+            ("关闭所选卡片", #selector(closeSelectedCards)),
+            ("一键整理画布", #selector(tidyCards))
+        ] {
+            let item = NSMenuItem(title: title, action: sel, keyEquivalent: "")
+            item.target = self
+            editMenu.addItem(item)
+        }
+        let editItem = NSMenuItem()
+        editItem.submenu = editMenu
+        main.addItem(editItem)
+
         let viewMenu = NSMenu(title: "显示")
         viewMenu.addItem(withTitle: "向右展开", action: #selector(setModeRight), keyEquivalent: "1")
         viewMenu.addItem(withTitle: "向下展开", action: #selector(setModeDown), keyEquivalent: "2")
@@ -810,6 +951,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         viewMenu.addItem(withTitle: "放大", action: #selector(zoomIn), keyEquivalent: "+")
         viewMenu.addItem(withTitle: "缩小", action: #selector(zoomOut), keyEquivalent: "-")
         viewMenu.addItem(withTitle: "适配全部", action: #selector(fitCanvas), keyEquivalent: "0")
+        let autoHeightItem = NSMenuItem(title: "自动调整卡片高度", action: #selector(toggleAutoCardHeight), keyEquivalent: "")
+        autoHeightItem.target = self
+        autoHeightItem.state = collection.autoCardHeight ? .on : .off
+        viewMenu.addItem(autoHeightItem)
+        autoCardHeightMenuItem = autoHeightItem
         viewMenu.addItem(NSMenuItem.separator())
         let sideItem = NSMenuItem(title: "隐藏左侧面板", action: #selector(toggleSidebar), keyEquivalent: "\\")
         sideItem.keyEquivalentModifierMask = .command
@@ -818,7 +964,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         sidebarMenuItem = sideItem
         viewMenu.addItem(withTitle: "侧栏项目…", action: #selector(showSidebarItemsMenu), keyEquivalent: "")
         viewMenu.addItem(withTitle: "外观设置…", action: #selector(showAppearanceMenu), keyEquivalent: "")
+        let snapshotSub = NSMenu(title: "画布快照")
+        snapshotSubmenu = snapshotSub
+        let snapshotItem = NSMenuItem()
+        snapshotItem.title = "画布快照"
+        snapshotItem.submenu = snapshotSub
+        viewMenu.addItem(snapshotItem)
         viewMenu.addItem(withTitle: "快捷键一览", action: #selector(toggleShortcuts), keyEquivalent: "/")
+        let paletteItem = NSMenuItem(title: "命令面板…", action: #selector(showCommandPalette), keyEquivalent: "P")
+        paletteItem.keyEquivalentModifierMask = [.command, .shift]
+        paletteItem.target = self
+        viewMenu.addItem(paletteItem)
         let viewItem = NSMenuItem()
         viewItem.submenu = viewMenu
         main.addItem(viewItem)
@@ -844,10 +1000,240 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         }
     }
 
+    private func rebuildSnapshotMenu() {
+        guard let menu = snapshotSubmenu else { return }
+        menu.removeAllItems()
+        let save = NSMenuItem(title: "保存当前快照…", action: #selector(saveSnapshot), keyEquivalent: "")
+        save.target = self
+        menu.addItem(save)
+        menu.addItem(NSMenuItem.separator())
+        for snap in collection.snapshots {
+            let item = NSMenuItem(title: "恢复“\(snap.name)”", action: #selector(restoreSnapshot(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = snap.id
+            item.toolTip = "\(Formatters.absoluteDate(snap.createdAt)) · \(snap.nodes.count) 张卡片"
+            menu.addItem(item)
+        }
+        if !collection.snapshots.isEmpty { menu.addItem(NSMenuItem.separator()) }
+        let delete = NSMenuItem(title: "删除快照…", action: #selector(deleteSnapshot), keyEquivalent: "")
+        delete.target = self
+        delete.isEnabled = !collection.snapshots.isEmpty
+        menu.addItem(delete)
+    }
+
     // MARK: - 动作
+
+    private func syncUndoMenu() {
+        let stack = UndoStack.shared
+        undoMenuItem?.title = stack.undoLabel.map { "撤销：\($0)" } ?? "撤销"
+        undoMenuItem?.isEnabled = stack.canUndo
+        redoMenuItem?.title = stack.redoLabel.map { "重做：\($0)" } ?? "重做"
+        redoMenuItem?.isEnabled = stack.canRedo
+    }
+
+    private var isTextEditingActive: Bool {
+        guard let fr = window?.firstResponder else { return false }
+        return fr is NSText || fr is NSSearchField
+    }
+
+    private func syncSelectionModeControl() {
+        selectionModeBtn.state = canvas.isSelectionMode ? .on : .off
+        selectionModeBtn.contentTintColor = canvas.isSelectionMode
+            ? Palette.color(0) : Formatters.colorForTheme(canvas.workspace.theme).primary
+    }
+
+    @objc private func toggleSelectionMode() {
+        canvas.toggleSelectionMode()
+        syncSelectionModeControl()
+    }
+
+    @objc private func selectAllCards() { canvas.selectAllCards() }
+    @objc private func minimizeSelectedCards() { canvas.minimizeSelectedCards() }
+    @objc private func closeSelectedCards() { canvas.closeSelectedCards() }
+    @objc private func tidyCards() { canvas.tidyCards() }
+
+    private func showUndoErrors(_ errors: [String]) {
+        guard !errors.isEmpty else { return }
+        let alert = NSAlert()
+        alert.messageText = errors.count == 1 ? "操作未能完成" : "部分操作未能完成"
+        alert.informativeText = errors.joined(separator: "\n")
+        alert.runModal()
+    }
+
+    @objc private func renameWorkspace() {
+        sidebarDidRequestRenameWorkspace(collection.activeIndex)
+    }
+
+    @objc private func saveSnapshot() {
+        let alert = NSAlert()
+        alert.messageText = "保存画布快照"
+        alert.informativeText = "记录当前打开的卡片、位置、缩放与排布，不会改动实际文件。"
+        alert.addButton(withTitle: "保存")
+        alert.addButton(withTitle: "取消")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm"
+        field.stringValue = "快照 \(f.string(from: Date()))"
+        alert.accessoryView = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        let ws = canvas.workspace
+        let snap = CanvasSnapshot(name: name, createdAt: Date(), nodes: ws.nodes,
+                                  panX: ws.panX, panY: ws.panY, zoom: ws.zoom,
+                                  layoutMode: ws.layoutMode)
+        collection.snapshots.insert(snap, at: 0)
+        persist()
+    }
+
+    @objc private func restoreSnapshot(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID,
+              let snap = collection.snapshots.first(where: { $0.id == id }) else { return }
+        let alert = NSAlert()
+        alert.messageText = "恢复画布快照"
+        alert.informativeText = "将当前画布替换为“\(snap.name)”（\(snap.nodes.count) 张卡片），不会删除或修改任何实际文件。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "恢复")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        var ws = canvas.workspace
+        ws.nodes = snap.nodes
+        ws.panX = snap.panX
+        ws.panY = snap.panY
+        ws.zoom = snap.zoom
+        ws.layoutMode = snap.layoutMode
+        ws.updatedAt = Date()
+        canvas.replaceWorkspace(ws)
+        persist()
+    }
+
+    @objc private func deleteSnapshot() {
+        guard !collection.snapshots.isEmpty else { return }
+        let alert = NSAlert()
+        alert.messageText = "删除画布快照"
+        alert.informativeText = "选择要删除的快照，不影响当前画布与实际文件。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "删除")
+        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 280, height: 24), pullsDown: false)
+        for snap in collection.snapshots {
+            let item = NSMenuItem(title: "\(snap.name)（\(Formatters.absoluteDate(snap.createdAt))）",
+                                  action: nil, keyEquivalent: "")
+            item.representedObject = snap.id
+            popup.menu?.addItem(item)
+        }
+        alert.accessoryView = popup
+        guard alert.runModal() == .alertSecondButtonReturn,
+              let id = popup.selectedItem?.representedObject as? UUID else { return }
+        collection.snapshots.removeAll { $0.id == id }
+        persist()
+    }
+
+    @objc private func undoFileOperation() {
+        if isTextEditingActive {
+            NSApp.sendAction(NSSelectorFromString("undo:"), to: nil, from: nil)
+            return
+        }
+        guard let entry = UndoStack.shared.popUndo() else { return }
+        let result = entry.undo()
+        canvas.applyPathRelocations(result.relocations)
+        showUndoErrors(result.errors)
+    }
+
+    @objc private func redoFileOperation() {
+        if isTextEditingActive {
+            NSApp.sendAction(NSSelectorFromString("redo:"), to: nil, from: nil)
+            return
+        }
+        guard let entry = UndoStack.shared.popRedo() else { return }
+        let result = entry.redo()
+        canvas.applyPathRelocations(result.relocations)
+        showUndoErrors(result.errors)
+    }
 
     @objc private func showAbout() {
         AboutWindowController.shared.show()
+    }
+
+    @objc private func checkForUpdates() {
+        UpdateChecker.shared.check(manual: true) { result in
+            switch result {
+            case .success(.available(let info)):
+                UpdateWindowController.shared.show(info: info, checker: UpdateChecker.shared)
+            case .success(.upToDate(let current)):
+                let alert = NSAlert()
+                alert.messageText = "已是最新版本"
+                alert.informativeText = "当前版本 \(current)，无需更新。"
+                alert.addButton(withTitle: "好")
+                alert.runModal()
+            case .failure(let error):
+                let alert = NSAlert()
+                alert.messageText = "检查更新失败"
+                alert.informativeText = error.localizedDescription
+                alert.addButton(withTitle: "好")
+                alert.runModal()
+            }
+        }
+    }
+
+    @objc private func toggleAutoCheckUpdates() {
+        UpdateChecker.shared.autoCheckEnabled.toggle()
+        autoCheckMenuItem?.state = UpdateChecker.shared.autoCheckEnabled ? .on : .off
+    }
+
+    @objc private func showCommandPalette() {
+        typealias Cmd = CommandPaletteWindowController.Command
+        var cmds: [Cmd] = []
+        func add(_ title: String, _ category: String, _ shortcut: String, _ action: @escaping () -> Void) {
+            cmds.append(Cmd(title: title, category: category, shortcut: shortcut, action: action))
+        }
+
+        add("向右展开", "排布", "⌘1", setModeRight)
+        add("向下展开", "排布", "⌘2", setModeDown)
+        add("星形放射", "排布", "⌘3", setModeRadial)
+        add("手动摆放", "排布", "⌘4", setModeManual)
+        add("一键整理画布", "画布", "", tidyCards)
+        add(collection.autoCardHeight ? "关闭自动调整卡片高度" : "自动调整卡片高度", "画布", "", toggleAutoCardHeight)
+        add("全选卡片", "画布", "⌘A", selectAllCards)
+        add("框选模式", "画布", "", toggleSelectionMode)
+        add("最小化所选卡片", "画布", "", minimizeSelectedCards)
+        add("关闭所选卡片", "画布", "Delete", closeSelectedCards)
+        add("保存当前快照", "快照", "", saveSnapshot)
+        for snap in collection.snapshots {
+            let id = snap.id
+            add("恢复快照“\(snap.name)”", "快照", "", { [weak self] in
+                guard let self = self,
+                      let item = self.snapshotSubmenu?.items.first(where: { $0.representedObject as? UUID == id })
+                else { return }
+                self.restoreSnapshot(item)
+            })
+        }
+        if !collection.snapshots.isEmpty { add("删除快照…", "快照", "", deleteSnapshot) }
+        add("放大画布", "视图", "⌘＋", zoomIn)
+        add("缩小画布", "视图", "⌘－", zoomOut)
+        add("适配全部节点", "视图", "⌘0", fitCanvas)
+        add("显示或隐藏左侧面板", "视图", "⌘\\", toggleSidebar)
+        add("外观设置…", "视图", "", showAppearanceMenu)
+        add("侧栏项目…", "视图", "", showSidebarItemsMenu)
+        add("快捷键一览", "视图", "按住 Control", toggleShortcuts)
+        add("重命名工作区…", "工作区", "⇧⌘R", renameWorkspace)
+        add("检查更新…", "应用", "", checkForUpdates)
+        add(UpdateChecker.shared.autoCheckEnabled ? "关闭启动时自动检查更新" : "开启启动时自动检查更新",
+            "应用", "", toggleAutoCheckUpdates)
+        add("打开文件夹…", "文件", "⌘O", openFolders)
+        add("搜索文件…", "文件", "⇧⌘F", focusSearch)
+        add("操作记录…", "文件", "⇧⌘L", showOperationLog)
+        add(collection.logFileOperations ? "关闭文件操作记录" : "开启文件操作记录",
+            "文件", "", { [weak self] in
+                guard let self = self, let item = self.operationLogMenuItem else { return }
+                self.toggleOperationLog(item)
+            })
+        add("清空画布（不删除文件）", "文件", "", clearCanvas)
+        if let label = UndoStack.shared.undoLabel {
+            add("撤销：\(label)", "编辑", "⌘Z", undoFileOperation)
+        }
+        if let label = UndoStack.shared.redoLabel {
+            add("重做：\(label)", "编辑", "⇧⌘Z", redoFileOperation)
+        }
+        CommandPaletteWindowController.shared.show(commands: cmds, anchor: window)
     }
 
     @objc private func toggleOperationLog(_ sender: NSMenuItem) {
@@ -958,9 +1344,28 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     @objc private func setModeRadial() { setMode(.radial) }
     @objc private func setModeManual() { setMode(.manual) }
 
-    @objc private func zoomIn() { canvas.setZoom(canvas.workspace.zoom + 0.12); syncControls() }
-    @objc private func zoomOut() { canvas.setZoom(canvas.workspace.zoom - 0.12); syncControls() }
+    @objc private func zoomIn() {
+        canvas.setZoom(canvas.workspace.zoom + 0.12)
+        canvas.refitCardHeights()
+        syncControls()
+    }
+    @objc private func zoomOut() {
+        canvas.setZoom(canvas.workspace.zoom - 0.12)
+        canvas.refitCardHeights()
+        syncControls()
+    }
     @objc func fitCanvas() { canvas.fitAll(); syncControls() }
+
+    @objc private func toggleAutoCardHeight() {
+        collection.autoCardHeight.toggle()
+        canvas.autoCardHeightEnabled = collection.autoCardHeight
+        if collection.autoCardHeight {
+            for idx in canvas.workspace.nodes.indices { canvas.workspace.nodes[idx].autoHeight = true }
+        }
+        canvas.refitCardHeights()
+        syncControls()
+        persist()
+    }
 
     @objc private func toggleShortcuts() { shortcutOverlay.isHidden.toggle() }
 

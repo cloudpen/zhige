@@ -193,10 +193,19 @@ final class CanvasView: NSView, NodeViewDelegate {
     private var minimizedIcons: [UUID: MinimizedCardIconView] = [:]
     private var cachedPositions: [UUID: NSPoint] = [:]
     private var panStart: NSPoint?
+    private(set) var selectedNodeIDs: Set<UUID> = []
+    private var selectionStart: NSPoint?
+    private var selectionCurrent: NSPoint?
+    private var selectionMode = false
+    var hasCardSelection: Bool { !selectedNodeIDs.isEmpty }
+    var isSelectionMode: Bool { selectionMode }
     weak var searchResultsOverlay: NSView?
     weak var shortcutOverlayView: NSView?
     private var miniMapDragging = false
     private let miniMapSize = NSSize(width: 172, height: 118)
+    /// 全局自动调整卡片高度开关，由 MainWindowController 同步
+    var autoCardHeightEnabled: Bool = true
+    private var lastFitScreenHeight: CGFloat = 0
 
     private struct CardAnimation {
         let from: NSRect
@@ -262,6 +271,7 @@ final class CanvasView: NSView, NodeViewDelegate {
     func replaceWorkspace(_ ws: Workspace) {
         restoreMaximized(animated: false)
         cancelAnimations()
+        clearCardSelection()
         for v in nodeViews.values { v.removeFromSuperview() }
         nodeViews.removeAll()
         for v in minimizedIcons.values { v.removeFromSuperview() }
@@ -504,8 +514,110 @@ final class CanvasView: NSView, NodeViewDelegate {
         workspace.nodes.filter { $0.parentID == parentID }
     }
 
+    // MARK: - 卡片高度自适应
+
+    private enum CardFitMetrics {
+        static let header: CGFloat = 36
+        static let columnHeader: CGFloat = 32
+        static let row: CGFloat = 30
+        static let bottomInset: CGFloat = 6
+        static let minHeight: CGFloat = 116
+        static let maxHeight: CGFloat = 6000
+        static let columnGap: CGFloat = 28
+        static let screenMargin: CGFloat = 32
+        static let columnTolerance: CGFloat = 80
+    }
+
+    /// 当前一屏对应的逻辑高度（按缩放折算）
+    private var screenLogicalBudget: CGFloat {
+        let visible = max(240, bounds.height - CardFitMetrics.screenMargin * 2)
+        return max(CardFitMetrics.minHeight, visible / max(0.22, zoom))
+    }
+
+    /// 按实际布局计算卡片完整内容高度（标题栏 + 列头 + 筛选栏 + 全部条目行）
+    private func contentHeight(for node: CanvasNode) -> CGFloat {
+        if let list = nodeViews[node.id]?.fileList {
+            return CardFitMetrics.header + list.requiredListHeight + CardFitMetrics.bottomInset
+        }
+        return CardFitMetrics.header + CardFitMetrics.columnHeader + CardFitMetrics.bottomInset
+    }
+
+    /// 按同列分组自动调整卡片高度：
+    /// 单卡内容与一屏取小；同列多卡内容都很多时平均分配一屏高度，内容不多时各取内容高度，
+    /// 个别超出的卡片平分剩余空间，尽量把整列控制在一屏内。
+    @discardableResult
+    private func autoFitCardHeights() -> Bool {
+        guard autoCardHeightEnabled else { return false }
+        let active = workspace.nodes.filter {
+            !$0.minimized && !$0.pinned && $0.autoHeight && $0.id != maximizedNodeID
+        }
+        guard !active.isEmpty else { return false }
+
+        let budget = screenLogicalBudget
+        // 持久化坐标在树状排布下可能仍是旧值，按当前排布先算出真实列位置再分组
+        recomputePositions()
+        let positions = cachedPositions
+        let columnX = { (node: CanvasNode) -> CGFloat in positions[node.id]?.x ?? CGFloat(node.x) }
+        let sorted = active.sorted { columnX($0) < columnX($1) }
+        var columns: [[CanvasNode]] = []
+        for node in sorted {
+            if let last = columns.last, abs(columnX(node) - columnX(last[0])) <= CardFitMetrics.columnTolerance {
+                columns[columns.count - 1].append(node)
+            } else {
+                columns.append([node])
+            }
+        }
+
+        var changed = false
+        for col in columns {
+            let n = col.count
+            let gap = CardFitMetrics.columnGap * CGFloat(n - 1)
+            let share = max(CardFitMetrics.minHeight, (budget - gap) / CGFloat(n))
+            let contents = col.map {
+                min(CardFitMetrics.maxHeight, max(CardFitMetrics.minHeight, contentHeight(for: $0)))
+            }
+            var targets = [CGFloat](repeating: 0, count: n)
+
+            if contents.allSatisfy({ $0 > share + 1 }) {
+                for i in 0..<n { targets[i] = share }
+            } else {
+                var used: CGFloat = gap
+                var big: [Int] = []
+                for i in 0..<n where contents[i] <= share {
+                    targets[i] = contents[i]
+                    used += contents[i]
+                }
+                for i in 0..<n where contents[i] > share { big.append(i) }
+                if !big.isEmpty {
+                    let remain = max(CardFitMetrics.minHeight * CGFloat(big.count), budget - used)
+                    let each = remain / CGFloat(big.count)
+                    for i in big { targets[i] = each }
+                }
+            }
+
+            for i in 0..<n {
+                let clamped = min(CardFitMetrics.maxHeight,
+                                  max(CardFitMetrics.minHeight, round(targets[i])))
+                guard let idx = workspace.nodes.firstIndex(where: { $0.id == col[i].id }) else { continue }
+                let newH = Double(clamped)
+                if abs(workspace.nodes[idx].height - newH) > 0.5 {
+                    workspace.nodes[idx].height = newH
+                    changed = true
+                }
+            }
+        }
+        if changed { onDirty?() }
+        return changed
+    }
+
+    /// 供菜单、命令面板、窗口尺寸变化调用：重新适配卡片高度
+    func refitCardHeights() {
+        if autoFitCardHeights() { relayout() }
+    }
+
     func relayout() {
         cancelAnimations()
+        autoFitCardHeights()
         recomputePositions()
         syncCardStage()
         let compact = false
@@ -527,6 +639,7 @@ final class CanvasView: NSView, NodeViewDelegate {
             mv.frame = maximizedFrame()
             mv.alphaValue = 1
         }
+        syncSelectionVisuals()
         updateConnections()
         needsDisplay = true
     }
@@ -636,6 +749,11 @@ final class CanvasView: NSView, NodeViewDelegate {
 
     override func layout() {
         super.layout()
+        // 首次布局或窗口高度变化时，按新的一屏高度重算卡片高度
+        if bounds.height > 120 && abs(bounds.height - lastFitScreenHeight) > 2 {
+            lastFitScreenHeight = bounds.height
+            refitCardHeights()
+        }
         syncCardStage()
         updateConnections()
         if !dimOverlay.isDescendant(of: self) { return }
@@ -763,6 +881,27 @@ final class CanvasView: NSView, NodeViewDelegate {
         }
         syncOpenBranchColors()
         needsDisplay = true
+    }
+
+    /// 撤销/重做后同步已打开卡片的路径、父子连线与列表内容
+    func applyPathRelocations(_ relocations: [(from: String, to: String)]) {
+        if !relocations.isEmpty {
+            for i in workspace.nodes.indices {
+                var path = workspace.nodes[i].path
+                for (from, to) in relocations where path == from || path.hasPrefix(from + "/") {
+                    path = to + path.dropFirst(from.count)
+                    break
+                }
+                guard path != workspace.nodes[i].path else { continue }
+                workspace.nodes[i].path = path
+                nodeViews[workspace.nodes[i].id]?.updateNodeURL(URL(fileURLWithPath: path))
+            }
+        }
+        syncNodeRelations()
+        refreshAll()
+        relayout()
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
     }
 
     /// 启动时或切换工作区后校正已保存的父子关系，保证旧版工作区也能正确连线
@@ -967,6 +1106,8 @@ final class CanvasView: NSView, NodeViewDelegate {
         if parentID != nil && workspace.layoutMode == .manual {
             workspace.layoutMode = .treeRight
         }
+        // 新卡片内容已同步加载，打开时立即按内容与一屏预算重算高度并参与排布
+        autoFitCardHeights()
         recomputePositions()
         var targets = currentTargetFrames()
         if focusNew, let target = targets[node.id] {
@@ -991,6 +1132,8 @@ final class CanvasView: NSView, NodeViewDelegate {
         suppressDoubleClicks()
         delegate?.canvasViewDidChange(self)
         onDirty?()
+        // 下一帧窗口布局定型后兜底重算；若高度未变则不会打断动画
+        DispatchQueue.main.async { [weak self] in self?.refitCardHeights() }
         return node
     }
 
@@ -1044,6 +1187,8 @@ final class CanvasView: NSView, NodeViewDelegate {
         suppressDoubleClicks()
         delegate?.canvasViewDidChange(self)
         onDirty?()
+        // 下一帧窗口布局定型后兜底重算；若高度未变则不会打断动画
+        DispatchQueue.main.async { [weak self] in self?.refitCardHeights() }
         return node
     }
 
@@ -1087,6 +1232,7 @@ final class CanvasView: NSView, NodeViewDelegate {
                                                 begin: now, duration: 0.20, removeOnFinish: true)
         }
         workspace.nodes.removeAll { closing.contains($0.id) }
+        selectedNodeIDs.subtract(closing)
         recomputePositions()
         let targets = currentTargetFrames()
         startAnimation(to: targets, duration: 0.24)
@@ -1133,19 +1279,26 @@ final class CanvasView: NSView, NodeViewDelegate {
     func fitAll() {
         guard maximizedNodeID == nil, !workspace.nodes.isEmpty else { return }
         relayout()
-        var minX = CGFloat.greatestFiniteMagnitude, minY = CGFloat.greatestFiniteMagnitude
-        var maxX = -CGFloat.greatestFiniteMagnitude, maxY = -CGFloat.greatestFiniteMagnitude
-        for node in workspace.nodes {
-            let r = nodeFrame(for: node)
-            let lx = (r.minX - pan.x) / zoom
-            let ly = (r.minY - pan.y) / zoom
-            minX = min(minX, lx); minY = min(minY, ly)
-            maxX = max(maxX, lx + r.width / zoom); maxY = max(maxY, ly + r.height / zoom)
+        func logicalBounds() -> (CGFloat, CGFloat, CGFloat, CGFloat) {
+            var minX = CGFloat.greatestFiniteMagnitude, minY = CGFloat.greatestFiniteMagnitude
+            var maxX = -CGFloat.greatestFiniteMagnitude, maxY = -CGFloat.greatestFiniteMagnitude
+            for node in workspace.nodes {
+                let r = nodeFrame(for: node)
+                let lx = (r.minX - pan.x) / zoom
+                let ly = (r.minY - pan.y) / zoom
+                minX = min(minX, lx); minY = min(minY, ly)
+                maxX = max(maxX, lx + r.width / zoom); maxY = max(maxY, ly + r.height / zoom)
+            }
+            return (minX, minY, maxX, maxY)
         }
+        var (minX, minY, maxX, maxY) = logicalBounds()
         let w = max(1, maxX - minX + 80)
         let h = max(1, maxY - minY + 80)
         let z = min(1.0, min((bounds.width - 48) / w, (bounds.height - 48) / h))
         workspace.zoom = Double(max(0.24, min(1.6, z)))
+        // 缩放改变了一屏对应的逻辑高度，重新适配卡片高度后再居中
+        if autoFitCardHeights() { relayout() }
+        (minX, minY, maxX, maxY) = logicalBounds()
         workspace.panX = Double((bounds.width - (maxX - minX) * zoom) / 2 - minX * zoom)
         workspace.panY = Double((bounds.height - (maxY - minY) * zoom) / 2 - minY * zoom)
         syncViewport()
@@ -1186,6 +1339,148 @@ final class CanvasView: NSView, NodeViewDelegate {
         _ = nodeView?.fileList.selectAndScroll(to: url)
     }
 
+    // MARK: - 多卡框选与一键整理
+
+    private func syncSelectionVisuals() {
+        for (id, view) in nodeViews { view.isCanvasSelected = selectedNodeIDs.contains(id) }
+    }
+
+    func toggleSelectionMode() {
+        selectionMode.toggle()
+        needsDisplay = true
+    }
+
+    func selectAllCards() {
+        selectedNodeIDs = Set(workspace.nodes.filter { !(nodeViews[$0.id]?.isHidden ?? true) }.map { $0.id })
+        syncSelectionVisuals()
+        needsDisplay = true
+    }
+
+    func clearCardSelection() {
+        guard !selectedNodeIDs.isEmpty else { return }
+        selectedNodeIDs.removeAll()
+        syncSelectionVisuals()
+        needsDisplay = true
+    }
+
+    private func updateSelection(at p: NSPoint, additive: Bool) {
+        guard let start = selectionStart else { return }
+        let rect = NSRect(x: min(start.x, p.x), y: min(start.y, p.y),
+                          width: abs(p.x - start.x), height: abs(p.y - start.y))
+        var hits = Set<UUID>()
+        for node in workspace.nodes {
+            guard let view = nodeViews[node.id], !view.isHidden else { continue }
+            if rect.intersects(nodeFrame(for: node)) { hits.insert(node.id) }
+        }
+        selectedNodeIDs = additive ? selectedNodeIDs.union(hits) : hits
+        syncSelectionVisuals()
+        needsDisplay = true
+    }
+
+    func minimizeSelectedCards() {
+        let ids = selectedNodeIDs
+        guard !ids.isEmpty else { return }
+        if maximizedNodeID != nil { restoreMaximized(animated: false) }
+        for i in workspace.nodes.indices where ids.contains(workspace.nodes[i].id) {
+            workspace.nodes[i].minimized = true
+        }
+        clearCardSelection()
+        relayout()
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+    }
+
+    func closeSelectedCards() {
+        let ids = Array(selectedNodeIDs)
+        guard !ids.isEmpty else { return }
+        if maximizedNodeID != nil { restoreMaximized(animated: false) }
+        clearCardSelection()
+        for id in ids { removeNode(id) }
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+    }
+
+    func applyBranchColorToSelected(_ colorIndex: Int) {
+        let ids = selectedNodeIDs
+        guard !ids.isEmpty else { return }
+        let color = Palette.color(colorIndex)
+        for i in workspace.nodes.indices where ids.contains(workspace.nodes[i].id) {
+            workspace.nodes[i].colorIndex = colorIndex
+            nodeViews[workspace.nodes[i].id]?.updateBranchColor(color)
+        }
+        relayout()
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+    }
+
+    @objc private func applyBranchColorFromMenu(_ sender: NSMenuItem) {
+        guard let index = sender.representedObject as? Int else { return }
+        applyBranchColorToSelected(index)
+    }
+
+    /// 一键整理：按当前排布风格重算父子与兄弟卡片位置，消除重叠并对齐子卡（保留手动模式）
+    func tidyCards() {
+        if maximizedNodeID != nil { restoreMaximized(animated: false) }
+        let savedMode = workspace.layoutMode
+        workspace.layoutMode = (savedMode == .manual) ? .treeRight : savedMode
+        recomputePositions()
+        workspace.layoutMode = savedMode
+        for i in workspace.nodes.indices {
+            let p = logicalPosition(of: workspace.nodes[i])
+            workspace.nodes[i].x = Double(p.x)
+            workspace.nodes[i].y = Double(p.y)
+        }
+        clearCardSelection()
+        relayout()
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+    }
+
+    func nodeViewDidRequestCardMenu(_ view: NodeView) {
+        if !selectedNodeIDs.contains(view.nodeID) {
+            selectedNodeIDs = [view.nodeID]
+            syncSelectionVisuals()
+            needsDisplay = true
+        }
+        let count = selectedNodeIDs.count
+        let menu = NSMenu()
+        let minimize = NSMenuItem(title: count > 1 ? "最小化所选 \(count) 张卡片" : "最小化此卡片",
+                                  action: #selector(minimizeSelectedFromMenu), keyEquivalent: "")
+        minimize.target = self
+        menu.addItem(minimize)
+        let close = NSMenuItem(title: count > 1 ? "关闭所选 \(count) 张卡片" : "关闭此卡片",
+                               action: #selector(closeSelectedFromMenu), keyEquivalent: "")
+        close.target = self
+        menu.addItem(close)
+
+        let colorMenu = NSMenu(title: "分支颜色")
+        for (idx, pair) in Palette.colors.enumerated() {
+            let item = NSMenuItem(title: pair.0, action: #selector(applyBranchColorFromMenu(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = idx
+            colorMenu.addItem(item)
+        }
+        let colorItem = NSMenuItem()
+        colorItem.title = count > 1 ? "设置所选分支颜色" : "设置分支颜色"
+        colorItem.submenu = colorMenu
+        menu.addItem(colorItem)
+        menu.addItem(NSMenuItem.separator())
+        let tidy = NSMenuItem(title: "一键整理画布", action: #selector(tidyFromMenu), keyEquivalent: "")
+        tidy.target = self
+        menu.addItem(tidy)
+        let selectAll = NSMenuItem(title: "全选卡片", action: #selector(selectAllFromMenu), keyEquivalent: "a")
+        selectAll.keyEquivalentModifierMask = .command
+        selectAll.target = self
+        menu.addItem(selectAll)
+        guard let event = NSApp.currentEvent else { return }
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
+    }
+
+    @objc private func minimizeSelectedFromMenu() { minimizeSelectedCards() }
+    @objc private func closeSelectedFromMenu() { closeSelectedCards() }
+    @objc private func tidyFromMenu() { tidyCards() }
+    @objc private func selectAllFromMenu() { selectAllCards() }
+
     // MARK: - 鼠标与滚轮
 
     override func mouseDown(with event: NSEvent) {
@@ -1205,7 +1500,21 @@ final class CanvasView: NSView, NodeViewDelegate {
         let onOverlay = (!(searchResultsOverlay?.isHidden ?? true) && (searchResultsOverlay?.frame.contains(p) ?? false))
             || (!(shortcutOverlayView?.isHidden ?? true) && (shortcutOverlayView?.frame.contains(p) ?? false))
         if !onCard && !onOverlay {
-            panStart = p
+            if selectionMode || event.modifierFlags.contains(.shift) {
+                selectionStart = p
+                selectionCurrent = p
+                if !event.modifierFlags.contains(.command) { clearCardSelection() }
+                needsDisplay = true
+            } else {
+                clearCardSelection()
+                panStart = p
+            }
+        } else if !onOverlay && !selectionMode {
+            let hit = workspace.nodes.first { node in
+                guard let v = nodeViews[node.id], !v.isHidden else { return false }
+                return nodeFrame(for: node).contains(p)
+            }
+            if let hit = hit, !selectedNodeIDs.contains(hit.id) { clearCardSelection() }
         }
     }
 
@@ -1213,6 +1522,11 @@ final class CanvasView: NSView, NodeViewDelegate {
         if maximizedNodeID != nil { return }
         let p = canvasPoint(from: event)
         if miniMapDragging { jumpFromMiniMap(p); return }
+        if selectionStart != nil {
+            selectionCurrent = p
+            updateSelection(at: p, additive: event.modifierFlags.contains(.command))
+            return
+        }
         guard let start = panStart else { return }
         workspace.panX += Double(p.x - start.x)
         workspace.panY += Double(p.y - start.y)
@@ -1221,9 +1535,13 @@ final class CanvasView: NSView, NodeViewDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
-        if panStart != nil || miniMapDragging { onDirty?() }
+        let hadSelection = selectionStart != nil
+        if panStart != nil || miniMapDragging || hadSelection { onDirty?() }
         panStart = nil
         miniMapDragging = false
+        selectionStart = nil
+        selectionCurrent = nil
+        if hadSelection { needsDisplay = true }
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -1246,6 +1564,17 @@ final class CanvasView: NSView, NodeViewDelegate {
         canvasBackgroundColor.setFill()
         bounds.fill()
         drawPattern()
+        if let start = selectionStart, let cur = selectionCurrent {
+            let r = NSRect(x: min(start.x, cur.x), y: min(start.y, cur.y),
+                           width: abs(cur.x - start.x), height: abs(cur.y - start.y))
+            NSColor.controlAccentColor.withAlphaComponent(0.14).setFill()
+            r.fill()
+            NSColor.controlAccentColor.withAlphaComponent(0.85).setStroke()
+            let path = NSBezierPath(roundedRect: r, xRadius: 3, yRadius: 3)
+            path.lineWidth = 1.2
+            path.setLineDash([4, 3], count: 2, phase: 0)
+            path.stroke()
+        }
         drawMiniMap()
     }
 
@@ -1426,9 +1755,12 @@ final class CanvasView: NSView, NodeViewDelegate {
             }
             workspace.layoutMode = .manual
         }
-        guard let idx = workspace.nodes.firstIndex(where: { $0.id == view.nodeID }) else { return }
-        workspace.nodes[idx].x += Double(delta.x / zoom)
-        workspace.nodes[idx].y += Double(-delta.y / zoom)
+        guard workspace.nodes.contains(where: { $0.id == view.nodeID }) else { return }
+        let ids = selectedNodeIDs.contains(view.nodeID) ? selectedNodeIDs : [view.nodeID]
+        for idx in workspace.nodes.indices where ids.contains(workspace.nodes[idx].id) {
+            workspace.nodes[idx].x += Double(delta.x / zoom)
+            workspace.nodes[idx].y += Double(-delta.y / zoom)
+        }
         relayout()
     }
 
@@ -1450,6 +1782,7 @@ final class CanvasView: NSView, NodeViewDelegate {
         }
         workspace.nodes[idx].width = Double(size.width)
         workspace.nodes[idx].height = Double(size.height)
+        workspace.nodes[idx].autoHeight = false
         relayout()
     }
 
@@ -1543,7 +1876,9 @@ final class CanvasView: NSView, NodeViewDelegate {
 
     func nodeViewDidChange(_ view: NodeView) {
         if minimizedIcons[view.nodeID] != nil { syncMinimizedIcons() }
-        if syncNodeRelations() {
+        let relationsChanged = syncNodeRelations()
+        let heightsChanged = autoFitCardHeights()
+        if relationsChanged || heightsChanged {
             relayout()
         } else {
             syncOpenBranchColors()

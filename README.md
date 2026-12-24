@@ -8,11 +8,11 @@
 
 功能按五个板块组织：
 
-1. **画布树状浏览**：向右展开、向下展开、星形放射、手动摆放四种排布；开合带缓动动画；卡片可自由调节宽高、拖动列宽，画布支持缩放、平移、小地图与适配全部。
-2. **文件直接操作**：双击文件夹展开分支、双击文件调用系统默认程序；空格快速查看；卡片间拖放移动与按住 Option 复制，右键提供复制粘贴、打开方式、压缩与解压缩、在此处打开终端；删除与移动前弹出确认框，目录变动由 kqueue 实时刷新；可选开启文件操作记录，按时间、类型与完整位置查询经本应用执行的操作。
+1. **画布树状浏览**：向右展开、向下展开、星形放射、手动摆放四种排布；开合带缓动动画；卡片高度可随内容自动适配，也可自由调节宽高与拖动列宽；画布支持缩放、平移、小地图、适配全部、框选多卡、一键整理与画布快照。
+2. **文件直接操作**：双击文件夹展开分支、双击文件调用系统默认程序；空格快速查看；卡片间拖放移动与按住 Option 复制，右键提供复制粘贴、打开方式、压缩与解压缩、在此处打开终端；删除与移动前弹出确认框，目录变动由 kqueue 实时刷新；移动、复制、新建、重命名与移到废纸篓支持 ⌘Z 撤销与 ⇧⌘Z 重做；可选开启文件操作记录，按时间、类型与完整位置查询经本应用执行的操作。
 3. **全文检索**：输入完毕按回车开始检索，覆盖文件名、目录名、文件内容与 `tag:` 标签语法，结果不设条数上限；结果须由用户选择后打开，也可固定为独立卡片并最小化，固定卡刷新不受检索面板关闭影响。
 4. **视图与外观**：主题跟随系统明暗，另备多种卡片配色、16 色蓝起始分支色、画布背景色与子分支继承配色，可联动 Finder 标签色；字号 9–16 pt 及自定义；所有卡片均可最小化，最大化一张卡片时其余卡片暗淡且不可操作。
-5. **侧栏与卷管理**：Finder 式半透明毛玻璃侧栏；工作区、文件夹视图、收藏、位置、标签分区可按需显隐；外置磁盘、U 盘与 DMG 安装包挂载后自动出现，行尾常显退出按钮；主窗口无可见标题栏，单击顶部拖动、双击顶部最大化与恢复。
+5. **侧栏与卷管理**：Finder 式半透明毛玻璃侧栏；工作区、文件夹视图、收藏、位置、标签分区可按需显隐，工作区可自定义名称；外置磁盘、U 盘与 DMG 安装包挂载后自动出现，行尾常显退出按钮；主窗口无可见标题栏，单击顶部拖动、双击顶部最大化与恢复；⇧⌘P 命令面板可搜索直达各项功能，启动时自动从 GitHub 检测更新并可一键下载安装。
 
 ## 灵感来源
 
@@ -44,12 +44,14 @@
 | Finder 标签色 | `FinderColors.swift` 读取扩展属性 `com.apple.metadata:_kMDItemUserTags` 与 `com.apple.finder.plist` 的标签偏好，将七色映射到分支导线、行高亮与列表色点 |
 | 系统能力 | Quick Look / QuickLookUI 实现空格预览；`NSWorkspace` 处理默认程序、打开方式、终端、压缩解压与卷卸载；监听 `didMountNotification` / `didUnmountNotification` 实时更新侧栏 |
 | 动画 | `Timer` 以 60 fps 驱动目录开合与卡片最大化、恢复的缓动过渡 |
-| 配置持久化 | 工作区以 JSON 存于 `~/Library/Application Support/BranchCanvas/workspaces.json`，新增字段均兼容旧配置解码；侧栏显示项目独立持久化；`OperationLog.swift` 与 `OperationLogWindowController.swift` 将可选的文件操作记录写入 `operation_log.json`（上限 3000 条），内容列含条目名称、完整源路径与目标路径 |
+| 配置持久化 | 工作区以 JSON 存于 `~/Library/Application Support/BranchCanvas/workspaces.json`，新增字段（含快照、自动高度、工作区名称）均兼容旧配置解码；侧栏显示项目独立持久化；`OperationLog.swift` 与 `OperationLogWindowController.swift` 将可选的文件操作记录写入 `operation_log.json`（上限 3000 条），内容列含条目名称、完整源路径与目标路径 |
+| 撤销与命令面板 | `UndoStack.swift` 记录文件操作原语并支持回滚与重做；`CommandPaletteWindowController.swift` 提供多词搜索与键盘执行的命令面板 |
+| 自动更新 | `Updater.swift` 查询 GitHub Releases API 比较版本号，下载 DMG 后经 `hdiutil` 挂载、`ditto` 暂存并由独立脚本替换安装重启；可关闭自动检查 |
 | 构建打包 | `build.sh` 调用 `swiftc -O` 编译 `src/*.swift`，链接 AppKit、QuickLook、QuickLookUI，生成 `枝格.app`；`make_icon.py` 生成 `AppIcon.icns` |
 
 ## 下载与安装
 
-从 [Releases](https://github.com/cloudpen/zhige/releases) 下载 `Zhige.dmg`。镜像内含 `枝格.app` 与本 `README.md`：打开镜像后，将 `枝格.app` 拖入「应用程序」即可；若系统提示无法验证开发者，可在 Finder 中按住 Control 点击应用并选择「打开」。
+从 [Releases](https://github.com/cloudpen/zhige/releases) 下载 `Zhige.dmg`。镜像内含 `枝格.app` 与本 `README.md`：打开镜像后，将 `枝格.app` 拖入「应用程序」即可；若系统提示无法验证开发者，可在 Finder 中按住 Control 点击应用并选择「打开」。已安装版本会在启动时自动检查 GitHub 新版本，也可在「枝格 → 检查更新…」手动检查并直接下载安装。
 
 需要 macOS 13.0 及以上。应用为本地运行，所有文件操作均在你本机完成，不上传任何数据。
 
@@ -65,7 +67,7 @@ open build/枝格.app
 ## 目录结构
 
 ```text
-src/             Swift 源码（15 个文件）
+src/             Swift 源码（18 个文件）
 Info.plist       应用元数据
 AppIcon.icns     应用图标
 build.sh         编译打包脚本
@@ -82,7 +84,11 @@ make_icon.py     图标生成脚本
 | 缩小 / 放大 / 适配画布 | ⌘－ / ⌘＋ / ⌘0 |
 | 显示或隐藏侧栏 | ⌘\ |
 | 快速查看选中文件 | 空格 |
+| 撤销 / 重做文件操作 | ⌘Z / ⇧⌘Z |
+| 命令面板 | ⇧⌘P |
+| 重命名当前工作区 | ⇧⌘R |
 | 查看文件操作记录 | ⇧⌘L |
+| 按住 Shift 拖动空白处 / ⌘A | 框选多卡 / 全选卡片 |
 | 查看快捷键一览 | 按住 Control |
 
 ## 许可

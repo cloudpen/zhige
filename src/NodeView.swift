@@ -19,6 +19,7 @@ protocol NodeViewDelegate: AnyObject {
     func nodeView(_ view: NodeView, didChangeFilter kind: FileFilterKind, ext: String?)
     func nodeView(_ view: NodeView, didResizeColumns sizeWidth: CGFloat?, dateWidth: CGFloat?)
     func nodeViewDidTogglePin(_ view: NodeView)
+    func nodeViewDidRequestCardMenu(_ view: NodeView)
 }
 
 final class CardHeaderView: NSView {
@@ -254,6 +255,10 @@ final class CardHeaderView: NSView {
         dragActive = false
     }
 
+    override func rightMouseDown(with event: NSEvent) {
+        if let owner = owner { owner.delegate?.nodeViewDidRequestCardMenu(owner) }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard let owner = owner else { return }
         owner.drawCardHeader(self)
@@ -331,10 +336,15 @@ final class NodeView: NSView, FileListViewDelegate {
     var style: AppearanceStyle = .classic
     var compact: Bool = false
     var highlighted: Bool = false {
-        didSet {
-            layer?.borderColor = highlighted ? branchColor.cgColor : branchColor.withAlphaComponent(0.92).cgColor
-            layer?.borderWidth = highlighted ? 3.5 : 2
-        }
+        didSet { syncLayerBorder() }
+    }
+    var isCanvasSelected: Bool = false {
+        didSet { syncLayerBorder() }
+    }
+    private func syncLayerBorder() {
+        let color = highlighted ? branchColor : (isCanvasSelected ? NSColor.controlAccentColor : branchColor)
+        layer?.borderColor = color.withAlphaComponent(highlighted || isCanvasSelected ? 1 : 0.92).cgColor
+        layer?.borderWidth = highlighted ? 3.5 : (isCanvasSelected ? 3 : 2)
     }
     var isMaximized: Bool = false {
         didSet {
@@ -453,8 +463,7 @@ final class NodeView: NSView, FileListViewDelegate {
         fileList.applyTheme(colors, accent: branchColor, sortField: sortField, ascending: ascending)
         fileList.compact = compact
         layer?.cornerRadius = style == .floating ? 14 : (style == .sunken ? 8 : 10)
-        layer?.borderWidth = highlighted ? 3.5 : 2
-        layer?.borderColor = branchColor.withAlphaComponent(0.92).cgColor
+        syncLayerBorder()
         resizeHandle.isHidden = compact || isMaximized
         layer?.backgroundColor = (style == .floating ? colors.card.withAlphaComponent(0.9) : colors.card).cgColor
         layer?.masksToBounds = false
@@ -466,6 +475,15 @@ final class NodeView: NSView, FileListViewDelegate {
         header.updateSearchCardState(isSearchCard, pinned: isPinned)
         header.needsDisplay = true
         syncFilterButton()
+    }
+
+    func updateBranchColor(_ color: NSColor) {
+        branchColor = color
+        fileList.applyTheme(colors, accent: color, sortField: fileList.sortField, ascending: fileList.sortAscending)
+        syncLayerBorder()
+        syncFilterButton()
+        header?.needsDisplay = true
+        needsDisplay = true
     }
 
     private func syncFilterButton() {
