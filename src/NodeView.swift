@@ -18,8 +18,10 @@ protocol NodeViewDelegate: AnyObject {
     func nodeView(_ view: NodeView, didRequestSort field: SortField)
     func nodeView(_ view: NodeView, didChangeFilter kind: FileFilterKind, ext: String?)
     func nodeView(_ view: NodeView, didResizeColumns sizeWidth: CGFloat?, dateWidth: CGFloat?)
+    func nodeView(_ view: NodeView, didRenamePaths changes: [(String, String)])
     func nodeViewDidTogglePin(_ view: NodeView)
     func nodeViewDidRequestCardMenu(_ view: NodeView)
+    func nodeViewDidRequestEditNote(_ view: NodeView)
 }
 
 final class CardHeaderView: NSView {
@@ -33,6 +35,7 @@ final class CardHeaderView: NSView {
     private let filterButton = NSButton()
     private let refreshButton = NSButton()
     private let pinButton = NSButton()
+    let noteButton = NSButton()
 
     init(owner: NodeView) {
         self.owner = owner
@@ -142,6 +145,23 @@ final class CardHeaderView: NSView {
         pinButton.isHidden = true
         addSubview(pinButton)
 
+        noteButton.bezelStyle = .inline
+        noteButton.isBordered = false
+        noteButton.toolTip = "卡片便签…".localized
+        if let sym = NSImage(systemSymbolName: "note.text", accessibilityDescription: "便签".localized) {
+            noteButton.image = sym
+            noteButton.imageScaling = .scaleProportionallyDown
+        } else {
+            noteButton.title = "✎"
+            noteButton.font = AppFonts.font(11)
+        }
+        noteButton.contentTintColor = .secondaryLabelColor
+        noteButton.identifier = CardNoteEditor.noteButtonIdentifier
+        noteButton.target = self
+        noteButton.action = #selector(noteTapped)
+        noteButton.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(noteButton)
+
         NSLayoutConstraint.activate([
             closeButton.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
             closeButton.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -164,7 +184,12 @@ final class CardHeaderView: NSView {
             restoreButton.widthAnchor.constraint(equalToConstant: 22),
             restoreButton.heightAnchor.constraint(equalToConstant: 22),
 
-            pinButton.trailingAnchor.constraint(equalTo: filterButton.leadingAnchor, constant: -2),
+            noteButton.trailingAnchor.constraint(equalTo: filterButton.leadingAnchor, constant: -2),
+            noteButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            noteButton.widthAnchor.constraint(equalToConstant: 22),
+            noteButton.heightAnchor.constraint(equalToConstant: 22),
+
+            pinButton.trailingAnchor.constraint(equalTo: noteButton.leadingAnchor, constant: -2),
             pinButton.centerYAnchor.constraint(equalTo: centerYAnchor),
             pinButton.widthAnchor.constraint(equalToConstant: 22),
             pinButton.heightAnchor.constraint(equalToConstant: 22),
@@ -203,6 +228,7 @@ final class CardHeaderView: NSView {
         minimizeButton.contentTintColor = color
         refreshButton.contentTintColor = color
         pinButton.contentTintColor = pinned ? NSColor.controlAccentColor : color
+        noteButton.contentTintColor = owner?.noteHasContent == true ? (owner?.noteAccent ?? color) : color
     }
 
     var pinned: Bool = false {
@@ -215,12 +241,19 @@ final class CardHeaderView: NSView {
         self.pinned = pinned
     }
 
+    func updateNoteState(hasContent: Bool, accent: NSColor, color: NSColor) {
+        noteButton.contentTintColor = hasContent ? accent : color
+        noteButton.layer?.backgroundColor = hasContent ? accent.withAlphaComponent(0.16).cgColor : NSColor.clear.cgColor
+        noteButton.layer?.cornerRadius = 5
+    }
+
     @objc private func closeTapped() { owner?.delegate?.nodeViewDidClose(owner!) }
     @objc private func maximizeTapped() { if let o = owner { o.delegate?.nodeViewDidRequestMaximize(o) } }
     @objc private func restoreTapped() { if let o = owner { o.delegate?.nodeViewDidRequestRestore(o) } }
     @objc private func minimizeTapped() { if let o = owner { o.delegate?.nodeViewDidRequestMinimize(o) } }
     @objc private func refreshTapped() { owner?.refresh() }
     @objc private func pinTapped() { if let o = owner { o.delegate?.nodeViewDidTogglePin(o) } }
+    @objc private func noteTapped() { if let o = owner { o.delegate?.nodeViewDidRequestEditNote(o) } }
 
     @objc private func filterTapped() {
         guard let owner = owner else { return }
@@ -332,6 +365,8 @@ final class NodeView: NSView, FileListViewDelegate {
     var branchColor: NSColor
     var header: CardHeaderView!
     let fileList: FileListView
+    let noteBar = CardNoteBarView()
+    private var noteBarHeightConstraint: NSLayoutConstraint?
     var colors: ThemeColors
     var style: AppearanceStyle = .classic
     var compact: Bool = false
@@ -362,6 +397,14 @@ final class NodeView: NSView, FileListViewDelegate {
     var searchRoots: [String] = []
     var includeContent: Bool = false
     var isPinned: Bool = false
+    var noteText: String = ""
+    var noteColorHex: String = ""
+    var noteHasContent: Bool { !noteText.isEmpty || !noteColorHex.isEmpty }
+    var noteAccent: NSColor { colorFromHex(noteColorHex) ?? branchColor }
+    var noteBarHeight: CGFloat { noteHasContent ? CardNoteBarView.barHeight : 0 }
+    /// 便签编辑窗口的锚点：优先底部便签条，没有便签时锚定标题栏便签按钮
+    var noteAnchorView: NSView { noteBar.isHidden ? header.noteButton : noteBar }
+    var onNoteChanged: (() -> Void)?
     var isSearchCard: Bool { searchQuery != nil }
     /// 卡片位于逻辑坐标容器中，bounds 与 frame 保持 1:1，内部所有视图按逻辑尺寸布局
     var logicalSize: NSSize { bounds.size }
@@ -411,9 +454,17 @@ final class NodeView: NSView, FileListViewDelegate {
         fileList.translatesAutoresizingMaskIntoConstraints = false
         resizeHandle.owner = self
         resizeHandle.translatesAutoresizingMaskIntoConstraints = false
+        noteBar.translatesAutoresizingMaskIntoConstraints = false
+        noteBar.onTapped = { [weak self] in
+            guard let self = self else { return }
+            self.delegate?.nodeViewDidRequestEditNote(self)
+        }
         addSubview(header)
+        addSubview(noteBar)
         addSubview(fileList)
         addSubview(resizeHandle)
+        let noteHeight = noteBar.heightAnchor.constraint(equalToConstant: 0)
+        noteBarHeightConstraint = noteHeight
         NSLayoutConstraint.activate([
             header.topAnchor.constraint(equalTo: topAnchor),
             header.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -422,7 +473,11 @@ final class NodeView: NSView, FileListViewDelegate {
             fileList.topAnchor.constraint(equalTo: header.bottomAnchor),
             fileList.leadingAnchor.constraint(equalTo: leadingAnchor),
             fileList.trailingAnchor.constraint(equalTo: trailingAnchor),
-            fileList.bottomAnchor.constraint(equalTo: bottomAnchor),
+            fileList.bottomAnchor.constraint(equalTo: noteBar.topAnchor),
+            noteBar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            noteBar.trailingAnchor.constraint(equalTo: trailingAnchor),
+            noteBar.bottomAnchor.constraint(equalTo: bottomAnchor),
+            noteHeight,
             resizeHandle.trailingAnchor.constraint(equalTo: trailingAnchor),
             resizeHandle.bottomAnchor.constraint(equalTo: bottomAnchor),
             resizeHandle.widthAnchor.constraint(equalToConstant: 22),
@@ -432,6 +487,7 @@ final class NodeView: NSView, FileListViewDelegate {
         fileList.zoomScale = zoomScale
         fileList.onDragHover = { [weak self] on in self?.highlighted = on }
         fileList.onFilterStateChanged = { [weak self] in self?.syncFilterButton() }
+        noteBar.colors = colors
         itemCount = fileList.entries.count
         header.updateSearchCardState(isSearchCard, pinned: isPinned)
         applyTheme(colors: colors, style: style, compact: compact, sortField: fileList.sortField, ascending: fileList.sortAscending)
@@ -475,6 +531,7 @@ final class NodeView: NSView, FileListViewDelegate {
         header.updateSearchCardState(isSearchCard, pinned: isPinned)
         header.needsDisplay = true
         syncFilterButton()
+        syncNoteDisplay()
     }
 
     func updateBranchColor(_ color: NSColor) {
@@ -482,8 +539,26 @@ final class NodeView: NSView, FileListViewDelegate {
         fileList.applyTheme(colors, accent: color, sortField: fileList.sortField, ascending: fileList.sortAscending)
         syncLayerBorder()
         syncFilterButton()
+        syncNoteDisplay()
         header?.needsDisplay = true
         needsDisplay = true
+    }
+
+    func updateNote(text: String, colorHex: String) {
+        noteText = text
+        noteColorHex = colorHex
+        syncNoteDisplay()
+        onNoteChanged?()
+    }
+
+    private func syncNoteDisplay() {
+        noteBar.text = noteText
+        noteBar.accent = noteAccent
+        noteBar.colors = colors
+        noteBar.toolTip = noteText
+        noteBar.isHidden = !noteHasContent
+        noteBarHeightConstraint?.constant = noteBarHeight
+        header?.updateNoteState(hasContent: noteHasContent, accent: noteAccent, color: colors.secondary)
     }
 
     private func syncFilterButton() {
@@ -518,7 +593,7 @@ final class NodeView: NSView, FileListViewDelegate {
 
         // 按左右按钮实际占位预留安全区，标题与计数作为一个整体居中，避免与按钮或彼此重叠
         let leftReserve: CGFloat = 8 + 22 + 4 + 20 + 4 + 22
-        let rightReserve: CGFloat = 6 + 24 + (isSearchCard ? 2 + 22 + 2 + 22 : 0)
+        let rightReserve: CGFloat = 6 + 24 + 2 + 22 + (isSearchCard ? 2 + 22 + 2 + 22 : 0)
         let available = max(60, view.bounds.width - leftReserve - rightReserve - 16)
         let maxTitleW = max(40, available - 16 - 6 - 8 - cw)
         let nsTitle = title as NSString
@@ -617,6 +692,10 @@ final class NodeView: NSView, FileListViewDelegate {
     func fileListView(_ view: FileListView, didDropURLs urls: [URL], into directory: URL,
                       from sourceNodeID: UUID?, copy: Bool) {
         delegate?.nodeView(self, didDropFiles: urls, into: directory, from: sourceNodeID, copy: copy)
+    }
+
+    func fileListView(_ view: FileListView, didRenamePaths changes: [(String, String)]) {
+        delegate?.nodeView(self, didRenamePaths: changes)
     }
 
     // MARK: - 拖拽目标

@@ -89,6 +89,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         let loaded = Store.shared.loadCollection()
         AppFonts.set(loaded.fontSize)
         OperationLog.shared.enabled = loaded.logFileOperations
+        FileInspectorWindowController.shared.enabled = loaded.showFileInspector
         self.collection = loaded
         let canvas = CanvasView(workspace: loaded.workspaces[loaded.activeIndex])
         canvas.autoCardHeightEnabled = loaded.autoCardHeight
@@ -928,6 +929,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         let selectAllCardsItem = NSMenuItem(title: "全选卡片".localized, action: #selector(selectAllCards), keyEquivalent: "a")
         selectAllCardsItem.target = self
         editMenu.addItem(selectAllCardsItem)
+        let batchRenameItem = NSMenuItem(title: "批量重命名所选…".localized, action: #selector(batchRenameSelectedFiles), keyEquivalent: "")
+        batchRenameItem.target = self
+        editMenu.addItem(batchRenameItem)
         for (title, sel) in [
             ("框选模式".localized, #selector(toggleSelectionMode)),
             ("最小化所选卡片".localized, #selector(minimizeSelectedCards)),
@@ -956,6 +960,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         autoHeightItem.state = collection.autoCardHeight ? .on : .off
         viewMenu.addItem(autoHeightItem)
         autoCardHeightMenuItem = autoHeightItem
+        let inspectorItem = NSMenuItem(title: "选中即看文件详情".localized, action: #selector(toggleFileInspector), keyEquivalent: "")
+        inspectorItem.target = self
+        inspectorItem.state = collection.showFileInspector ? .on : .off
+        viewMenu.addItem(inspectorItem)
         viewMenu.addItem(NSMenuItem.separator())
         let sideItem = NSMenuItem(title: "隐藏左侧面板".localized, action: #selector(toggleSidebar), keyEquivalent: "\\")
         sideItem.keyEquivalentModifierMask = .command
@@ -1291,9 +1299,46 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         sidebarDidOpenFolder(path)
     }
 
+    @objc private func batchRenameSelectedFiles() {
+        let selected = canvas.visibleNodeViews.flatMap { $0.fileList.selectedURLs() }
+        guard selected.count > 1 else {
+            let alert = NSAlert()
+            alert.messageText = "请先选择多个文件".localized
+            alert.informativeText = "在卡片中按住 ⌘ 或 Shift 多选文件后，再进行批量重命名。".localized
+            alert.addButton(withTitle: "确定".localized)
+            alert.runModal()
+            return
+        }
+        BatchRenameWindowController.shared.run(with: selected, completion: { [weak self] changes in
+            guard let self = self else { return }
+            self.canvas.applyPathRelocations(changes.map { ($0.from.path, $0.to.path) })
+        })
+    }
+
     @objc private func revealSelectedInFinder() {
         let selected = canvas.visibleNodeViews.flatMap { $0.fileList.selectedURLs() }
         NSWorkspace.shared.activateFileViewerSelecting(selected.isEmpty ? [URL(fileURLWithPath: NSHomeDirectory())] : selected)
+    }
+
+    /// 供 Finder 服务菜单、URL Scheme 与「打开方式」调用：把外部传入的目录铺到画布上
+    func openPathsInCanvas(_ paths: [String]) {
+        showWindow(nil)
+        window?.orderFrontRegardless()
+        NSApp.activate(ignoringOtherApps: true)
+        var lastID: UUID?
+        for path in paths {
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir) else { continue }
+            let dir = isDir.boolValue ? path : (path as NSString).deletingLastPathComponent
+            let node = canvas.addNode(at: dir, parentID: nil, focusNew: lastID == nil)
+            lastID = node.id
+            if !isDir.boolValue {
+                _ = canvas.nodeView(for: node.id)?.fileList.selectAndScroll(to: URL(fileURLWithPath: path))
+            }
+        }
+        if let id = lastID { canvas.focus(on: id) }
+        syncControls()
+        persist()
     }
 
     @objc private func clearCanvas() {
@@ -1363,6 +1408,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             for idx in canvas.workspace.nodes.indices { canvas.workspace.nodes[idx].autoHeight = true }
         }
         canvas.refitCardHeights()
+        syncControls()
+        persist()
+    }
+
+    @objc private func toggleFileInspector() {
+        collection.showFileInspector.toggle()
+        FileInspectorWindowController.shared.enabled = collection.showFileInspector
         syncControls()
         persist()
     }

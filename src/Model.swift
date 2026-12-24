@@ -224,6 +224,9 @@ struct CanvasNode: Codable, Identifiable {
     var minimized: Bool = false
     /// 是否由卡片内容自动决定高度；手动拖动调整大小后改为 false
     var autoHeight: Bool = true
+    /// 卡片便签与标记色（仅存于应用侧车配置，不写入磁盘目录）
+    var note: String = ""
+    var noteColor: String = ""
 
     var isSearchCard: Bool { searchQuery != nil }
 
@@ -243,6 +246,7 @@ struct CanvasNode: Codable, Identifiable {
         case id, path, x, y, colorIndex, parentID, pinned, width, height
         case filterKind, filterExtension, sizeColumnWidth, dateColumnWidth
         case searchQuery, searchScope, searchRoots, includeContent, minimized, autoHeight
+        case note, noteColor
     }
 
     init(from decoder: Decoder) throws {
@@ -266,6 +270,8 @@ struct CanvasNode: Codable, Identifiable {
         includeContent = try c.decodeIfPresent(Bool.self, forKey: .includeContent) ?? false
         minimized = try c.decodeIfPresent(Bool.self, forKey: .minimized) ?? false
         autoHeight = try c.decodeIfPresent(Bool.self, forKey: .autoHeight) ?? true
+        note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
+        noteColor = try c.decodeIfPresent(String.self, forKey: .noteColor) ?? ""
     }
 }
 
@@ -372,11 +378,12 @@ struct WorkspaceCollection: Codable {
     var sidebarItems: SidebarItems = SidebarItems()
     var logFileOperations: Bool = false
     var autoCardHeight: Bool = true
+    var showFileInspector: Bool = true
     var snapshots: [CanvasSnapshot] = []
 
     enum CodingKeys: String, CodingKey {
         case workspaces, activeIndex, fontSize, sidebarVisible, sidebarItems, logFileOperations
-        case autoCardHeight, snapshots
+        case autoCardHeight, showFileInspector, snapshots
     }
 
     init() {}
@@ -399,6 +406,7 @@ struct WorkspaceCollection: Codable {
         sidebarItems = try c.decodeIfPresent(SidebarItems.self, forKey: .sidebarItems) ?? SidebarItems()
         logFileOperations = try c.decodeIfPresent(Bool.self, forKey: .logFileOperations) ?? false
         autoCardHeight = try c.decodeIfPresent(Bool.self, forKey: .autoCardHeight) ?? true
+        showFileInspector = try c.decodeIfPresent(Bool.self, forKey: .showFileInspector) ?? true
         snapshots = try c.decodeIfPresent([CanvasSnapshot].self, forKey: .snapshots) ?? []
     }
 }

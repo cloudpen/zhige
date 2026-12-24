@@ -13,6 +13,7 @@ protocol FileListViewDelegate: AnyObject {
     func fileListView(_ view: FileListView, didResizeColumns sizeWidth: CGFloat?, dateWidth: CGFloat?)
     func fileListView(_ view: FileListView, didDropURLs urls: [URL], into directory: URL,
                       from sourceNodeID: UUID?, copy: Bool)
+    func fileListView(_ view: FileListView, didRenamePaths changes: [(String, String)])
 }
 
 struct FilterAction {
@@ -870,12 +871,18 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         delegate?.fileListViewDidScroll(self)
     }
 
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        delegate?.fileListView(self, didSelect: selectedURLs())
+    }
+
     // MARK: - 拖拽源
 
     func pasteboardItem(forRow row: Int) -> NSPasteboardItem? {
         guard row >= 0, row < entries.count else { return nil }
         let item = NSPasteboardItem()
         item.setString(entries[row].url.absoluteString, forType: .fileURL)
+        // 同时提供纯路径，拖入终端窗口可直接得到路径，拖入 Dock / Finder 仍走 fileURL
+        item.setString(entries[row].url.path, forType: .string)
         item.setString(nodeID.uuidString, forType: internalDragType)
         return item
     }
@@ -1012,6 +1019,12 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         menu.addItem(openWith)
 
         add("在 Finder 中显示".localized, #selector(revealSelected), enabled: hasTarget)
+        if urls.count == 1, let first = urls.first {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: first.path, isDirectory: &isDir), isDir.boolValue {
+                add("在 Finder 中打开此文件夹".localized, #selector(openFolderInFinder), enabled: true)
+            }
+        }
         add("快速查看".localized, #selector(quickLookSelected), enabled: hasTarget)
         menu.addItem(NSMenuItem.separator())
         add("复制".localized, #selector(copySelected), keyEquivalent: "c", enabled: hasTarget)
@@ -1030,6 +1043,7 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             #selector(compressSelected), enabled: hasTarget)
         add("解压缩到此处".localized, #selector(extractSelected), enabled: !archives.isEmpty)
         add("重命名…".localized, #selector(renameSelected), enabled: urls.count == 1)
+        add("批量重命名…".localized, #selector(batchRenameSelected), enabled: urls.count > 1)
         add("移到废纸篓".localized, #selector(trashSelected), enabled: hasTarget)
         menu.addItem(NSMenuItem.separator())
 
@@ -1116,6 +1130,10 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         for url in targetURLs() { NSWorkspace.shared.activateFileViewerSelecting([url]) }
     }
 
+    @objc private func openFolderInFinder() {
+        for url in targetURLs() { NSWorkspace.shared.open(url) }
+    }
+
     @objc private func quickLookSelected() {
         QuickLookCenter.shared.present(targetURLs())
     }
@@ -1130,6 +1148,17 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     @objc private func renameSelected() {
         guard let url = targetURLs().first else { return }
         rename(url)
+    }
+
+    @objc private func batchRenameSelected() {
+        let urls = targetURLs()
+        guard urls.count > 1 else { return }
+        BatchRenameWindowController.shared.run(with: urls, completion: { [weak self] changes in
+            guard let self = self else { return }
+            self.reload()
+            let paths = changes.map { ($0.from.path, $0.to.path) }
+            if !paths.isEmpty { self.delegate?.fileListView(self, didRenamePaths: paths) }
+        })
     }
 
     private func rename(_ url: URL) {

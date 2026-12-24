@@ -313,6 +313,21 @@ final class CanvasView: NSView, NodeViewDelegate {
         view.style = workspace.appearance
         view.applyTheme(colors: colors, style: workspace.appearance, compact: false,
                         sortField: workspace.sortField, ascending: workspace.sortAscending)
+        view.updateNote(text: node.note, colorHex: node.noteColor)
+        view.onNoteChanged = { [weak self, weak view] in
+            guard let self = self, let view = view,
+                  let idx = self.workspace.nodes.firstIndex(where: { $0.id == view.nodeID }) else { return }
+            let hadNote = !self.workspace.nodes[idx].note.isEmpty || !self.workspace.nodes[idx].noteColor.isEmpty
+            let hasNote = view.noteHasContent
+            let heightChanged = hadNote != hasNote
+            self.workspace.nodes[idx].note = view.noteText
+            self.workspace.nodes[idx].noteColor = view.noteColorHex
+            if heightChanged {
+                self.autoFitCardHeights()
+                self.relayout()
+            }
+            self.onDirty?()
+        }
         cardStage.addSubview(view)
         nodeViews[node.id] = view
     }
@@ -547,8 +562,8 @@ final class CanvasView: NSView, NodeViewDelegate {
 
     /// 按实际布局计算卡片完整内容高度（标题栏 + 列头 + 筛选栏 + 全部条目行）
     private func contentHeight(for node: CanvasNode) -> CGFloat {
-        if let list = nodeViews[node.id]?.fileList {
-            return CardFitMetrics.header + list.requiredListHeight + CardFitMetrics.bottomInset
+        if let view = nodeViews[node.id] {
+            return CardFitMetrics.header + view.noteBarHeight + view.fileList.requiredListHeight + CardFitMetrics.bottomInset
         }
         return CardFitMetrics.header + CardFitMetrics.columnHeader + CardFitMetrics.bottomInset
     }
@@ -1477,6 +1492,17 @@ final class CanvasView: NSView, NodeViewDelegate {
         colorItem.title = count > 1 ? "设置所选分支颜色".localized : "设置分支颜色".localized
         colorItem.submenu = colorMenu
         menu.addItem(colorItem)
+        if count == 1 {
+            let noteItem = NSMenuItem(title: "编辑卡片便签…".localized, action: #selector(editNoteFromMenu), keyEquivalent: "")
+            noteItem.target = self
+            menu.addItem(noteItem)
+            if let first = selectedNodeIDs.first, let targetView = nodeViews[first], !targetView.isSearchCard {
+                let finderItem = NSMenuItem(title: "在 Finder 中显示此文件夹".localized,
+                                            action: #selector(revealCardInFinder), keyEquivalent: "")
+                finderItem.target = self
+                menu.addItem(finderItem)
+            }
+        }
         menu.addItem(NSMenuItem.separator())
         let tidy = NSMenuItem(title: "一键整理画布".localized, action: #selector(tidyFromMenu), keyEquivalent: "")
         tidy.target = self
@@ -1493,6 +1519,14 @@ final class CanvasView: NSView, NodeViewDelegate {
     @objc private func closeSelectedFromMenu() { closeSelectedCards() }
     @objc private func tidyFromMenu() { tidyCards() }
     @objc private func selectAllFromMenu() { selectAllCards() }
+    @objc private func editNoteFromMenu() {
+        guard let id = selectedNodeIDs.first, let view = nodeViews[id] else { return }
+        nodeViewDidRequestEditNote(view)
+    }
+    @objc private func revealCardInFinder() {
+        guard let id = selectedNodeIDs.first, let view = nodeViews[id] else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([view.nodeURL])
+    }
 
     // MARK: - 鼠标与滚轮
 
@@ -1513,6 +1547,7 @@ final class CanvasView: NSView, NodeViewDelegate {
         let onOverlay = (!(searchResultsOverlay?.isHidden ?? true) && (searchResultsOverlay?.frame.contains(p) ?? false))
             || (!(shortcutOverlayView?.isHidden ?? true) && (shortcutOverlayView?.frame.contains(p) ?? false))
         if !onCard && !onOverlay {
+            FileInspectorWindowController.shared.hide()
             if selectionMode || event.modifierFlags.contains(.shift) {
                 selectionStart = p
                 selectionCurrent = p
@@ -1558,6 +1593,7 @@ final class CanvasView: NSView, NodeViewDelegate {
     }
 
     override func scrollWheel(with event: NSEvent) {
+        FileInspectorWindowController.shared.hide()
         if maximizedNodeID != nil { return }
         if event.modifierFlags.contains(.control) || event.modifierFlags.contains(.command) {
             let factor = exp(-event.deltaY * 0.008)
@@ -1823,6 +1859,12 @@ final class CanvasView: NSView, NodeViewDelegate {
         onDirty?()
     }
 
+    func nodeViewDidRequestEditNote(_ view: NodeView) {
+        CardNoteEditor.shared.show(from: view.noteAnchorView, text: view.noteText, colorHex: view.noteColorHex) { [weak view] text, colorHex in
+            view?.updateNote(text: text, colorHex: colorHex)
+        }
+    }
+
     func nodeView(_ view: NodeView, didDropFiles urls: [URL], into dest: URL,
                   from sourceNodeID: UUID?, copy: Bool) {
         let perform: ([URL]) -> Void = { [weak self] items in
@@ -1912,6 +1954,14 @@ final class CanvasView: NSView, NodeViewDelegate {
     }
 
     func nodeView(_ view: NodeView, didSelect urls: [URL]) {
+        if FileInspectorWindowController.shared.enabled {
+            if urls.count == 1, let win = view.window {
+                let screenRect = win.convertToScreen(view.convert(view.bounds, to: nil))
+                FileInspectorWindowController.shared.show(for: urls[0], near: screenRect)
+            } else {
+                FileInspectorWindowController.shared.hide()
+            }
+        }
         delegate?.canvasViewDidSelect(urls)
     }
 
@@ -1937,6 +1987,30 @@ final class CanvasView: NSView, NodeViewDelegate {
         guard let idx = workspace.nodes.firstIndex(where: { $0.id == view.nodeID }) else { return }
         workspace.nodes[idx].sizeColumnWidth = sizeWidth.map { Double($0) }
         workspace.nodes[idx].dateColumnWidth = dateWidth.map { Double($0) }
+        onDirty?()
+    }
+
+    func nodeView(_ view: NodeView, didRenamePaths changes: [(String, String)]) {
+        applyPathRelocations(changes)
+    }
+
+    /// 磁盘路径变化后同步已打开卡片及其子卡片路径、父子关系与导线
+    func applyPathRelocations(_ changes: [(String, String)]) {
+        guard !changes.isEmpty else { return }
+        for i in workspace.nodes.indices {
+            var path = workspace.nodes[i].path
+            for (from, to) in changes where path == from || path.hasPrefix(from + "/") {
+                path = to + path.dropFirst(from.count)
+                break
+            }
+            guard path != workspace.nodes[i].path else { continue }
+            workspace.nodes[i].path = path
+            nodeViews[workspace.nodes[i].id]?.updateNodeURL(URL(fileURLWithPath: path))
+        }
+        syncNodeRelations()
+        refreshAll()
+        relayout()
+        delegate?.canvasViewDidChange(self)
         onDirty?()
     }
 }

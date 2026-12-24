@@ -229,6 +229,60 @@ final class Store {
         }
     }
 
+    /// 批量重命名：整批压入一次撤销/重做，冲突或无效名称跳过并返回失败原因
+    struct RenameChange {
+        let from: URL
+        let to: URL
+    }
+
+    @discardableResult
+    func batchRename(_ pairs: [(url: URL, newName: String)]) -> (changes: [RenameChange], failures: [String]) {
+        var changes: [RenameChange] = []
+        var failures: [String] = []
+        let fm = FileManager.default
+        for pair in pairs {
+            let name = pair.newName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if name.isEmpty || name == "." || name == ".." || name.contains("/") {
+                failures.append(L10n.fmt("“%@”的新名称无效。", String(pair.url.lastPathComponent)))
+                continue
+            }
+            let dest = pair.url.deletingLastPathComponent().appendingPathComponent(name)
+            guard dest.path != pair.url.path else { continue }
+            guard !fm.fileExists(atPath: dest.path) else {
+                failures.append(L10n.fmt("“%@”已存在，已跳过。", String(name)))
+                OperationLog.shared.record(.rename, sources: [pair.url], destination: dest, succeeded: false)
+                continue
+            }
+            do {
+                try fm.moveItem(at: pair.url, to: dest)
+                changes.append(RenameChange(from: pair.url, to: dest))
+                OperationLog.shared.record(.rename, sources: [pair.url], destination: dest)
+            } catch {
+                failures.append(L10n.fmt("“%@”重命名失败：%@", String(pair.url.lastPathComponent), String(error.localizedDescription)))
+                OperationLog.shared.record(.rename, sources: [pair.url], destination: dest, succeeded: false)
+            }
+        }
+        if !changes.isEmpty {
+            let label = L10n.fmt("批量重命名 %@ 项", String(changes.count))
+            UndoStack.shared.push(UndoEntry(
+                label: label,
+                undo: {
+                    for c in changes.reversed() {
+                        _ = Store.shared.applyMove(from: c.to, to: c.from)
+                    }
+                    return UndoResult()
+                },
+                redo: {
+                    for c in changes {
+                        _ = Store.shared.applyMove(from: c.from, to: c.to)
+                    }
+                    return UndoResult()
+                }
+            ))
+        }
+        return (changes, failures)
+    }
+
     func trash(_ urls: [URL]) -> Bool {
         guard !urls.isEmpty else { return true }
         let fm = FileManager.default
