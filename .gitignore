@@ -1,0 +1,17 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# 构建产物
+build/
+*.app
+
+# 迭代预览截图与草稿
+preview-*.png
+preview-*.miora
+
+# Swift / Xcode
+.swiftpm/
+*.xcuserstate
+*.xcodeproj/xcuserdata/

@@ -1,0 +1,1380 @@
+import AppKit
+
+protocol CanvasViewDelegate: AnyObject {
+    func canvasViewDidChange(_ canvas: CanvasView)
+    func canvasViewDidSelect(_ urls: [URL])
+}
+
+/// 单卡聚焦时覆盖其他卡片的暗色遮罩，吞掉鼠标与滚轮事件
+final class CanvasDimOverlay: NSView {
+    override func mouseDown(with event: NSEvent) {}
+    override func rightMouseDown(with event: NSEvent) {}
+    override func mouseDragged(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {}
+    override func scrollWheel(with event: NSEvent) {}
+}
+
+/// 卡片最小化后在画布上的图标形态，单击恢复、拖动移位
+final class MinimizedCardIconView: NSView {
+    let nodeID: UUID
+    var title: String
+    var count: Int
+    var colors: ThemeColors
+    var accent: NSColor
+    var isSearchCard: Bool
+    var folderPath: String?
+    var onRestore: (UUID) -> Void
+    var onMove: (UUID, NSPoint) -> Void
+    var onClose: (UUID) -> Void
+    private var dragStart: NSPoint?
+    private var dragging = false
+
+    init(nodeID: UUID, title: String, count: Int, colors: ThemeColors, accent: NSColor,
+         isSearchCard: Bool, folderPath: String? = nil,
+         onRestore: @escaping (UUID) -> Void, onMove: @escaping (UUID, NSPoint) -> Void,
+         onClose: @escaping (UUID) -> Void) {
+        self.nodeID = nodeID
+        self.title = title
+        self.count = count
+        self.colors = colors
+        self.accent = accent
+        self.isSearchCard = isSearchCard
+        self.folderPath = folderPath
+        self.onRestore = onRestore
+        self.onMove = onMove
+        self.onClose = onClose
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 12
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = 0.14
+        layer?.shadowRadius = 5
+        layer?.shadowOffset = NSSize(width: 0, height: -2)
+        updateToolTip()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func updateToolTip() {
+        toolTip = "\(isSearchCard ? "搜索：\(title)" : title) · \(count) 项（单击恢复卡片）"
+    }
+
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
+
+    override func mouseDown(with event: NSEvent) {
+        dragStart = event.locationInWindow
+        dragging = false
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let start = dragStart else { return }
+        let cur = event.locationInWindow
+        if !dragging {
+            guard abs(cur.x - start.x) > 3 || abs(cur.y - start.y) > 3 else { return }
+            dragging = true
+            dragStart = cur
+            return
+        }
+        let delta = NSPoint(x: cur.x - start.x, y: cur.y - start.y)
+        dragStart = cur
+        onMove(nodeID, delta)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let wasDragging = dragging
+        dragStart = nil
+        dragging = false
+        if !wasDragging { onRestore(nodeID) }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        let menu = NSMenu()
+        let restore = NSMenuItem(title: "恢复卡片", action: #selector(restoreTapped), keyEquivalent: "")
+        restore.target = self
+        let close = NSMenuItem(title: "关闭", action: #selector(closeTapped), keyEquivalent: "")
+        close.target = self
+        menu.addItem(restore)
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(close)
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
+    }
+
+    @objc private func restoreTapped() { onRestore(nodeID) }
+    @objc private func closeTapped() { onClose(nodeID) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        colors.card.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 12, yRadius: 12).fill()
+        accent.withAlphaComponent(0.95).setStroke()
+        let border = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.2, dy: 1.2), xRadius: 11, yRadius: 11)
+        border.lineWidth = 2.2
+        border.stroke()
+
+        let s = bounds.width
+        let cx = bounds.midX
+        let cy = bounds.midY + s * 0.09
+        if isSearchCard {
+            let r = s * 0.18
+            accent.setStroke()
+            let lens = NSBezierPath(ovalIn: NSRect(x: cx - r - s * 0.04, y: cy - r + s * 0.04,
+                                                   width: r * 2, height: r * 2))
+            lens.lineWidth = max(1.8, s * 0.045)
+            lens.stroke()
+            let handle = NSBezierPath()
+            handle.lineWidth = max(1.8, s * 0.045)
+            handle.move(to: NSPoint(x: cx + r * 0.55 - s * 0.04, y: cy - r * 0.55 + s * 0.04))
+            handle.line(to: NSPoint(x: cx + r * 1.25 - s * 0.04, y: cy - r * 1.25 + s * 0.04))
+            handle.stroke()
+
+            // 右上角固定标记
+            let pinR = max(3, s * 0.065)
+            accent.setFill()
+            NSBezierPath(ovalIn: NSRect(x: bounds.maxX - pinR * 2 - 7, y: 7,
+                                        width: pinR * 2, height: pinR * 2)).fill()
+        } else {
+            // 使用 macOS 原生目录图标，保留 Finder 的蓝色质感与特殊文件夹装饰
+            let iconSide = s * 0.56
+            let rect = NSRect(x: cx - iconSide / 2, y: cy - iconSide / 2,
+                              width: iconSide, height: iconSide)
+            let icon = NSWorkspace.shared.icon(forFile: folderPath ?? "/")
+            icon.draw(in: rect)
+        }
+
+        // 底部短标签与条目计数
+        let labelAttrs: [NSAttributedString.Key: Any] = [
+            .font: AppFonts.font(9.5, weight: .semibold),
+            .foregroundColor: colors.primary
+        ]
+        let maxLabel = max(24, s - 12)
+        var label = title as NSString
+        if label.size(withAttributes: labelAttrs).width > maxLabel {
+            var lo = 0, hi = label.length
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2
+                let cand = label.substring(to: mid) + "…"
+                if (cand as NSString).size(withAttributes: labelAttrs).width <= maxLabel { lo = mid }
+                else { hi = mid - 1 }
+            }
+            label = (label.substring(to: lo) + "…") as NSString
+        }
+        label.draw(in: NSRect(x: 6, y: 5, width: maxLabel, height: 14), withAttributes: labelAttrs)
+
+        let countAttrs: [NSAttributedString.Key: Any] = [
+            .font: AppFonts.font(9),
+            .foregroundColor: colors.secondary
+        ]
+        let countStr = "\(count)" as NSString
+        let cw = countStr.size(withAttributes: countAttrs).width
+        countStr.draw(in: NSRect(x: bounds.maxX - cw - 7, y: bounds.maxY - 16, width: cw + 2, height: 12),
+                      withAttributes: countAttrs)
+    }
+}
+
+final class CanvasView: NSView, NodeViewDelegate {
+    weak var delegate: CanvasViewDelegate?
+    var onDirty: (() -> Void)?
+    var workspace: Workspace {
+        didSet { onDirty?() }
+    }
+
+    private var nodeViews: [UUID: NodeView] = [:]
+    private var minimizedIcons: [UUID: MinimizedCardIconView] = [:]
+    private var cachedPositions: [UUID: NSPoint] = [:]
+    private var panStart: NSPoint?
+    weak var searchResultsOverlay: NSView?
+    weak var shortcutOverlayView: NSView?
+    private var miniMapDragging = false
+    private let miniMapSize = NSSize(width: 172, height: 118)
+
+    private struct CardAnimation {
+        let from: NSRect
+        let to: NSRect
+        let fromAlpha: CGFloat
+        let toAlpha: CGFloat
+        let begin: TimeInterval
+        let duration: TimeInterval
+        let removeOnFinish: Bool
+    }
+    private var cardAnimations: [UUID: CardAnimation] = [:]
+    private var animationTimer: Timer?
+    private var maximizedNodeID: UUID?
+    private var maximizeSavedFrame: NSRect?
+    private let dimOverlay = CanvasDimOverlay()
+
+    override var isFlipped: Bool { true }
+
+    init(workspace: Workspace) {
+        self.workspace = workspace
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        setupNodes()
+        if workspace.nodes.isEmpty {
+            addNode(at: NSHomeDirectory(), parentID: nil)
+        }
+        relayout()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    var colors: ThemeColors { Formatters.colorForTheme(workspace.theme, palette: workspace.cardPalette) }
+    var zoom: CGFloat { CGFloat(workspace.zoom) }
+    var pan: NSPoint { NSPoint(x: CGFloat(workspace.panX), y: CGFloat(workspace.panY)) }
+
+    func replaceWorkspace(_ ws: Workspace) {
+        restoreMaximized(animated: false)
+        cancelAnimations()
+        for v in nodeViews.values { v.removeFromSuperview() }
+        nodeViews.removeAll()
+        for v in minimizedIcons.values { v.removeFromSuperview() }
+        minimizedIcons.removeAll()
+        workspace = ws
+        FinderColors.enabled = ws.allowFinderColors
+        setupNodes()
+        relayout()
+        ensureVisible()
+    }
+
+    private func setupNodes() {
+        for node in workspace.nodes { makeNodeView(for: node) }
+    }
+
+    private func makeNodeView(for node: CanvasNode) {
+        let view = NodeView(
+            nodeID: node.id,
+            url: node.url,
+            color: branchColor(for: node),
+            colors: colors,
+            sortField: workspace.sortField,
+            ascending: workspace.sortAscending,
+            filterKind: node.filterKind,
+            filterExtension: node.filterExtension,
+            sizeWidth: node.sizeColumnWidth.map { CGFloat($0) },
+            dateWidth: node.dateColumnWidth.map { CGFloat($0) },
+            size: node.size,
+            searchQuery: node.searchQuery,
+            searchScope: node.searchScope,
+            searchRoots: node.searchRoots,
+            includeContent: node.includeContent,
+            pinned: node.pinned
+        )
+        view.delegate = self
+        view.zoomScale = zoom
+        view.style = workspace.appearance
+        view.applyTheme(colors: colors, style: workspace.appearance, compact: zoom < 0.58,
+                        sortField: workspace.sortField, ascending: workspace.sortAscending)
+        addSubview(view)
+        nodeViews[node.id] = view
+    }
+
+    // MARK: - 坐标换算
+
+    private func canvasPoint(from event: NSEvent) -> NSPoint {
+        // isFlipped = true，convert 返回的已是左上角原点坐标，无需再翻转 y
+        convert(event.locationInWindow, from: nil)
+    }
+
+    private func screenPoint(for logical: NSPoint) -> NSPoint {
+        NSPoint(x: logical.x * zoom + pan.x, y: logical.y * zoom + pan.y)
+    }
+
+    private func logicalPoint(for screen: NSPoint) -> NSPoint {
+        NSPoint(x: (screen.x - pan.x) / zoom, y: (screen.y - pan.y) / zoom)
+    }
+
+    private func cardSize(for node: CanvasNode) -> NSSize {
+        let h: CGFloat = zoom < 0.58 ? 44 : CGFloat(node.height)
+        return NSSize(width: CGFloat(node.width) * zoom, height: h * zoom)
+    }
+
+    private func iconFrame(for node: CanvasNode) -> NSRect {
+        let p = logicalPosition(of: node)
+        let center = NSPoint(x: (p.x + CGFloat(node.width) / 2) * zoom + pan.x,
+                             y: (p.y + CGFloat(node.height) / 2) * zoom + pan.y)
+        let side = max(56, min(120, 80 * zoom))
+        return NSRect(x: center.x - side / 2, y: center.y - side / 2, width: side, height: side)
+    }
+
+    /// 卡片在画布上的实际占位（最小化后为图标区域）
+    private func nodeFrame(for node: CanvasNode) -> NSRect {
+        if node.minimized { return iconFrame(for: node) }
+        return NSRect(origin: screenPoint(for: logicalPosition(of: node)), size: cardSize(for: node))
+    }
+
+    private func logicalPosition(of node: CanvasNode) -> NSPoint {
+        cachedPositions[node.id] ?? NSPoint(x: CGFloat(node.x), y: CGFloat(node.y))
+    }
+
+    // MARK: - 树状递归布局（保证父子并排、兄弟不重叠）
+
+    private func recomputePositions() {
+        var result: [UUID: NSPoint] = [:]
+        let metrics = depthMetrics()
+        switch workspace.layoutMode {
+        case .manual:
+            for node in workspace.nodes {
+                result[node.id] = NSPoint(x: CGFloat(node.x), y: CGFloat(node.y))
+            }
+        case .treeRight:
+            let gapX: CGFloat = 72
+            let gapY: CGFloat = 28
+            let x0: CGFloat = 40
+            var cursor: CGFloat = 40
+            for root in children(of: nil) {
+                if root.pinned {
+                    result[root.id] = NSPoint(x: root.x, y: root.y)
+                    continue
+                }
+                cursor = placeTreeRight(node: root, depth: 0, x0: x0, gapX: gapX, gapY: gapY,
+                                        startY: cursor, depthWidths: metrics.widths, into: &result)
+                cursor += gapY
+            }
+        case .treeDown:
+            let gapX: CGFloat = 28
+            let gapY: CGFloat = 72
+            let y0: CGFloat = 40
+            var cursor: CGFloat = 40
+            for root in children(of: nil) {
+                if root.pinned {
+                    result[root.id] = NSPoint(x: root.x, y: root.y)
+                    continue
+                }
+                cursor = placeTreeDown(node: root, depth: 0, y0: y0, gapX: gapX, gapY: gapY,
+                                       startX: cursor, depthHeights: metrics.heights, into: &result)
+                cursor += gapX
+            }
+        case .radial:
+            let pinnedNodes = workspace.nodes.filter { $0.pinned }
+            for p in pinnedNodes { result[p.id] = NSPoint(x: p.x, y: p.y) }
+            guard let first = workspace.nodes.first(where: { !$0.pinned }) else { break }
+            result[first.id] = NSPoint(x: 320, y: 220)
+            let others = workspace.nodes.filter { $0.id != first.id && !$0.pinned }
+            for (idx, node) in others.enumerated() {
+                let angle = Double(idx) * (2 * .pi / Double(max(1, others.count))) - .pi / 2
+                let radius: CGFloat = 520
+                result[node.id] = NSPoint(
+                    x: 320 + CGFloat(cos(angle)) * radius - CGFloat(node.width) / 2,
+                    y: 220 + CGFloat(sin(angle)) * radius - CGFloat(node.height) / 2
+                )
+            }
+        }
+        cachedPositions = result
+    }
+
+    private func depthMetrics() -> (widths: [Int: CGFloat], heights: [Int: CGFloat]) {
+        func depth(of node: CanvasNode) -> Int {
+            var d = 0
+            var cur = node
+            while let pid = cur.parentID, let parent = workspace.nodes.first(where: { $0.id == pid }), d < 32 {
+                d += 1
+                cur = parent
+            }
+            return d
+        }
+        var widths: [Int: CGFloat] = [:]
+        var heights: [Int: CGFloat] = [:]
+        for node in workspace.nodes {
+            let d = depth(of: node)
+            widths[d] = max(widths[d] ?? 0, CGFloat(node.width))
+            heights[d] = max(heights[d] ?? 0, CGFloat(node.height))
+        }
+        return (widths, heights)
+    }
+
+    @discardableResult
+    private func placeTreeRight(node: CanvasNode, depth: Int, x0: CGFloat, gapX: CGFloat,
+                                gapY: CGFloat, startY: CGFloat, depthWidths: [Int: CGFloat],
+                                into result: inout [UUID: NSPoint]) -> CGFloat {
+        let x = x0 + (0..<depth).reduce(0) { $0 + (depthWidths[$1] ?? NodeView.cardWidth) + gapX }
+        let h = CGFloat(node.height)
+        let kids = children(of: node.id)
+        if kids.isEmpty {
+            result[node.id] = NSPoint(x: x, y: startY)
+            return startY + h
+        }
+        var cursor = startY
+        for kid in kids {
+            cursor = placeTreeRight(node: kid, depth: depth + 1, x0: x0, gapX: gapX,
+                                    gapY: gapY, startY: cursor, depthWidths: depthWidths, into: &result)
+            cursor += gapY
+        }
+        let span = cursor - gapY - startY
+        result[node.id] = NSPoint(x: x, y: startY + (span - h) / 2)
+        return cursor
+    }
+
+    @discardableResult
+    private func placeTreeDown(node: CanvasNode, depth: Int, y0: CGFloat, gapX: CGFloat,
+                               gapY: CGFloat, startX: CGFloat, depthHeights: [Int: CGFloat],
+                               into result: inout [UUID: NSPoint]) -> CGFloat {
+        let y = y0 + (0..<depth).reduce(0) { $0 + (depthHeights[$1] ?? NodeView.cardHeight) + gapY }
+        let w = CGFloat(node.width)
+        let kids = children(of: node.id)
+        if kids.isEmpty {
+            result[node.id] = NSPoint(x: startX, y: y)
+            return startX + w
+        }
+        var cursor = startX
+        for kid in kids {
+            cursor = placeTreeDown(node: kid, depth: depth + 1, y0: y0, gapX: gapX,
+                                   gapY: gapY, startX: cursor, depthHeights: depthHeights, into: &result)
+            cursor += gapX
+        }
+        let span = cursor - gapX - startX
+        result[node.id] = NSPoint(x: startX + (span - w) / 2, y: y)
+        return cursor
+    }
+
+    private func children(of parentID: UUID?) -> [CanvasNode] {
+        workspace.nodes.filter { $0.parentID == parentID }
+    }
+
+    func relayout() {
+        cancelAnimations()
+        recomputePositions()
+        let compact = zoom < 0.58
+        for node in workspace.nodes {
+            let size = cardSize(for: node)
+            let screen = screenPoint(for: logicalPosition(of: node))
+            guard let view = nodeViews[node.id] else { continue }
+            let minimized = node.minimized
+            view.isHidden = minimized
+            view.alphaValue = 1
+            view.zoomScale = zoom
+            view.frame = NSRect(x: screen.x, y: screen.y, width: size.width, height: size.height)
+            if view.compact != compact {
+                view.applyTheme(colors: colors, style: workspace.appearance, compact: compact,
+                                sortField: view.fileList.sortField, ascending: view.fileList.sortAscending)
+            }
+        }
+        syncMinimizedIcons()
+        syncOpenBranchColors()
+        if let mid = maximizedNodeID, let mv = nodeViews[mid] {
+            mv.frame = maximizedFrame()
+            mv.alphaValue = 1
+        }
+        needsDisplay = true
+    }
+
+    private func syncMinimizedIcons() {
+        for node in workspace.nodes where node.minimized {
+            let count = nodeViews[node.id]?.itemCount ?? 0
+            let accent = Palette.color(node.colorIndex)
+            let title = node.isSearchCard ? (node.searchQuery ?? "") : ((node.path as NSString).lastPathComponent.isEmpty ? node.path : (node.path as NSString).lastPathComponent)
+            let icon: MinimizedCardIconView
+            if let existing = minimizedIcons[node.id] {
+                icon = existing
+                icon.title = title
+                icon.count = count
+                icon.colors = colors
+                icon.accent = accent
+                icon.isSearchCard = node.isSearchCard
+                icon.folderPath = node.path
+                icon.updateToolTip()
+            } else {
+                icon = MinimizedCardIconView(nodeID: node.id, title: title, count: count,
+                                             colors: colors, accent: accent,
+                                             isSearchCard: node.isSearchCard, folderPath: node.path,
+                                             onRestore: { [weak self] in self?.restoreMinimized(nodeID: $0) },
+                                             onMove: { [weak self] in self?.moveMinimized(nodeID: $0, by: $1) },
+                                             onClose: { [weak self] in self?.removeNode($0) })
+                addSubview(icon)
+                minimizedIcons[node.id] = icon
+            }
+            icon.frame = iconFrame(for: node)
+            icon.needsDisplay = true
+        }
+        for (id, icon) in minimizedIcons
+            where !workspace.nodes.contains(where: { $0.id == id && $0.minimized }) {
+            icon.removeFromSuperview()
+            minimizedIcons.removeValue(forKey: id)
+        }
+    }
+
+    func nodeViewDidRequestMinimize(_ view: NodeView) { minimize(nodeID: view.nodeID) }
+
+    private func minimize(nodeID: UUID) {
+        guard let idx = workspace.nodes.firstIndex(where: { $0.id == nodeID }) else { return }
+        if maximizedNodeID != nil { restoreMaximized(animated: false) }
+        cancelAnimations()
+        workspace.nodes[idx].minimized = true
+        relayout()
+        if let icon = minimizedIcons[nodeID] {
+            icon.alphaValue = 0
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.20
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                icon.animator().alphaValue = 1
+            }
+        }
+        needsDisplay = true
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+    }
+
+    private func restoreMinimized(nodeID: UUID) {
+        guard let idx = workspace.nodes.firstIndex(where: { $0.id == nodeID }),
+              workspace.nodes[idx].minimized else { return }
+        cancelAnimations()
+        workspace.nodes[idx].minimized = false
+        minimizedIcons[nodeID]?.removeFromSuperview()
+        minimizedIcons.removeValue(forKey: nodeID)
+        relayout()
+        if let view = nodeViews[nodeID] {
+            let target = view.frame
+            view.frame = NSRect(x: target.midX - 16, y: target.midY - 16, width: 32, height: 32)
+            view.alphaValue = 0
+            startAnimation(to: currentTargetFrames(), duration: 0.26)
+        }
+        needsDisplay = true
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+    }
+
+    private func moveMinimized(nodeID: UUID, by delta: NSPoint) {
+        guard let idx = workspace.nodes.firstIndex(where: { $0.id == nodeID }) else { return }
+        if workspace.layoutMode != .manual {
+            recomputePositions()
+            for i in workspace.nodes.indices {
+                let pos = logicalPosition(of: workspace.nodes[i])
+                workspace.nodes[i].x = Double(pos.x)
+                workspace.nodes[i].y = Double(pos.y)
+            }
+            workspace.layoutMode = .manual
+        }
+        workspace.nodes[idx].x += Double(delta.x / zoom)
+        workspace.nodes[idx].y += Double(-delta.y / zoom)
+        relayout()
+        onDirty?()
+    }
+
+    override func layout() {
+        super.layout()
+        if !dimOverlay.isDescendant(of: self) { return }
+        dimOverlay.frame = bounds
+        if let mid = maximizedNodeID, let mv = nodeViews[mid], !cardAnimations.keys.contains(mid) {
+            mv.frame = maximizedFrame()
+        }
+    }
+
+    // MARK: - 单卡最大化 / 恢复
+
+    private var dimColor: NSColor {
+        NSColor.black.withAlphaComponent(workspace.theme.resolvedIsDark ? 0.52 : 0.36)
+    }
+
+    private func maximizedFrame() -> NSRect {
+        let margin: CGFloat = bounds.width < 900 ? 20 : 36
+        let w = max(320, bounds.width - margin * 2)
+        let h = max(240, bounds.height - margin * 2)
+        return NSRect(x: (bounds.width - w) / 2, y: (bounds.height - h) / 2, width: w, height: h)
+    }
+
+    private func maximize(nodeID: UUID) {
+        guard let view = nodeViews[nodeID] else { return }
+        if maximizedNodeID == nodeID { return }
+        if maximizedNodeID != nil { restoreMaximized(animated: false) }
+        cancelAnimations()
+        maximizeSavedFrame = view.frame
+        maximizedNodeID = nodeID
+        view.isMaximized = true
+        view.compact = false
+        dimOverlay.frame = bounds
+        dimOverlay.layer?.backgroundColor = dimColor.cgColor
+        dimOverlay.alphaValue = 0
+        addSubview(dimOverlay)
+        addSubview(view)
+        var targets = currentTargetFrames()
+        targets[nodeID] = maximizedFrame()
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.28
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            self.dimOverlay.animator().alphaValue = 1
+        }
+        startAnimation(to: targets, duration: 0.28)
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+    }
+
+    func restoreMaximized(animated: Bool = true) {
+        guard let mid = maximizedNodeID, let view = nodeViews[mid] else { return }
+        maximizedNodeID = nil
+        maximizeSavedFrame = nil
+        view.isMaximized = false
+        let compact = zoom < 0.58
+        view.applyTheme(colors: colors, style: workspace.appearance, compact: compact,
+                        sortField: view.fileList.sortField, ascending: view.fileList.sortAscending)
+        let targets = currentTargetFrames()
+        if animated {
+            startAnimation(to: targets, duration: 0.26)
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.22
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                self.dimOverlay.animator().alphaValue = 0
+            }, completionHandler: { [weak self] in
+                guard let self = self, self.maximizedNodeID == nil else { return }
+                self.dimOverlay.removeFromSuperview()
+            })
+        } else {
+            cancelAnimations()
+            for (id, v) in nodeViews { v.frame = targets[id] ?? v.frame }
+            dimOverlay.alphaValue = 0
+            dimOverlay.removeFromSuperview()
+            needsDisplay = true
+        }
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+    }
+
+    func nodeViewDidRequestMaximize(_ view: NodeView) { maximize(nodeID: view.nodeID) }
+    func nodeViewDidRequestRestore(_ view: NodeView) { restoreMaximized() }
+
+    // MARK: - 卡片开合动画与分支配色同步
+
+    private func cancelAnimations() {
+        for (id, anim) in cardAnimations where anim.removeOnFinish {
+            nodeViews[id]?.removeFromSuperview()
+            nodeViews.removeValue(forKey: id)
+        }
+        cardAnimations.removeAll()
+        animationTimer?.invalidate()
+        animationTimer = nil
+        for view in nodeViews.values { view.alphaValue = 1 }
+    }
+
+    private func currentTargetFrames() -> [UUID: NSRect] {
+        var out: [UUID: NSRect] = [:]
+        for node in workspace.nodes { out[node.id] = nodeFrame(for: node) }
+        return out
+    }
+
+    private func branchColor(for node: CanvasNode) -> NSColor {
+        if workspace.allowFinderColors, !node.isSearchCard,
+           let tagged = FinderColors.primaryColor(for: URL(fileURLWithPath: node.path)) {
+            return tagged
+        }
+        return Palette.color(node.colorIndex)
+    }
+
+    func applyFinderColors() {
+        FinderColors.enabled = workspace.allowFinderColors
+        for node in workspace.nodes {
+            guard let view = nodeViews[node.id] else { continue }
+            let color = branchColor(for: node)
+            view.branchColor = color
+            view.applyTheme(colors: colors, style: workspace.appearance, compact: zoom < 0.58,
+                            sortField: view.fileList.sortField, ascending: view.fileList.sortAscending)
+            view.fileList.reload()
+        }
+        syncOpenBranchColors()
+        needsDisplay = true
+    }
+
+    private func syncOpenBranchColors() {
+        var map: [UUID: [String: NSColor]] = [:]
+        for node in workspace.nodes {
+            guard let pid = node.parentID else { continue }
+            map[pid, default: [:]][node.path] = branchColor(for: node)
+        }
+        for (id, view) in nodeViews {
+            if let node = workspace.nodes.first(where: { $0.id == id }) {
+                let color = branchColor(for: node)
+                if !view.branchColor.isEqual(color) {
+                    view.branchColor = color
+                    view.applyTheme(colors: colors, style: workspace.appearance, compact: zoom < 0.58,
+                                    sortField: view.fileList.sortField, ascending: view.fileList.sortAscending)
+                }
+            }
+            let next = map[id] ?? [:]
+            let old = view.fileList.openBranchColors
+            let same = next.count == old.count && next.allSatisfy { key, color in
+                old[key]?.isEqual(color) ?? false
+            }
+            if !same { view.fileList.openBranchColors = next }
+        }
+    }
+
+    private func suppressDoubleClicks(duration: TimeInterval = 0.45) {
+        let until = Date().addingTimeInterval(duration)
+        for view in nodeViews.values { view.fileList.suppressDoubleClickUntil = until }
+    }
+
+    private func startAnimation(to targets: [UUID: NSRect], duration: TimeInterval) {
+        syncOpenBranchColors()
+        let now = Date().timeIntervalSinceReferenceDate
+        let compact = zoom < 0.58
+        for (id, view) in nodeViews {
+            guard let to = targets[id] else { continue }
+            view.zoomScale = zoom
+            if view.compact != compact {
+                view.applyTheme(colors: colors, style: workspace.appearance, compact: compact,
+                                sortField: view.fileList.sortField, ascending: view.fileList.sortAscending)
+            }
+            let from = view.frame
+            let sameFrame = abs(from.origin.x - to.origin.x) < 0.5 && abs(from.origin.y - to.origin.y) < 0.5
+                && abs(from.size.width - to.size.width) < 0.5 && abs(from.size.height - to.size.height) < 0.5
+            if sameFrame && view.alphaValue > 0.99 {
+                cardAnimations.removeValue(forKey: id)
+            } else {
+                cardAnimations[id] = CardAnimation(from: from, to: to, fromAlpha: view.alphaValue,
+                                                   toAlpha: 1, begin: now, duration: duration,
+                                                   removeOnFinish: false)
+            }
+        }
+        needsDisplay = true
+        if animationTimer == nil {
+            let timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+                self?.tickAnimations()
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            animationTimer = timer
+        }
+    }
+
+    private func tickAnimations() {
+        let now = Date().timeIntervalSinceReferenceDate
+        var finished = true
+        for (id, anim) in cardAnimations {
+            let raw = anim.duration > 0 ? (now - anim.begin) / anim.duration : 1
+            let t = max(0, min(1, raw))
+            let e = 1 - pow(1 - t, 3)
+            let f = NSRect(
+                x: anim.from.origin.x + (anim.to.origin.x - anim.from.origin.x) * e,
+                y: anim.from.origin.y + (anim.to.origin.y - anim.from.origin.y) * e,
+                width: anim.from.size.width + (anim.to.size.width - anim.from.size.width) * e,
+                height: anim.from.size.height + (anim.to.size.height - anim.from.size.height) * e
+            )
+            if let view = nodeViews[id] {
+                view.frame = f
+                view.alphaValue = anim.fromAlpha + (anim.toAlpha - anim.fromAlpha) * e
+            }
+            if t < 1 { finished = false }
+        }
+        if finished {
+            for (id, anim) in cardAnimations where anim.removeOnFinish {
+                nodeViews[id]?.removeFromSuperview()
+                nodeViews.removeValue(forKey: id)
+            }
+            cardAnimations.removeAll()
+            animationTimer?.invalidate()
+            animationTimer = nil
+        }
+        needsDisplay = true
+    }
+
+    private func adjustPanToReveal(_ rect: NSRect) {
+        guard bounds.width > 120, bounds.height > 120 else { return }
+        var dx: CGFloat = 0, dy: CGFloat = 0
+        if rect.minX < 24 { dx = 24 - rect.minX }
+        else if rect.maxX > bounds.width - 24 { dx = bounds.width - 24 - rect.maxX }
+        if rect.minY < 24 { dy = 24 - rect.minY }
+        else if rect.maxY > bounds.height - 24 { dy = bounds.height - 24 - rect.maxY }
+        workspace.panX += Double(dx)
+        workspace.panY += Double(dy)
+    }
+
+    func applyAppearance() {
+        if maximizedNodeID != nil { dimOverlay.layer?.backgroundColor = dimColor.cgColor }
+        for view in nodeViews.values {
+            view.applyTheme(colors: colors, style: workspace.appearance, compact: zoom < 0.58,
+                            sortField: view.fileList.sortField, ascending: view.fileList.sortAscending)
+        }
+        relayout()
+        syncMinimizedIcons()
+    }
+
+    func applySort() {
+        for view in nodeViews.values {
+            view.applyTheme(colors: colors, style: workspace.appearance, compact: zoom < 0.58,
+                            sortField: workspace.sortField, ascending: workspace.sortAscending)
+            view.refresh()
+        }
+    }
+
+    func refreshAll() { for view in nodeViews.values { view.refresh() } }
+    func nodeView(for id: UUID) -> NodeView? { nodeViews[id] }
+
+    // MARK: - 节点增删
+
+    @discardableResult
+    func addNode(at path: String, parentID: UUID?, focusNew: Bool = true) -> CanvasNode {
+        if maximizedNodeID != nil { restoreMaximized(animated: false) }
+        if let existing = workspace.nodes.first(where: { $0.path == path && $0.parentID == parentID }) {
+            if focusNew { focus(on: existing.id) }
+            return existing
+        }
+        cancelAnimations()
+        let parentColor = parentID.flatMap { id in workspace.nodes.first(where: { $0.id == id })?.colorIndex }
+        let usedColors = Set(workspace.nodes.map(\.colorIndex))
+        let startSlot = (parentColor ?? -1) + 1
+        // 优先取未被占用的分支色，按晴蓝起始的色表顺序依次分配，尽量让同时打开的卡片颜色互不相同
+        let colorIndex = (workspace.tintSubfolders && parentColor != nil)
+            ? parentColor!
+            : ((0..<Palette.colors.count).map { (startSlot + $0) % Palette.colors.count }.first { !usedColors.contains($0) }
+                ?? (startSlot % Palette.colors.count))
+        let node = CanvasNode(path: path, x: 80, y: 80, colorIndex: colorIndex, parentID: parentID)
+        workspace.nodes.append(node)
+        makeNodeView(for: node)
+        // 打开子文件夹时回到树状并排布局，避免卡片叠加
+        if parentID != nil && workspace.layoutMode == .manual {
+            workspace.layoutMode = .treeRight
+        }
+        recomputePositions()
+        var targets = currentTargetFrames()
+        if focusNew, let target = targets[node.id] {
+            adjustPanToReveal(target)
+            targets = currentTargetFrames()
+        }
+        if let target = targets[node.id], let view = nodeViews[node.id] {
+            let origin: NSRect
+            if let pid = parentID, let pv = nodeViews[pid] {
+                origin = NSRect(x: pv.frame.maxX - 6,
+                                y: min(pv.frame.maxY - 40, pv.frame.minY + 48),
+                                width: 28 * zoom, height: 36 * zoom)
+            } else {
+                origin = NSRect(x: target.midX - 14, y: target.midY - 14, width: 28, height: 28)
+            }
+            view.frame = origin
+            view.alphaValue = 0
+        }
+        startAnimation(to: targets, duration: 0.30)
+        suppressDoubleClicks()
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+        return node
+    }
+
+    /// 将搜索结果固定为画布上的独立卡片（无父子关系、不随自动排布移动）
+    @discardableResult
+    func addSearchCard(query: String, scope: String, roots: [String],
+                       includeContent: Bool, pinned: Bool = true) -> CanvasNode {
+        if maximizedNodeID != nil { restoreMaximized(animated: false) }
+        cancelAnimations()
+        let usedColors = Set(workspace.nodes.map(\.colorIndex))
+        let colorIndex = (0..<Palette.colors.count).first { !usedColors.contains($0) }
+            ?? (workspace.nodes.count % Palette.colors.count)
+        var node = CanvasNode(path: NSHomeDirectory(), x: 80, y: 80,
+                              colorIndex: colorIndex, parentID: nil)
+        node.pinned = pinned
+        node.searchQuery = query
+        node.searchScope = scope
+        node.searchRoots = roots
+        node.includeContent = includeContent
+        node.width = 520
+        node.height = 480
+        // 以当前可见区域为基准找一个不重叠的位置
+        let visible = NSRect(x: -pan.x / zoom, y: -pan.y / zoom,
+                             width: bounds.width / zoom, height: bounds.height / zoom)
+        var origin = NSPoint(x: visible.minX + 72, y: visible.minY + 64)
+        for _ in 0..<12 {
+            let overlaps = workspace.nodes.contains { other in
+                let p = cachedPositions[other.id] ?? NSPoint(x: other.x, y: other.y)
+                return abs(p.x - origin.x) < 360 && abs(p.y - origin.y) < 320
+            }
+            if !overlaps { break }
+            origin.x += 48
+            origin.y += 48
+        }
+        node.x = Double(origin.x)
+        node.y = Double(origin.y)
+        workspace.nodes.append(node)
+        makeNodeView(for: node)
+        recomputePositions()
+        var targets = currentTargetFrames()
+        if let target = targets[node.id] {
+            adjustPanToReveal(target)
+            targets = currentTargetFrames()
+        }
+        if let target = targets[node.id], let view = nodeViews[node.id] {
+            view.frame = NSRect(x: target.midX - 14, y: target.midY - 14, width: 28, height: 28)
+            view.alphaValue = 0
+        }
+        startAnimation(to: targets, duration: 0.30)
+        suppressDoubleClicks()
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+        return node
+    }
+
+    func removeNode(_ id: UUID) {
+        guard workspace.nodes.contains(where: { $0.id == id }) else { return }
+        if maximizedNodeID != nil { restoreMaximized(animated: false) }
+        cancelAnimations()
+        // 递归收集所有后代节点，关闭父级时一并关闭已展开的子目录
+        var closing: Set<UUID> = [id]
+        var expanded = true
+        while expanded {
+            expanded = false
+            for node in workspace.nodes {
+                if let parent = node.parentID, closing.contains(parent), !closing.contains(node.id) {
+                    closing.insert(node.id)
+                    expanded = true
+                }
+            }
+        }
+        let now = Date().timeIntervalSinceReferenceDate
+        for nid in closing {
+            minimizedIcons[nid]?.removeFromSuperview()
+            minimizedIcons.removeValue(forKey: nid)
+            guard let view = nodeViews[nid] else { continue }
+            let dest: NSRect
+            if let pid = workspace.nodes.first(where: { $0.id == nid })?.parentID,
+               let pv = nodeViews[pid] {
+                dest = NSRect(x: pv.frame.maxX - 6,
+                              y: min(pv.frame.maxY - 38, pv.frame.minY + 48),
+                              width: 24, height: 32)
+            } else {
+                dest = NSRect(x: view.frame.midX - 12, y: view.frame.midY - 12, width: 24, height: 24)
+            }
+            cardAnimations[nid] = CardAnimation(from: view.frame, to: dest,
+                                                fromAlpha: view.alphaValue, toAlpha: 0,
+                                                begin: now, duration: 0.20, removeOnFinish: true)
+        }
+        workspace.nodes.removeAll { closing.contains($0.id) }
+        recomputePositions()
+        let targets = currentTargetFrames()
+        startAnimation(to: targets, duration: 0.24)
+        suppressDoubleClicks()
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+    }
+
+    func focus(on id: UUID) {
+        guard maximizedNodeID == nil, let node = workspace.nodes.first(where: { $0.id == id }) else { return }
+        relayout()
+        let r = nodeFrame(for: node)
+        workspace.panX = Double(bounds.width / 2 - r.midX)
+        workspace.panY = Double(bounds.height / 2 - r.midY)
+        relayout()
+        onDirty?()
+    }
+
+    private func ensureNodeVisible(_ id: UUID) {
+        relayout()
+        guard let node = workspace.nodes.first(where: { $0.id == id }) else { return }
+        let r = nodeFrame(for: node)
+        var dx: CGFloat = 0, dy: CGFloat = 0
+        if r.minX < 24 { dx = 24 - r.minX }
+        else if r.maxX > bounds.width - 24 { dx = bounds.width - 24 - r.maxX }
+        if r.minY < 24 { dy = 24 - r.minY }
+        else if r.maxY > bounds.height - 24 { dy = bounds.height - 24 - r.maxY }
+        if dx != 0 || dy != 0 {
+            workspace.panX += Double(dx)
+            workspace.panY += Double(dy)
+            relayout()
+        }
+    }
+
+    func ensureVisible() {
+        guard !workspace.nodes.isEmpty, bounds.width > 120, bounds.height > 120 else { return }
+        let anyVisible = workspace.nodes.contains { node in
+            let r = nodeFrame(for: node)
+            return r.maxX > 24 && r.minX < bounds.width - 24 && r.maxY > 24 && r.minY < bounds.height - 24
+        }
+        if !anyVisible { fitAll() }
+    }
+
+    func fitAll() {
+        guard maximizedNodeID == nil, !workspace.nodes.isEmpty else { return }
+        relayout()
+        var minX = CGFloat.greatestFiniteMagnitude, minY = CGFloat.greatestFiniteMagnitude
+        var maxX = -CGFloat.greatestFiniteMagnitude, maxY = -CGFloat.greatestFiniteMagnitude
+        for node in workspace.nodes {
+            let r = nodeFrame(for: node)
+            let lx = (r.minX - pan.x) / zoom
+            let ly = (r.minY - pan.y) / zoom
+            minX = min(minX, lx); minY = min(minY, ly)
+            maxX = max(maxX, lx + r.width / zoom); maxY = max(maxY, ly + r.height / zoom)
+        }
+        let w = max(1, maxX - minX + 80)
+        let h = max(1, maxY - minY + 80)
+        let z = min(1.0, min((bounds.width - 48) / w, (bounds.height - 48) / h))
+        workspace.zoom = Double(max(0.24, min(1.6, z)))
+        workspace.panX = Double((bounds.width - (maxX - minX) * zoom) / 2 - minX * zoom)
+        workspace.panY = Double((bounds.height - (maxY - minY) * zoom) / 2 - minY * zoom)
+        relayout()
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+    }
+
+    func setZoom(_ newZoom: Double, around point: NSPoint? = nil) {
+        guard maximizedNodeID == nil else { return }
+        let clamped = max(0.22, min(1.8, newZoom))
+        let anchor = point ?? NSPoint(x: bounds.width / 2, y: bounds.height / 2)
+        let logical = logicalPoint(for: anchor)
+        workspace.zoom = clamped
+        workspace.panX = Double(anchor.x - logical.x * zoom)
+        workspace.panY = Double(anchor.y - logical.y * zoom)
+        relayout()
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+    }
+
+    func bringSearchPanelToFront() {
+        guard let panel = searchResultsOverlay else { return }
+        addSubview(panel)
+    }
+
+    func reveal(url: URL) {
+        let parentPath = url.deletingLastPathComponent().path
+        guard let hit = workspace.nodes.first(where: { $0.path == parentPath })
+                ?? workspace.nodes.first(where: { url.path.hasPrefix($0.path) && $0.path != url.path }) else {
+            let node = addNode(at: parentPath, parentID: nil)
+            focus(on: node.id)
+            _ = nodeViews[node.id]?.fileList.selectAndScroll(to: url)
+            return
+        }
+        focus(on: hit.id)
+        let nodeView = nodeViews[hit.id]
+        if nodeView?.nodeURL.path != hit.path { nodeView?.updateNodeURL(hit.url) }
+        _ = nodeView?.fileList.selectAndScroll(to: url)
+    }
+
+    // MARK: - 鼠标与滚轮
+
+    override func mouseDown(with event: NSEvent) {
+        if maximizedNodeID != nil { return }
+        let p = canvasPoint(from: event)
+        if miniMapRect().contains(p) {
+            miniMapDragging = true
+            jumpFromMiniMap(p)
+            return
+        }
+        // 画布为 flipped 坐标系，NSView.hitTest 使用左下原点，容易命中镜像位置；
+        // 直接按 flipped 坐标判断卡片与浮层，确保空白处按下必定启动平移
+        let onCard = nodeViews.values.contains { !$0.isHidden && $0.frame.contains(p) }
+            || minimizedIcons.values.contains { $0.frame.contains(p) }
+        let onOverlay = (!(searchResultsOverlay?.isHidden ?? true) && (searchResultsOverlay?.frame.contains(p) ?? false))
+            || (!(shortcutOverlayView?.isHidden ?? true) && (shortcutOverlayView?.frame.contains(p) ?? false))
+        if !onCard && !onOverlay {
+            panStart = p
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if maximizedNodeID != nil { return }
+        let p = canvasPoint(from: event)
+        if miniMapDragging { jumpFromMiniMap(p); return }
+        guard let start = panStart else { return }
+        workspace.panX += Double(p.x - start.x)
+        workspace.panY += Double(p.y - start.y)
+        panStart = p
+        relayout()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if panStart != nil || miniMapDragging { onDirty?() }
+        panStart = nil
+        miniMapDragging = false
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        if maximizedNodeID != nil { return }
+        if event.modifierFlags.contains(.control) || event.modifierFlags.contains(.command) {
+            let factor = exp(-event.deltaY * 0.008)
+            setZoom(workspace.zoom * factor, around: canvasPoint(from: event))
+        } else {
+            // 画布 y 向下：滚轮向上（deltaY > 0）应让内容下移以露出上方区域
+            workspace.panX -= Double(event.deltaX)
+            workspace.panY += Double(event.deltaY)
+            relayout()
+            onDirty?()
+        }
+    }
+
+    // MARK: - 绘制
+
+    override func draw(_ dirtyRect: NSRect) {
+        colors.canvas.setFill()
+        bounds.fill()
+        drawPattern()
+        drawConnections()
+        drawMiniMap()
+    }
+
+    private func drawPattern() {
+        let spacing: CGFloat = max(14, 26 * zoom)
+        let offsetX = pan.x.truncatingRemainder(dividingBy: spacing)
+        let offsetY = pan.y.truncatingRemainder(dividingBy: spacing)
+        colors.dot.setFill()
+        colors.dot.setStroke()
+
+        switch workspace.pattern {
+        case .dots:
+            var x = offsetX
+            while x < bounds.width {
+                var y = offsetY
+                while y < bounds.height {
+                    NSBezierPath(ovalIn: NSRect(x: x - 1, y: y - 1, width: 2, height: 2)).fill()
+                    y += spacing
+                }
+                x += spacing
+            }
+        case .grid:
+            var x = offsetX
+            while x < bounds.width {
+                NSBezierPath(lineFrom: NSPoint(x: x, y: 0), to: NSPoint(x: x, y: bounds.height)).stroke()
+                x += spacing
+            }
+            var y = offsetY
+            while y < bounds.height {
+                NSBezierPath(lineFrom: NSPoint(x: 0, y: y), to: NSPoint(x: bounds.width, y: y)).stroke()
+                y += spacing
+            }
+        case .crosses:
+            var x = offsetX
+            while x < bounds.width {
+                var y = offsetY
+                while y < bounds.height {
+                    NSBezierPath(lineFrom: NSPoint(x: x - 2.5, y: y), to: NSPoint(x: x + 2.5, y: y)).stroke()
+                    NSBezierPath(lineFrom: NSPoint(x: x, y: y - 2.5), to: NSPoint(x: x, y: y + 2.5)).stroke()
+                    y += spacing
+                }
+                x += spacing
+            }
+        }
+    }
+
+    private func drawConnections() {
+        for node in workspace.nodes {
+            guard let pid = node.parentID,
+                  let parent = workspace.nodes.first(where: { $0.id == pid }),
+                  let parentView = nodeViews[pid],
+                  let childView = nodeViews[node.id] else { continue }
+            let parentFrame = nodeFrame(for: parent)
+            let childFrame = nodeFrame(for: node)
+            let p1 = parentFrame.origin
+            let p2 = childFrame.origin
+            let ps = parentFrame.size
+            let cs = childFrame.size
+            let start: NSPoint, end: NSPoint, c1: NSPoint, c2: NSPoint
+            switch workspace.layoutMode {
+            case .treeDown:
+                start = NSPoint(x: p1.x + ps.width / 2, y: p1.y + ps.height)
+                end = NSPoint(x: p2.x + cs.width / 2, y: p2.y)
+                c1 = NSPoint(x: start.x, y: start.y + (end.y - start.y) * 0.5)
+                c2 = NSPoint(x: end.x, y: end.y - (end.y - start.y) * 0.5)
+            case .radial:
+                start = NSPoint(x: p1.x + ps.width / 2, y: p1.y + ps.height / 2)
+                end = NSPoint(x: p2.x + cs.width / 2, y: p2.y + cs.height / 2)
+                c1 = NSPoint(x: (start.x + end.x) / 2, y: start.y)
+                c2 = NSPoint(x: (start.x + end.x) / 2, y: end.y)
+            default:
+                if !parent.minimized, let rowY = parentView.fileList.rowCenterY(for: node.path) {
+                    // rowCenterY 为卡片逻辑坐标，需按当前画布缩放换算到屏幕坐标
+                    let scale = ps.height / max(1, parentView.bounds.height)
+                    let y = p1.y + (36 + rowY) * scale
+                    start = NSPoint(x: p1.x + ps.width,
+                                    y: min(p1.y + ps.height - 8, max(p1.y + 36 * scale, y)))
+                } else {
+                    start = NSPoint(x: p1.x + ps.width, y: p1.y + ps.height / 2)
+                }
+                end = NSPoint(x: p2.x, y: p2.y + cs.height / 2)
+                let dx = max(38, (end.x - start.x) * 0.5)
+                c1 = NSPoint(x: start.x + dx, y: start.y)
+                c2 = NSPoint(x: end.x - dx, y: end.y)
+            }
+            let path = NSBezierPath()
+            path.move(to: start)
+            path.curve(to: end, controlPoint1: c1, controlPoint2: c2)
+            childView.branchColor.withAlphaComponent(0.9).setStroke()
+            path.lineWidth = max(1.6, min(3, 2.2 * zoom))
+            path.stroke()
+        }
+    }
+
+    private func miniMapRect() -> NSRect {
+        NSRect(x: bounds.width - miniMapSize.width - 16, y: bounds.height - miniMapSize.height - 16,
+               width: miniMapSize.width, height: miniMapSize.height)
+    }
+
+    private func miniMapMetrics() -> (minX: CGFloat, minY: CGFloat, scale: CGFloat, ox: CGFloat, oy: CGFloat)? {
+        guard !workspace.nodes.isEmpty else { return nil }
+        var minX = CGFloat.greatestFiniteMagnitude, minY = CGFloat.greatestFiniteMagnitude
+        var maxX = -CGFloat.greatestFiniteMagnitude, maxY = -CGFloat.greatestFiniteMagnitude
+        for node in workspace.nodes {
+            let r = nodeFrame(for: node)
+            let lx = (r.minX - pan.x) / zoom, ly = (r.minY - pan.y) / zoom
+            minX = min(minX, lx); minY = min(minY, ly)
+            maxX = max(maxX, lx + r.width / zoom); maxY = max(maxY, ly + r.height / zoom)
+        }
+        let rect = miniMapRect()
+        let scale = min((rect.width - 12) / max(1, maxX - minX + 160),
+                        (rect.height - 12) / max(1, maxY - minY + 160))
+        return (minX, minY, scale, rect.minX + 6 - minX * scale, rect.minY + 6 - minY * scale)
+    }
+
+    private func drawMiniMap() {
+        let rect = miniMapRect()
+        colors.card.withAlphaComponent(0.86).setFill()
+        NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8).fill()
+        colors.separator.setStroke()
+        NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8).stroke()
+        guard let m = miniMapMetrics() else { return }
+        for node in workspace.nodes {
+            // 按逻辑布局绘制，最大化期间的临时大卡片帧不参与小地图计算
+            let frame = nodeFrame(for: node)
+            let lf = NSRect(x: (frame.minX - pan.x) / zoom, y: (frame.minY - pan.y) / zoom,
+                            width: frame.width / zoom, height: frame.height / zoom)
+            let r = NSRect(x: m.ox + lf.origin.x * m.scale, y: m.oy + lf.origin.y * m.scale,
+                           width: max(4, lf.width * m.scale),
+                           height: max(3, lf.height * m.scale))
+            Palette.color(node.colorIndex).withAlphaComponent(0.85).setFill()
+            NSBezierPath(roundedRect: r, xRadius: 1.5, yRadius: 1.5).fill()
+        }
+        let viewport = NSRect(
+            x: m.ox + (-pan.x / zoom) * m.scale,
+            y: m.oy + (-pan.y / zoom) * m.scale,
+            width: bounds.width / zoom * m.scale,
+            height: bounds.height / zoom * m.scale
+        )
+        NSBezierPath(roundedRect: rect.insetBy(dx: 2, dy: 2), xRadius: 7, yRadius: 7).addClip()
+        colors.primary.withAlphaComponent(0.8).setStroke()
+        NSBezierPath(rect: viewport).stroke()
+    }
+
+    private func jumpFromMiniMap(_ p: NSPoint) {
+        guard let m = miniMapMetrics() else { return }
+        let logicalX = (p.x - m.ox) / m.scale
+        let logicalY = (p.y - m.oy) / m.scale
+        workspace.panX = Double(bounds.width / 2 - logicalX * zoom)
+        workspace.panY = Double(bounds.height / 2 - logicalY * zoom)
+        relayout()
+    }
+
+    // MARK: - NodeViewDelegate
+
+    func nodeView(_ view: NodeView, didMoveBy delta: NSPoint) {
+        if workspace.layoutMode != .manual {
+            recomputePositions()
+            for idx in workspace.nodes.indices {
+                let pos = logicalPosition(of: workspace.nodes[idx])
+                workspace.nodes[idx].x = Double(pos.x)
+                workspace.nodes[idx].y = Double(pos.y)
+            }
+            workspace.layoutMode = .manual
+        }
+        guard let idx = workspace.nodes.firstIndex(where: { $0.id == view.nodeID }) else { return }
+        workspace.nodes[idx].x += Double(delta.x / zoom)
+        workspace.nodes[idx].y += Double(-delta.y / zoom)
+        relayout()
+    }
+
+    func nodeViewDidEndDrag(_ view: NodeView) {
+        onDirty?()
+    }
+
+    func nodeView(_ view: NodeView, didResizeTo size: NSSize) {
+        guard let idx = workspace.nodes.firstIndex(where: { $0.id == view.nodeID }) else { return }
+        // 缩放时固定当前排布，避免树状重排导致卡片跳动
+        if workspace.layoutMode != .manual {
+            recomputePositions()
+            for i in workspace.nodes.indices {
+                let pos = logicalPosition(of: workspace.nodes[i])
+                workspace.nodes[i].x = Double(pos.x)
+                workspace.nodes[i].y = Double(pos.y)
+            }
+            workspace.layoutMode = .manual
+        }
+        workspace.nodes[idx].width = Double(size.width)
+        workspace.nodes[idx].height = Double(size.height)
+        relayout()
+    }
+
+    func nodeViewDidEndResize(_ view: NodeView) {
+        onDirty?()
+    }
+
+    func nodeViewDidClose(_ view: NodeView) { removeNode(view.nodeID) }
+
+    func nodeView(_ view: NodeView, didOpenFolder url: URL) {
+        // 从搜索结果卡片打开的文件夹独立成卡，不建立父子连线
+        addNode(at: url.path, parentID: view.isSearchCard ? nil : view.nodeID)
+    }
+
+    func nodeViewDidTogglePin(_ view: NodeView) {
+        guard let idx = workspace.nodes.firstIndex(where: { $0.id == view.nodeID }) else { return }
+        workspace.nodes[idx].pinned.toggle()
+        view.isPinned = workspace.nodes[idx].pinned
+        view.header.needsDisplay = true
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+    }
+
+    func nodeView(_ view: NodeView, didDropFiles urls: [URL], from sourceNodeID: UUID?, copy: Bool) {
+        let dest = view.nodeURL
+        let perform: ([URL]) -> Void = { [weak self] items in
+            guard let self = self else { return }
+            let failures = copy
+                ? Store.shared.copy(urls: items, into: dest)
+                : Store.shared.move(urls: items, into: dest)
+            if let source = sourceNodeID { self.nodeViews[source]?.refresh() }
+            view.refresh()
+            if !failures.isEmpty {
+                let alert = NSAlert()
+                alert.messageText = "部分文件操作失败"
+                alert.informativeText = "\(failures.count) 个项目未能\(copy ? "复制" : "移动")到“\(dest.lastPathComponent)”。"
+                alert.runModal()
+            }
+            self.delegate?.canvasViewDidChange(self)
+        }
+        guard !copy else { perform(urls); return }
+        let moving = urls.filter { $0.deletingLastPathComponent().path != dest.path }
+        guard !moving.isEmpty else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = moving.count == 1
+            ? "确定将“\(moving[0].lastPathComponent)”移动到“\(dest.lastPathComponent)”吗？"
+            : "确定将 \(moving.count) 个项目移动到“\(dest.lastPathComponent)”吗？"
+        alert.informativeText = "移动后原位置不再保留这些项目。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "移动")
+        // 延迟到下一次事件循环弹出，避免与拖拽会话冲突
+        DispatchQueue.main.async {
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
+            perform(moving)
+        }
+    }
+
+    func nodeViewDidChange(_ view: NodeView) {
+        if minimizedIcons[view.nodeID] != nil { syncMinimizedIcons() }
+        delegate?.canvasViewDidChange(self)
+    }
+
+    func nodeView(_ view: NodeView, didSelect urls: [URL]) {
+        delegate?.canvasViewDidSelect(urls)
+    }
+
+    func nodeView(_ view: NodeView, didRequestSort field: SortField) {
+        if workspace.sortField == field {
+            workspace.sortAscending.toggle()
+        } else {
+            workspace.sortField = field
+            workspace.sortAscending = (field == .name)
+        }
+        applySort()
+        onDirty?()
+    }
+
+    func nodeView(_ view: NodeView, didChangeFilter kind: FileFilterKind, ext: String?) {
+        guard let idx = workspace.nodes.firstIndex(where: { $0.id == view.nodeID }) else { return }
+        workspace.nodes[idx].filterKind = kind
+        workspace.nodes[idx].filterExtension = ext
+        onDirty?()
+    }
+
+    func nodeView(_ view: NodeView, didResizeColumns sizeWidth: CGFloat?, dateWidth: CGFloat?) {
+        guard let idx = workspace.nodes.firstIndex(where: { $0.id == view.nodeID }) else { return }
+        workspace.nodes[idx].sizeColumnWidth = sizeWidth.map { Double($0) }
+        workspace.nodes[idx].dateColumnWidth = dateWidth.map { Double($0) }
+        onDirty?()
+    }
+}
+
+private extension NSBezierPath {
+    convenience init(lineFrom p1: NSPoint, to p2: NSPoint) {
+        self.init()
+        move(to: p1)
+        line(to: p2)
+    }
+}

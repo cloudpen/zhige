@@ -1,0 +1,1352 @@
+import AppKit
+
+final class FlippedContainerView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+/// 无可见标题栏窗口的内容视图：顶部留白区单击拖动、双击最大化/恢复
+final class MainWindowContentView: NSView {
+    private var savedFrame: NSRect?
+
+    override func mouseDown(with event: NSEvent) {
+        if let win = window {
+            let p = convert(event.locationInWindow, from: nil)
+            if p.x > 80 && p.y > bounds.height - 36 {
+                if event.clickCount == 2 {
+                    toggleZoom(win)
+                } else {
+                    win.performDrag(with: event)
+                }
+                return
+            }
+        }
+        super.mouseDown(with: event)
+    }
+
+    private func toggleZoom(_ win: NSWindow) {
+        if let saved = savedFrame {
+            savedFrame = nil
+            win.setFrame(saved, display: true, animate: true)
+        } else {
+            savedFrame = win.frame
+            let target = (win.screen ?? NSScreen.main)?.visibleFrame ?? win.frame
+            win.setFrame(target, display: true, animate: true)
+        }
+    }
+}
+
+final class MainWindowController: NSWindowController, CanvasViewDelegate, SidebarDelegate, NSTextFieldDelegate, NSSearchFieldDelegate {
+    private var collection: WorkspaceCollection
+    private let canvas: CanvasView
+    private let sidebar = SidebarView(colors: Formatters.colorForTheme(.dark))
+    private let sideContainer = NSView()
+    private let sideScroll = NSScrollView()
+    private let toolbar = NSView()
+    private var layoutBtn = NSButton()
+    private let searchField = NSSearchField()
+    private let zoomLabel = NSTextField(labelWithString: "100%")
+    private let sidebarBtn = NSButton()
+    private var sidebarItemsBtn = NSButton()
+    private var zoomOutBtn = NSButton()
+    private var zoomInBtn = NSButton()
+    private var fitBtn = NSButton()
+    private var appearanceBtn = NSButton()
+    private var helpBtn = NSButton()
+    private var sideWidthConstraint: NSLayoutConstraint?
+    private var sidebarMenuItem: NSMenuItem?
+    private let searchResults = FlippedContainerView()
+    private let searchHeader = NSView()
+    private let searchScopeControl = NSSegmentedControl(
+        labels: FileSearchScope.allCases.map(\.rawValue),
+        trackingMode: .selectOne, target: nil, action: nil
+    )
+    private let searchContentBtn = NSButton()
+    private let searchPinBtn = NSButton()
+    private let searchStatusLabel = NSTextField(labelWithString: "")
+    private let searchCloseBtn = NSButton()
+    private let searchScroll = NSScrollView()
+    private let searchTableView = SearchPanelTableView()
+    private var searchHits: [FileSearchHit] = []
+    private var searchDebounce: Timer?
+    private var searchScope: FileSearchScope = .openCards
+    private var includeSearchContent = false
+    private let shortcutOverlay = NSView()
+    private var controlMonitor: Any?
+    private var appearanceObserver: NSObjectProtocol?
+    private var volumeObservers: [NSObjectProtocol] = []
+    private var activeNodeID: UUID?
+
+    init() {
+        let loaded = Store.shared.loadCollection()
+        AppFonts.set(loaded.fontSize)
+        self.collection = loaded
+        let canvas = CanvasView(workspace: loaded.workspaces[loaded.activeIndex])
+        self.canvas = canvas
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1400, height: 860),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = MainWindowContentView(frame: NSRect(x: 0, y: 0, width: 1400, height: 860))
+        window.title = ""
+        window.titleVisibility = .visible
+        window.titlebarAppearsTransparent = true
+        window.minSize = NSSize(width: 980, height: 600)
+        window.isMovableByWindowBackground = false
+        super.init(window: window)
+        canvas.delegate = self
+        sidebar.delegate = self
+        canvas.onDirty = { [weak self] in self?.persist() }
+        setupUI()
+        setupMenus()
+        setupShortcutMonitor()
+        setupAppearanceMonitor()
+        setupVolumeMonitor()
+        syncControls()
+        refreshSidebar()
+        if let screen = NSScreen.screens.first(where: { $0.frame.origin.x >= 0 }) ?? NSScreen.main {
+            let f = screen.visibleFrame
+            let width = min(window.frame.width, f.width - 40)
+            let height = min(window.frame.height, f.height - 40)
+            window.setFrame(NSRect(x: f.minX + (f.width - width) / 2, y: f.minY + (f.height - height) / 2, width: width, height: height), display: true)
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func showWindow(_ sender: Any?) {
+        super.showWindow(sender)
+        DispatchQueue.main.async { [weak self] in
+            self?.canvas.ensureVisible()
+            self?.refreshSidebar()
+        }
+    }
+
+    deinit {
+        if let monitor = controlMonitor { NSEvent.removeMonitor(monitor) }
+        if let observer = appearanceObserver { DistributedNotificationCenter.default.removeObserver(observer) }
+        for observer in volumeObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+    }
+
+    private func persist() {
+        collection.workspaces[collection.activeIndex] = canvas.workspace
+        Store.shared.saveCollection(collection)
+        refreshSidebar()
+    }
+
+    private func setupUI() {
+        guard let content = window?.contentView else { return }
+        sideContainer.translatesAutoresizingMaskIntoConstraints = false
+        sideContainer.wantsLayer = true
+        toolbar.translatesAutoresizingMaskIntoConstraints = false
+        canvas.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(canvas)
+        content.addSubview(toolbar)
+        content.addSubview(sideContainer)
+
+        sideScroll.translatesAutoresizingMaskIntoConstraints = false
+        sideScroll.drawsBackground = false
+        sideScroll.hasVerticalScroller = true
+        sideScroll.autohidesScrollers = true
+        sideScroll.borderType = .noBorder
+        sideScroll.documentView = sidebar
+        sideContainer.addSubview(sideScroll)
+        sidebar.widthAnchor.constraint(equalTo: sideScroll.widthAnchor).isActive = true
+
+        let sideWidth = sideContainer.widthAnchor.constraint(equalToConstant: collection.sidebarVisible ? 218 : 0)
+        sideWidthConstraint = sideWidth
+        NSLayoutConstraint.activate([
+            sideContainer.topAnchor.constraint(equalTo: content.topAnchor),
+            sideContainer.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            sideContainer.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            sideWidth,
+
+            // 无标题栏窗口：顶部预留 36pt 给系统红黄绿按钮，避免遮挡内容
+            sideScroll.topAnchor.constraint(equalTo: sideContainer.topAnchor, constant: 36),
+            sideScroll.leadingAnchor.constraint(equalTo: sideContainer.leadingAnchor),
+            sideScroll.trailingAnchor.constraint(equalTo: sideContainer.trailingAnchor),
+            sideScroll.bottomAnchor.constraint(equalTo: sideContainer.bottomAnchor),
+
+            toolbar.topAnchor.constraint(equalTo: content.topAnchor),
+            toolbar.leadingAnchor.constraint(equalTo: sideContainer.trailingAnchor),
+            toolbar.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            toolbar.heightAnchor.constraint(equalToConstant: 86),
+
+            canvas.topAnchor.constraint(equalTo: toolbar.bottomAnchor),
+            canvas.leadingAnchor.constraint(equalTo: sideContainer.trailingAnchor),
+            canvas.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            canvas.bottomAnchor.constraint(equalTo: content.bottomAnchor)
+        ])
+        buildToolbar()
+        buildSearchResults()
+        buildShortcutOverlay()
+        canvas.searchResultsOverlay = searchResults
+        canvas.shortcutOverlayView = shortcutOverlay
+        applySidebarVisibility()
+    }
+
+    /// 统一图标按钮：无边框，使用 SF Symbols 渲染
+    private func makeIconButton(_ symbol: String, action: Selector, toolTip: String,
+                                isToggle: Bool = false, width: CGFloat = 28) -> NSButton {
+        let btn = NSButton()
+        btn.title = ""
+        btn.setButtonType(isToggle ? .toggle : .momentaryPushIn)
+        btn.bezelStyle = .inline
+        btn.isBordered = false
+        if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
+            btn.image = img.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 15, weight: .regular))
+            btn.imageScaling = .scaleProportionallyDown
+        }
+        btn.contentTintColor = .secondaryLabelColor
+        btn.toolTip = toolTip
+        btn.target = self
+        btn.action = action
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        btn.widthAnchor.constraint(equalToConstant: width).isActive = true
+        btn.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        return btn
+    }
+
+    private func buildToolbar() {
+        let brand = NSTextField(labelWithString: "枝格")
+        brand.font = AppFonts.font(16, weight: .semibold)
+        brand.textColor = Palette.color(0)
+        brand.translatesAutoresizingMaskIntoConstraints = false
+
+        sidebarBtn.setButtonType(.toggle)
+        sidebarBtn.bezelStyle = .inline
+        sidebarBtn.isBordered = false
+        sidebarBtn.image = NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 15, weight: .regular))
+        sidebarBtn.imageScaling = .scaleProportionallyDown
+        sidebarBtn.contentTintColor = .secondaryLabelColor
+        sidebarBtn.target = self
+        sidebarBtn.action = #selector(toggleSidebar)
+        sidebarBtn.translatesAutoresizingMaskIntoConstraints = false
+        sidebarBtn.widthAnchor.constraint(equalToConstant: 28).isActive = true
+        sidebarBtn.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        sidebarBtn.toolTip = "显示或隐藏左侧面板（⌘\\）"
+
+        sidebarItemsBtn = makeIconButton("sidebar.right", action: #selector(showSidebarItemsMenu),
+                                         toolTip: "设置左侧边栏显示的项目")
+
+        layoutBtn = makeIconButton("arrow.triangle.branch", action: #selector(showLayoutMenu),
+                                   toolTip: "排布方式、打开文件夹")
+
+        searchField.placeholderString = "搜索文件…（回车检索，⇧⌘F）"
+        searchField.translatesAutoresizingMaskIntoConstraints = false
+        searchField.widthAnchor.constraint(equalToConstant: 220).isActive = true
+        searchField.delegate = self
+        searchField.target = self
+        searchField.action = #selector(runSearchFromField)
+
+        zoomOutBtn = makeIconButton("minus.magnifyingglass", action: #selector(zoomOut), toolTip: "缩小画布（⌘－）")
+        zoomLabel.font = .systemFont(ofSize: 11.5)
+        zoomLabel.alignment = .center
+        zoomLabel.widthAnchor.constraint(equalToConstant: 40).isActive = true
+        zoomLabel.textColor = .secondaryLabelColor
+        zoomInBtn = makeIconButton("plus.magnifyingglass", action: #selector(zoomIn), toolTip: "放大画布（⌘＋）")
+        fitBtn = makeIconButton("arrow.up.left.and.arrow.down.right", action: #selector(fitCanvas), toolTip: "适配全部节点（⌘0）")
+        appearanceBtn = makeIconButton("paintbrush", action: #selector(showAppearanceMenu),
+                                       toolTip: "外观与字号")
+        helpBtn = makeIconButton("questionmark.circle", action: #selector(toggleShortcuts),
+                                 toolTip: "快捷键一览（按住 Control）")
+
+        let stack = NSStackView(views: [
+            brand, sidebarBtn, sidebarItemsBtn, layoutBtn, searchField,
+            NSView(), zoomOutBtn, zoomLabel, zoomInBtn, fitBtn, appearanceBtn, helpBtn
+        ])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 8
+        toolbar.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -14),
+            stack.topAnchor.constraint(equalTo: toolbar.topAnchor, constant: 36),
+            stack.bottomAnchor.constraint(equalTo: toolbar.bottomAnchor)
+        ])
+        toolbar.wantsLayer = true
+    }
+
+    private func buildSearchResults() {
+        searchResults.isHidden = true
+        searchResults.wantsLayer = true
+        searchResults.layer?.cornerRadius = 10
+        searchResults.layer?.borderWidth = 1
+        searchResults.layer?.borderColor = NSColor.separatorColor.cgColor
+        searchResults.translatesAutoresizingMaskIntoConstraints = true
+        canvas.addSubview(searchResults)
+
+        searchHeader.wantsLayer = true
+        searchResults.addSubview(searchHeader)
+
+        searchScopeControl.font = AppFonts.font(11.5)
+        searchScopeControl.selectedSegment = FileSearchScope.allCases.firstIndex(of: searchScope) ?? 0
+        searchScopeControl.target = self
+        searchScopeControl.action = #selector(searchScopeChanged)
+        for (i, scope) in FileSearchScope.allCases.enumerated() {
+            searchScopeControl.setWidth(scope == .wholeDisk ? 124 : (scope == .openCards ? 104 : 84), forSegment: i)
+        }
+        searchHeader.addSubview(searchScopeControl)
+
+        searchContentBtn.setButtonType(.toggle)
+        searchContentBtn.bezelStyle = .inline
+        searchContentBtn.isBordered = false
+        searchContentBtn.image = NSImage(systemSymbolName: "doc.text.magnifyingglass", accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .regular))
+        searchContentBtn.imageScaling = .scaleProportionallyDown
+        searchContentBtn.state = .off
+        searchContentBtn.toolTip = "含内容检索"
+        searchContentBtn.target = self
+        searchContentBtn.action = #selector(toggleSearchContent)
+        searchHeader.addSubview(searchContentBtn)
+
+        searchPinBtn.setButtonType(.momentaryPushIn)
+        searchPinBtn.bezelStyle = .inline
+        searchPinBtn.isBordered = false
+        searchPinBtn.image = NSImage(systemSymbolName: "pin", accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .regular))
+        searchPinBtn.imageScaling = .scaleProportionallyDown
+        searchPinBtn.toolTip = "将当前检索结果固定为画布上的独立卡片"
+        searchPinBtn.target = self
+        searchPinBtn.action = #selector(pinSearchResults)
+        searchHeader.addSubview(searchPinBtn)
+
+        searchStatusLabel.font = AppFonts.font(11)
+        searchStatusLabel.alignment = .right
+        searchStatusLabel.lineBreakMode = .byTruncatingMiddle
+        searchHeader.addSubview(searchStatusLabel)
+
+        searchCloseBtn.bezelStyle = .inline
+        searchCloseBtn.isBordered = false
+        searchCloseBtn.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .medium))
+        searchCloseBtn.imageScaling = .scaleProportionallyDown
+        searchCloseBtn.contentTintColor = .secondaryLabelColor
+        searchCloseBtn.toolTip = "关闭检索结果"
+        searchCloseBtn.target = self
+        searchCloseBtn.action = #selector(closeSearchPanel)
+        searchHeader.addSubview(searchCloseBtn)
+
+        searchScroll.drawsBackground = false
+        searchScroll.hasVerticalScroller = true
+        searchScroll.autohidesScrollers = true
+        searchScroll.borderType = .noBorder
+        searchScroll.documentView = searchTableView
+        searchResults.addSubview(searchScroll)
+
+        searchTableView.headerView = nil
+        searchTableView.rowHeight = 34
+        searchTableView.intercellSpacing = NSSize(width: 0, height: 0)
+        searchTableView.selectionHighlightStyle = .none
+        searchTableView.dataSource = self
+        searchTableView.delegate = self
+        searchTableView.target = self
+        searchTableView.doubleAction = #selector(openSelectedSearchHit)
+        searchTableView.onCommand = { [weak self] action in
+            switch action {
+            case .open: self?.openSelectedSearchHit()
+            case .quickLook: self?.quickLookSelectedSearchHit()
+            case .close: self?.closeSearchPanel()
+            }
+        }
+        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(rawValue: "hit"))
+        col.width = 760
+        searchTableView.addTableColumn(col)
+    }
+
+    private func buildShortcutOverlay() {
+        shortcutOverlay.isHidden = true
+        shortcutOverlay.wantsLayer = true
+        shortcutOverlay.layer?.cornerRadius = 14
+        shortcutOverlay.layer?.backgroundColor = NSColor(srgbRed: 0.12, green: 0.125, blue: 0.135, alpha: 0.92).cgColor
+        shortcutOverlay.layer?.borderWidth = 1
+        shortcutOverlay.layer?.borderColor = NSColor(white: 1, alpha: 0.12).cgColor
+        shortcutOverlay.translatesAutoresizingMaskIntoConstraints = false
+        canvas.addSubview(shortcutOverlay)
+
+        let title = NSTextField(labelWithString: "快捷键一览")
+        title.font = .systemFont(ofSize: 15, weight: .semibold)
+        title.textColor = .white
+        title.translatesAutoresizingMaskIntoConstraints = false
+
+        let items = [
+            ("⌘ O", "打开文件夹到画布"),
+            ("⇧⌘ F", "聚焦文件搜索（当前卡片 / 已打开目录 / 全盘 Spotlight）"),
+            ("搜索语法", "ext:pdf  kind:image  size:>10mb  dm:7d  -关键词"),
+            ("⌘ 1 / 2 / 3 / 4", "向右 / 向下 / 星形 / 手动排布"),
+            ("⌘ 0", "缩放至适合全部节点"),
+            ("⌘ ＋ / －", "放大 / 缩小画布"),
+            ("滚轮 / 触控板", "平移画布；捏合或 ⌘ 滚轮缩放"),
+            ("拖动卡片标题栏", "手动移动节点（自动切换手动排布）"),
+            ("拖动卡片右下角", "自由调节卡片宽高"),
+            ("拖动文件到节点", "移动文件；按住 ⌥ 复制"),
+            ("双击文件夹 / 文件", "展开为新分支 / 系统默认打开"),
+            ("空格（选中文件）", "Quick Look 快速查看，再按空格或 Esc 关闭"),
+            ("工具栏「外观与字号」", "主题、卡片样式、配色、底纹与界面字号（9–16 pt 或自定义）"),
+            ("卡片右上角筛选按钮", "按扩展名、文件夹或类别筛选，支持按名称筛选"),
+            ("拖动表头列分隔线", "调整 Name / Size / Date Modified 列宽"),
+            ("文件右键菜单", "打开方式、压缩 / 解压缩、在此处打开终端"),
+            ("⌘ \\", "显示或隐藏左侧面板"),
+            ("工具栏「侧栏项目」/ 侧栏右键", "设置左侧边栏显示的项目"),
+            ("侧栏「⏏」按钮", "退出已挂载的 U 盘或 DMG 安装包"),
+            ("按住 Control", "显示或隐藏本表")
+        ]
+        let grid = NSGridView(numberOfColumns: 2, rows: 0)
+        grid.translatesAutoresizingMaskIntoConstraints = false
+        grid.columnSpacing = 20
+        grid.rowSpacing = 7
+        for (key, desc) in items {
+            let k = NSTextField(labelWithString: key)
+            k.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
+            k.textColor = NSColor(srgbRed: 0.78, green: 0.66, blue: 0.56, alpha: 1)
+            let d = NSTextField(labelWithString: desc)
+            d.font = .systemFont(ofSize: 12)
+            d.textColor = NSColor(white: 0.88, alpha: 1)
+            grid.addRow(with: [k, d])
+        }
+
+        let box = NSStackView(views: [title, grid])
+        box.orientation = .vertical
+        box.alignment = .leading
+        box.spacing = 14
+        box.translatesAutoresizingMaskIntoConstraints = false
+        shortcutOverlay.addSubview(box)
+        NSLayoutConstraint.activate([
+            box.topAnchor.constraint(equalTo: shortcutOverlay.topAnchor, constant: 20),
+            box.leadingAnchor.constraint(equalTo: shortcutOverlay.leadingAnchor, constant: 24),
+            box.trailingAnchor.constraint(equalTo: shortcutOverlay.trailingAnchor, constant: -24),
+            box.bottomAnchor.constraint(equalTo: shortcutOverlay.bottomAnchor, constant: -20),
+            shortcutOverlay.centerXAnchor.constraint(equalTo: canvas.centerXAnchor),
+            shortcutOverlay.centerYAnchor.constraint(equalTo: canvas.centerYAnchor),
+            shortcutOverlay.widthAnchor.constraint(equalToConstant: 480)
+        ])
+    }
+
+    private func setupShortcutMonitor() {
+        controlMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            self?.shortcutOverlay.isHidden = !event.modifierFlags.contains(.control)
+            return event
+        }
+    }
+
+    private func setupAppearanceMonitor() {
+        appearanceObserver = DistributedNotificationCenter.default.addObserver(
+            forName: NSNotification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.canvas.workspace.theme == .system else { return }
+                self.canvas.applyAppearance()
+                self.syncControls()
+                self.refreshSidebar()
+            }
+        }
+    }
+
+    /// U 盘、DMG 安装包等卷挂载或卸载时实时更新侧栏
+    private func setupVolumeMonitor() {
+        let nc = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
+            volumeObservers.append(nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.refreshSidebar()
+            })
+        }
+    }
+
+    private func syncControls() {
+        zoomLabel.stringValue = "\(Int(canvas.workspace.zoom * 100))%"
+        zoomLabel.font = AppFonts.font(11.5)
+        let theme = canvas.workspace.theme
+        let isDark = theme.resolvedIsDark
+        let c = Formatters.colorForTheme(theme)
+        sidebarBtn.state = collection.sidebarVisible ? .on : .off
+        sidebarBtn.contentTintColor = collection.sidebarVisible ? Palette.color(0) : c.primary
+        for btn in [sidebarItemsBtn, layoutBtn, zoomOutBtn, zoomInBtn, fitBtn, appearanceBtn, helpBtn] {
+            btn.contentTintColor = c.primary
+        }
+        for btn in [searchPinBtn, searchCloseBtn] {
+            btn.contentTintColor = c.primary
+        }
+        searchContentBtn.contentTintColor = includeSearchContent ? Palette.color(0) : c.primary
+        sidebarMenuItem?.title = collection.sidebarVisible ? "隐藏左侧面板" : "显示左侧面板"
+        window?.appearance = theme == .system ? nil : NSAppearance(named: isDark ? .darkAqua : .aqua)
+        toolbar.layer?.backgroundColor = c.cardHeader.cgColor
+        sideContainer.layer?.backgroundColor = c.sidebar.cgColor
+        sidebar.colors = c
+        searchResults.layer?.backgroundColor = c.card.cgColor
+        searchResults.layer?.borderColor = Palette.color(0).withAlphaComponent(0.55).cgColor
+        searchHeader.layer?.backgroundColor = c.cardHeader.cgColor
+        searchStatusLabel.textColor = c.secondary
+        searchTableView.reloadData()
+    }
+
+    // MARK: - 侧边栏数据
+
+    private func refreshSidebar() {
+        let c = Formatters.colorForTheme(canvas.workspace.theme)
+        sidebar.colors = c
+        let home = NSHomeDirectory()
+        let show = collection.sidebarItems
+        let allowFinder = canvas.workspace.allowFinderColors
+        FinderColors.enabled = allowFinder
+        var rows: [SidebarRow] = []
+
+        if show["workspaces"] {
+            rows.append(.section("Workspaces"))
+            for (idx, ws) in collection.workspaces.enumerated() {
+                rows.append(.workspace(idx, ws.name, idx == collection.activeIndex))
+            }
+            rows.append(.newWorkspace)
+        }
+
+        if show["folderViews"] {
+            rows.append(.section("Folder Views"))
+            for node in canvas.workspace.nodes {
+                rows.append(.folderView(node, node.id == activeNodeID))
+            }
+            rows.append(.newFolderView)
+        }
+
+        if show["shared"] {
+            rows.append(.section("Shared"))
+            rows.append(.shared)
+        }
+
+        if show["favorites"] {
+            var group: [SidebarRow] = []
+            if show["recents"] {
+                group.append(.favorite("Recents", canvas.workspace.recents.first ?? home, nil, "clock"))
+            }
+            let common: [(String, String, String, String)] = [
+                ("zz", home, "house", "favHome"),
+                ("Desktop", home + "/Desktop", "desktopcomputer", "favDesktop"),
+                ("Documents", home + "/Documents", "doc", "favDocuments"),
+                ("Downloads", home + "/Downloads", "arrow.down.circle.fill", "favDownloads"),
+                ("Pictures", home + "/Pictures", "photo.fill", "favPictures"),
+                ("Movies", home + "/Movies", "film", "favMovies"),
+                ("Music", home + "/Music", "music.note", "favMusic"),
+                ("Applications", home + "/Applications", "square.grid.2x2", "favApplications")
+            ]
+            for (title, path, sym, key) in common
+                where show[key] && FileManager.default.fileExists(atPath: path) {
+                let opened = canvas.workspace.nodes.first(where: { $0.path == path })?.id
+                group.append(.favorite(title, path, opened, sym))
+            }
+            if show["customFavorites"] {
+                for path in canvas.workspace.favorites {
+                    let opened = canvas.workspace.nodes.first(where: { $0.path == path })?.id
+                    group.append(.favorite((path as NSString).lastPathComponent, path, opened, "folder.fill"))
+                }
+            }
+            if !group.isEmpty {
+                rows.append(.section("Favorites"))
+                rows.append(contentsOf: group)
+            }
+        }
+
+        if show["locations"] {
+            var group: [SidebarRow] = []
+            let cloud = home + "/Library/Mobile Documents/com~apple~CloudDocs"
+            if show["locICloud"] && FileManager.default.fileExists(atPath: cloud) {
+                group.append(.locations("iCloud Drive", cloud, "icloud"))
+            }
+            if show["locHome"] { group.append(.locations("zz", home, "house")) }
+            if show["locDisks"] {
+                group.append(.locations("Macintosh HD", "/", "internaldrive"))
+                if let volumes = try? FileManager.default.contentsOfDirectory(atPath: "/Volumes") {
+                    for v in volumes where v != "Macintosh HD" && !v.hasPrefix(".") {
+                        let p = "/Volumes/" + v
+                        var isDir: ObjCBool = false
+                        if FileManager.default.fileExists(atPath: p, isDirectory: &isDir), isDir.boolValue {
+                            group.append(.ejectableVolume(v, p, "externaldrive"))
+                        }
+                    }
+                }
+            }
+            if show["locTrash"] { group.append(.trash) }
+            if !group.isEmpty {
+                rows.append(.section("Locations"))
+                rows.append(contentsOf: group)
+            }
+        }
+
+        if show["tags"] {
+            rows.append(.section("Tags"))
+            rows.append(.finderColorsToggle(allowFinder))
+            if allowFinder {
+                for (name, color) in FinderColors.definedTags {
+                    rows.append(.finderTag(name, color))
+                }
+            }
+            rows.append(.allTags)
+        }
+
+        sidebar.refresh(rows: rows, activeWorkspaceIndex: collection.activeIndex, activeNodeID: activeNodeID)
+    }
+
+    // MARK: - SidebarDelegate
+
+    func sidebarDidSelectWorkspace(_ index: Int) {
+        guard index != collection.activeIndex, index < collection.workspaces.count else { return }
+        collection.workspaces[collection.activeIndex] = canvas.workspace
+        collection.activeIndex = index
+        activeNodeID = nil
+        canvas.replaceWorkspace(collection.workspaces[index])
+        Store.shared.saveCollection(collection)
+        syncControls()
+        refreshSidebar()
+    }
+
+    func sidebarDidCreateWorkspace() {
+        collection.workspaces[collection.activeIndex] = canvas.workspace
+        var ws = Workspace()
+        ws.name = "Workspace \(collection.workspaces.count + 1)"
+        ws.nodes = [CanvasNode(path: NSHomeDirectory(), x: 80, y: 120, colorIndex: 0, parentID: nil)]
+        collection.workspaces.append(ws)
+        collection.activeIndex = collection.workspaces.count - 1
+        activeNodeID = nil
+        canvas.replaceWorkspace(ws)
+        Store.shared.saveCollection(collection)
+        syncControls()
+        refreshSidebar()
+    }
+
+    func sidebarDidCloseWorkspace(_ index: Int) {
+        guard collection.workspaces.count > 1, index < collection.workspaces.count else { return }
+        collection.workspaces.remove(at: index)
+        if index < collection.activeIndex { collection.activeIndex -= 1 }
+        else if index == collection.activeIndex { collection.activeIndex = max(0, index - 1) }
+        activeNodeID = nil
+        canvas.replaceWorkspace(collection.workspaces[collection.activeIndex])
+        Store.shared.saveCollection(collection)
+        syncControls()
+        refreshSidebar()
+    }
+
+    func sidebarDidOpenFolder(_ path: String) {
+        let node = canvas.addNode(at: path, parentID: nil)
+        activeNodeID = node.id
+        recordRecent(path)
+        syncControls()
+        refreshSidebar()
+    }
+
+    func sidebarDidFocusNode(_ id: UUID) {
+        activeNodeID = id
+        canvas.focus(on: id)
+        refreshSidebar()
+    }
+
+    func sidebarDidCloseNode(_ id: UUID) {
+        canvas.removeNode(id)
+        if activeNodeID == id { activeNodeID = nil }
+        refreshSidebar()
+    }
+
+    func sidebarDidToggleFinderColors() {
+        canvas.workspace.allowFinderColors.toggle()
+        FinderColors.enabled = canvas.workspace.allowFinderColors
+        canvas.applyFinderColors()
+        persist()
+        refreshSidebar()
+    }
+
+    func sidebarDidSelectFinderTag(_ name: String) {
+        _ = canvas.addSearchCard(query: "tag:\(name)", scope: FileSearchScope.wholeDisk.rawValue,
+                                 roots: [], includeContent: false, pinned: true)
+    }
+
+    func sidebarDidOpenAllTags() {
+        let menu = NSMenu(title: "All Tags")
+        for (name, color) in FinderColors.definedTags {
+            let item = NSMenuItem(title: name, action: #selector(selectFinderTag(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = name
+            let dot = NSImage(size: NSSize(width: 12, height: 12))
+            dot.lockFocus()
+            color.setFill()
+            NSBezierPath(ovalIn: NSRect(x: 1, y: 1, width: 10, height: 10)).fill()
+            dot.unlockFocus()
+            item.image = dot
+            menu.addItem(item)
+        }
+        if menu.items.isEmpty {
+            menu.addItem(withTitle: "无可用标签", action: nil, keyEquivalent: "")
+        }
+        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
+
+    @objc private func selectFinderTag(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String else { return }
+        sidebarDidSelectFinderTag(name)
+    }
+
+    func sidebarDidOpenTrash() {
+        NSWorkspace.shared.open(URL(fileURLWithPath: NSHomeDirectory() + "/.Trash"))
+    }
+
+    /// 退出已挂载的 U 盘或 DMG 安装包
+    func sidebarDidEjectVolume(_ path: String) {
+        let url = URL(fileURLWithPath: path)
+        let name = url.lastPathComponent
+        let confirm = NSAlert()
+        confirm.messageText = "退出“\(name)”？"
+        confirm.informativeText = "系统将卸载该卷，请先保存其中的文件。"
+        confirm.addButton(withTitle: "退出")
+        confirm.addButton(withTitle: "取消")
+        guard let win = window else { return }
+        confirm.beginSheetModal(for: win) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try NSWorkspace.shared.unmountAndEjectDevice(at: url)
+                } catch {
+                    DispatchQueue.main.async {
+                        let failure = NSAlert()
+                        failure.messageText = "无法退出“\(name)”"
+                        failure.informativeText = error.localizedDescription
+                        failure.addButton(withTitle: "好")
+                        failure.beginSheetModal(for: win) { _ in }
+                    }
+                }
+                DispatchQueue.main.async { [weak self] in self?.refreshSidebar() }
+            }
+        }
+    }
+
+    func sidebarDidRequestItemSettings() {
+        makeSidebarItemsMenu().popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
+
+    private func recordRecent(_ path: String) {
+        canvas.workspace.recents.removeAll { $0 == path }
+        canvas.workspace.recents.insert(path, at: 0)
+        if canvas.workspace.recents.count > 12 { canvas.workspace.recents.removeLast() }
+        persist()
+    }
+
+    // MARK: - 菜单
+
+    private func setupMenus() {
+        let main = NSMenu()
+        let appMenuItem = NSMenuItem()
+        main.addItem(appMenuItem)
+        let appMenu = NSMenu()
+        let aboutItem = NSMenuItem(title: "关于枝格", action: #selector(showAbout), keyEquivalent: "")
+        aboutItem.target = self
+        appMenu.addItem(aboutItem)
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(withTitle: "隐藏枝格", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(withTitle: "退出枝格", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+
+        let fileMenu = NSMenu(title: "文件")
+        fileMenu.addItem(withTitle: "打开文件夹…", action: #selector(openFolders), keyEquivalent: "o")
+        let searchItem = NSMenuItem(title: "搜索文件…", action: #selector(focusSearch), keyEquivalent: "F")
+        searchItem.keyEquivalentModifierMask = [.command, .shift]
+        searchItem.target = self
+        fileMenu.addItem(searchItem)
+        fileMenu.addItem(withTitle: "添加收藏…", action: #selector(addFavorite), keyEquivalent: "")
+        fileMenu.addItem(withTitle: "在 Finder 中显示所选", action: #selector(revealSelectedInFinder), keyEquivalent: "r")
+        fileMenu.addItem(NSMenuItem.separator())
+        fileMenu.addItem(withTitle: "清空画布（不删除文件）", action: #selector(clearCanvas), keyEquivalent: "")
+        let fileItem = NSMenuItem()
+        fileItem.submenu = fileMenu
+        main.addItem(fileItem)
+
+        let viewMenu = NSMenu(title: "显示")
+        viewMenu.addItem(withTitle: "向右展开", action: #selector(setModeRight), keyEquivalent: "1")
+        viewMenu.addItem(withTitle: "向下展开", action: #selector(setModeDown), keyEquivalent: "2")
+        viewMenu.addItem(withTitle: "星形放射", action: #selector(setModeRadial), keyEquivalent: "3")
+        viewMenu.addItem(withTitle: "手动摆放", action: #selector(setModeManual), keyEquivalent: "4")
+        viewMenu.addItem(NSMenuItem.separator())
+        viewMenu.addItem(withTitle: "放大", action: #selector(zoomIn), keyEquivalent: "+")
+        viewMenu.addItem(withTitle: "缩小", action: #selector(zoomOut), keyEquivalent: "-")
+        viewMenu.addItem(withTitle: "适配全部", action: #selector(fitCanvas), keyEquivalent: "0")
+        viewMenu.addItem(NSMenuItem.separator())
+        let sideItem = NSMenuItem(title: "隐藏左侧面板", action: #selector(toggleSidebar), keyEquivalent: "\\")
+        sideItem.keyEquivalentModifierMask = .command
+        sideItem.target = self
+        viewMenu.addItem(sideItem)
+        sidebarMenuItem = sideItem
+        viewMenu.addItem(withTitle: "侧栏项目…", action: #selector(showSidebarItemsMenu), keyEquivalent: "")
+        viewMenu.addItem(withTitle: "外观设置…", action: #selector(showAppearanceMenu), keyEquivalent: "")
+        viewMenu.addItem(withTitle: "快捷键一览", action: #selector(toggleShortcuts), keyEquivalent: "/")
+        let viewItem = NSMenuItem()
+        viewItem.submenu = viewMenu
+        main.addItem(viewItem)
+
+        let favMenu = NSMenu(title: "收藏")
+        favMenu.addItem(withTitle: "添加当前文件夹…", action: #selector(addFavorite), keyEquivalent: "")
+        favMenu.addItem(NSMenuItem.separator())
+        let favItem = NSMenuItem()
+        favItem.submenu = favMenu
+        main.addItem(favItem)
+        rebuildFavoritesMenu(favMenu)
+
+        NSApp.mainMenu = main
+    }
+
+    private func rebuildFavoritesMenu(_ menu: NSMenu) {
+        menu.items.filter { $0.action == #selector(openFavorite(_:)) }.forEach { menu.removeItem($0) }
+        for path in canvas.workspace.favorites {
+            let item = NSMenuItem(title: (path as NSString).lastPathComponent, action: #selector(openFavorite(_:)), keyEquivalent: "")
+            item.representedObject = path
+            item.toolTip = path
+            menu.addItem(item)
+        }
+    }
+
+    // MARK: - 动作
+
+    @objc private func showAbout() {
+        AboutWindowController.shared.show()
+    }
+
+    @objc func openFolders() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = true
+        panel.title = "选择要铺到画布上的文件夹"
+        if panel.runModal() == .OK {
+            for url in panel.urls {
+                let node = canvas.addNode(at: url.path, parentID: nil)
+                recordRecent(url.path)
+                activeNodeID = node.id
+            }
+            canvas.fitAll()
+        }
+    }
+
+    @objc private func addFavorite() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.title = "选择要收藏的文件夹"
+        if panel.runModal() == .OK, let url = panel.url {
+            if !canvas.workspace.favorites.contains(url.path) {
+                canvas.workspace.favorites.append(url.path)
+                persist()
+                if let favMenu = NSApp.mainMenu?.items.last?.submenu { rebuildFavoritesMenu(favMenu) }
+            }
+        }
+    }
+
+    @objc private func openFavorite(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String else { return }
+        sidebarDidOpenFolder(path)
+    }
+
+    @objc private func revealSelectedInFinder() {
+        let selected = canvas.subviews.compactMap { $0 as? NodeView }.flatMap { $0.fileList.selectedURLs() }
+        NSWorkspace.shared.activateFileViewerSelecting(selected.isEmpty ? [URL(fileURLWithPath: NSHomeDirectory())] : selected)
+    }
+
+    @objc private func clearCanvas() {
+        for node in canvas.workspace.nodes { canvas.removeNode(node.id) }
+        activeNodeID = nil
+        refreshSidebar()
+    }
+
+    /// 合并后的排布按钮：向右 / 向下 / 星形 / 手动 + 打开文件夹
+    @objc private func showLayoutMenu() {
+        let menu = NSMenu(title: "排布方式")
+        let modes: [(String, String, LayoutMode)] = [
+            ("向右展开", "1", .treeRight),
+            ("向下展开", "2", .treeDown),
+            ("星形放射", "3", .radial),
+            ("手动摆放", "4", .manual)
+        ]
+        for (title, key, mode) in modes {
+            let item = NSMenuItem(title: title, action: #selector(setModeFromMenu(_:)), keyEquivalent: key)
+            item.keyEquivalentModifierMask = .command
+            item.representedObject = mode.rawValue
+            item.state = canvas.workspace.layoutMode == mode ? .on : .off
+            item.target = self
+            menu.addItem(item)
+        }
+        menu.addItem(NSMenuItem.separator())
+        let open = NSMenuItem(title: "打开文件夹…", action: #selector(openFolders), keyEquivalent: "o")
+        open.keyEquivalentModifierMask = .command
+        open.target = self
+        menu.addItem(open)
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: layoutBtn.bounds.height - 4), in: layoutBtn)
+    }
+
+    @objc private func setModeFromMenu(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let mode = LayoutMode(rawValue: raw) else { return }
+        setMode(mode)
+    }
+
+    private func setMode(_ mode: LayoutMode) {
+        canvas.workspace.layoutMode = mode
+        canvas.relayout()
+        persist()
+        syncControls()
+    }
+
+    @objc private func setModeRight() { setMode(.treeRight) }
+    @objc private func setModeDown() { setMode(.treeDown) }
+    @objc private func setModeRadial() { setMode(.radial) }
+    @objc private func setModeManual() { setMode(.manual) }
+
+    @objc private func zoomIn() { canvas.setZoom(canvas.workspace.zoom + 0.12); syncControls() }
+    @objc private func zoomOut() { canvas.setZoom(canvas.workspace.zoom - 0.12); syncControls() }
+    @objc func fitCanvas() { canvas.fitAll(); syncControls() }
+
+    @objc private func toggleShortcuts() { shortcutOverlay.isHidden.toggle() }
+
+    private func applySidebarVisibility() {
+        sideWidthConstraint?.constant = collection.sidebarVisible ? 218 : 0
+        sideContainer.isHidden = !collection.sidebarVisible
+        syncControls()
+        window?.contentView?.needsLayout = true
+    }
+
+    @objc private func toggleSidebar() {
+        collection.sidebarVisible.toggle()
+        applySidebarVisibility()
+        Store.shared.saveCollection(collection)
+    }
+
+    private func makeSidebarItemsMenu() -> NSMenu {
+        let menu = NSMenu(title: "侧栏项目")
+        let show = collection.sidebarItems
+        func add(_ title: String, _ key: String, to target: NSMenu = menu) {
+            let item = NSMenuItem(title: title, action: #selector(toggleSidebarItem(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = key
+            item.state = show[key] ? .on : .off
+            target.addItem(item)
+        }
+        add("工作区", "workspaces")
+        add("文件夹视图", "folderViews")
+        add("共享", "shared")
+        add("收藏", "favorites")
+        add("位置", "locations")
+        add("标签", "tags")
+        menu.addItem(NSMenuItem.separator())
+
+        let fav = NSMenuItem(title: "收藏项目", action: nil, keyEquivalent: "")
+        let favSub = NSMenu()
+        add("最近使用", "recents", to: favSub)
+        add("家目录", "favHome", to: favSub)
+        add("桌面", "favDesktop", to: favSub)
+        add("文稿", "favDocuments", to: favSub)
+        add("下载", "favDownloads", to: favSub)
+        add("图片", "favPictures", to: favSub)
+        add("影片", "favMovies", to: favSub)
+        add("音乐", "favMusic", to: favSub)
+        add("应用程序", "favApplications", to: favSub)
+        add("自定义收藏", "customFavorites", to: favSub)
+        fav.submenu = favSub
+        menu.addItem(fav)
+
+        let loc = NSMenuItem(title: "位置项目", action: nil, keyEquivalent: "")
+        let locSub = NSMenu()
+        add("iCloud Drive", "locICloud", to: locSub)
+        add("家目录", "locHome", to: locSub)
+        add("磁盘与卷", "locDisks", to: locSub)
+        add("废纸篓", "locTrash", to: locSub)
+        loc.submenu = locSub
+        menu.addItem(loc)
+
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(withTitle: "恢复默认显示", action: #selector(resetSidebarItems), keyEquivalent: "")
+        return menu
+    }
+
+    @objc private func showSidebarItemsMenu() {
+        makeSidebarItemsMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: sidebarItemsBtn.bounds.height - 4),
+                                     in: sidebarItemsBtn)
+    }
+
+    @objc private func toggleSidebarItem(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String else { return }
+        collection.sidebarItems[key] = !collection.sidebarItems[key]
+        Store.shared.saveCollection(collection)
+        refreshSidebar()
+    }
+
+    @objc private func resetSidebarItems() {
+        collection.sidebarItems.reset()
+        Store.shared.saveCollection(collection)
+        refreshSidebar()
+    }
+
+    @objc private func showAppearanceMenu() {
+        let menu = NSMenu()
+        let theme = NSMenuItem(title: "主题", action: nil, keyEquivalent: "")
+        let themeSub = NSMenu()
+        for t in CanvasTheme.allCases {
+            let item = NSMenuItem(title: t.rawValue, action: #selector(setTheme(_:)), keyEquivalent: "")
+            item.representedObject = t.rawValue
+            item.state = canvas.workspace.theme == t ? .on : .off
+            themeSub.addItem(item)
+        }
+        theme.submenu = themeSub
+        menu.addItem(theme)
+
+        let style = NSMenuItem(title: "卡片样式", action: nil, keyEquivalent: "")
+        let styleSub = NSMenu()
+        for s in AppearanceStyle.allCases {
+            let item = NSMenuItem(title: s.rawValue, action: #selector(setStyle(_:)), keyEquivalent: "")
+            item.representedObject = s.rawValue
+            item.state = canvas.workspace.appearance == s ? .on : .off
+            styleSub.addItem(item)
+        }
+        style.submenu = styleSub
+        menu.addItem(style)
+
+        let palette = NSMenuItem(title: "卡片配色", action: nil, keyEquivalent: "")
+        let paletteSub = NSMenu()
+        for p in CardPalette.allCases {
+            let item = NSMenuItem(title: p.rawValue, action: #selector(setCardPalette(_:)), keyEquivalent: "")
+            item.representedObject = p.rawValue
+            item.state = canvas.workspace.cardPalette == p ? .on : .off
+            paletteSub.addItem(item)
+        }
+        palette.submenu = paletteSub
+        menu.addItem(palette)
+
+        let pat = NSMenuItem(title: "画布底纹", action: nil, keyEquivalent: "")
+        let patSub = NSMenu()
+        for p in BackgroundPattern.allCases {
+            let item = NSMenuItem(title: p.rawValue, action: #selector(setPattern(_:)), keyEquivalent: "")
+            item.representedObject = p.rawValue
+            item.state = canvas.workspace.pattern == p ? .on : .off
+            patSub.addItem(item)
+        }
+        pat.submenu = patSub
+        menu.addItem(pat)
+
+        let tint = NSMenuItem(title: "子分支继承配色", action: #selector(toggleTint(_:)), keyEquivalent: "")
+        tint.state = canvas.workspace.tintSubfolders ? .on : .off
+        tint.target = self
+        menu.addItem(tint)
+
+        menu.addItem(NSMenuItem.separator())
+        let fontTitle = NSMenuItem(title: "字号（当前 \(Int(collection.fontSize.rounded())) pt）", action: nil, keyEquivalent: "")
+        fontTitle.isEnabled = false
+        menu.addItem(fontTitle)
+        for size in [9, 10, 11, 12, 13, 14, 15, 16] {
+            let item = NSMenuItem(title: "\(size) pt\(size == 11 ? "（默认）" : "")",
+                                  action: #selector(selectFontSize(_:)), keyEquivalent: "")
+            item.representedObject = size
+            item.state = Int(collection.fontSize.rounded()) == size ? .on : .off
+            item.target = self
+            menu.addItem(item)
+        }
+        menu.addItem(NSMenuItem.separator())
+        let custom = NSMenuItem(title: "自定义字号…", action: #selector(customFontSize), keyEquivalent: "")
+        custom.target = self
+        menu.addItem(custom)
+
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: appearanceBtn.bounds.height - 4), in: appearanceBtn)
+    }
+
+    @objc private func selectFontSize(_ sender: NSMenuItem) {
+        guard let size = sender.representedObject as? Int else { return }
+        applyFontSize(Double(size))
+    }
+
+    @objc private func customFontSize() {
+        let alert = NSAlert()
+        alert.messageText = "自定义字号"
+        alert.informativeText = "输入 8 至 20 之间的字号（pt）。"
+        alert.addButton(withTitle: "确定")
+        alert.addButton(withTitle: "取消")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 100, height: 24))
+        field.stringValue = "\(Int(collection.fontSize.rounded()))"
+        alert.accessoryView = field
+        guard alert.runModal() == .alertFirstButtonReturn,
+              let size = Double(field.stringValue), size >= 8, size <= 20 else { return }
+        applyFontSize(size)
+    }
+
+    private func applyFontSize(_ size: Double) {
+        collection.fontSize = size
+        AppFonts.set(size)
+        canvas.applyAppearance()
+        canvas.refreshAll()
+        sidebar.needsDisplay = true
+        searchTableView.reloadData()
+        syncControls()
+        persist()
+    }
+
+    @objc private func setTheme(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let t = CanvasTheme(rawValue: raw) else { return }
+        canvas.workspace.theme = t
+        canvas.applyAppearance()
+        syncControls()
+        persist()
+    }
+
+    @objc private func setStyle(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let s = AppearanceStyle(rawValue: raw) else { return }
+        canvas.workspace.appearance = s
+        canvas.applyAppearance()
+        persist()
+    }
+
+    @objc private func setCardPalette(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let p = CardPalette(rawValue: raw) else { return }
+        canvas.workspace.cardPalette = p
+        canvas.applyAppearance()
+        persist()
+    }
+
+    @objc private func setPattern(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let p = BackgroundPattern(rawValue: raw) else { return }
+        canvas.workspace.pattern = p
+        canvas.needsDisplay = true
+        persist()
+    }
+
+    @objc private func toggleTint(_ sender: NSMenuItem) {
+        canvas.workspace.tintSubfolders.toggle()
+        persist()
+    }
+
+    // MARK: - 搜索
+
+
+    @objc func focusSearch() {
+        window?.makeKeyAndOrderFront(nil)
+        searchField.becomeFirstResponder()
+        searchField.selectText(nil)
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        // 仅在按下回车后检索：输入过程中取消旧检索、清空旧结果
+        searchDebounce?.invalidate()
+        FileSearchEngine.shared.cancel()
+        searchTableView.deselectAll(nil)
+        searchHits = []
+        searchTableView.reloadData()
+        searchResults.isHidden = true
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        // 输入法候选阶段的回车、方向键、Esc 交还给输入法，不触发搜索动作
+        let mr = textView.markedRange()
+        if mr.location != NSNotFound && mr.length > 0 { return false }
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            runSearch()
+            return true
+        }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            closeSearchPanel()
+            return true
+        }
+        if commandSelector == #selector(NSResponder.moveDown(_:)) {
+            guard !searchHits.isEmpty else { return false }
+            focusSearchResults()
+            return true
+        }
+        return false
+    }
+
+    @objc private func runSearchFromField() { runSearch() }
+
+    /// 仅将焦点移入结果列表（供用户继续选择），不执行打开
+    @objc private func focusSearchResults() {
+        guard !searchHits.isEmpty, !searchResults.isHidden else { return }
+        if searchTableView.selectedRow < 0 {
+            searchTableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        }
+        window?.makeFirstResponder(searchTableView)
+    }
+
+    private func searchRoots() -> [URL] {
+        let nodes = canvas.workspace.nodes.filter { !$0.isSearchCard }
+        switch searchScope {
+        case .currentCard:
+            let node = nodes.first(where: { $0.id == activeNodeID }) ?? nodes.first
+            return node.map { [URL(fileURLWithPath: $0.path)] } ?? []
+        case .openCards:
+            var seen = Set<String>()
+            return nodes.compactMap { n -> URL? in
+                guard !seen.contains(n.path) else { return nil }
+                seen.insert(n.path)
+                return URL(fileURLWithPath: n.path)
+            }
+        case .wholeDisk:
+            return []
+        }
+    }
+
+    private func runSearch() {
+        let q = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        let roots = searchRoots()
+        if searchScope != .wholeDisk && roots.isEmpty {
+            searchStatusLabel.stringValue = "请先打开文件夹"
+            searchResults.isHidden = false
+            canvas.bringSearchPanelToFront()
+            layoutSearchPanel(rows: 0)
+            return
+        }
+        searchStatusLabel.stringValue = "检索中…"
+        FileSearchEngine.shared.search(query: q, scope: searchScope, roots: roots,
+                                       includeContent: includeSearchContent,
+                                       cancelPrevious: false) { [weak self] hits, elapsed in
+            guard let self = self,
+                  self.searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) == q else { return }
+            self.searchHits = hits
+            self.searchTableView.reloadData()
+            // 结果只展示，不自动选中任何行；须由用户显式选择后才能打开
+            if self.searchTableView.selectedRow >= hits.count {
+                self.searchTableView.deselectAll(nil)
+            }
+            self.searchStatusLabel.stringValue = hits.isEmpty
+                ? "无匹配结果 · \(String(format: "%.2f", elapsed)) 秒"
+                : "找到 \(hits.count) 项 · \(String(format: "%.2f", elapsed)) 秒"
+            self.layoutSearchPanel(rows: hits.count)
+            self.searchResults.isHidden = false
+            self.canvas.bringSearchPanelToFront()
+        }
+    }
+
+    private func layoutSearchPanel(rows: Int) {
+        let width = min(780, max(480, canvas.bounds.width - 40))
+        let height = min(460, 40 + CGFloat(max(1, rows)) * 34 + 4)
+        searchResults.frame = NSRect(x: 20, y: 12, width: width, height: height)
+        searchHeader.frame = NSRect(x: 0, y: 0, width: width, height: 40)
+        let scopeW = searchScopeControl.frame.width > 10 ? searchScopeControl.frame.width : 312
+        searchScopeControl.frame = NSRect(x: 10, y: 9, width: scopeW, height: 22)
+        searchContentBtn.frame = NSRect(x: searchScopeControl.frame.maxX + 8, y: 8, width: 24, height: 24)
+        searchPinBtn.frame = NSRect(x: searchContentBtn.frame.maxX + 6, y: 8, width: 24, height: 24)
+        searchCloseBtn.frame = NSRect(x: width - 30, y: 9, width: 24, height: 22)
+        searchStatusLabel.frame = NSRect(x: searchPinBtn.frame.maxX + 10, y: 9,
+                                         width: max(60, searchCloseBtn.frame.minX - 8 - (searchPinBtn.frame.maxX + 10)), height: 22)
+        searchScroll.frame = NSRect(x: 0, y: 40, width: width, height: height - 40)
+        if let col = searchTableView.tableColumns.first { col.width = width }
+    }
+
+    @objc private func searchScopeChanged(_ sender: NSSegmentedControl) {
+        guard let scope = FileSearchScope.allCases[safe: sender.selectedSegment] else { return }
+        searchScope = scope
+        runSearch()
+    }
+
+    @objc private func toggleSearchContent() {
+        includeSearchContent = searchContentBtn.state == .on
+        syncControls()
+        runSearch()
+    }
+
+    @objc private func closeSearchPanel() {
+        searchDebounce?.invalidate()
+        searchResults.isHidden = true
+        if window?.firstResponder === searchField { window?.makeFirstResponder(nil) }
+    }
+
+    private func selectedSearchHit() -> FileSearchHit? {
+        let row = searchTableView.selectedRow
+        guard row >= 0, row < searchHits.count else { return nil }
+        return searchHits[row]
+    }
+
+    @objc private func openSelectedSearchHit() {
+        guard let hit = selectedSearchHit() else { return }
+        if hit.isDirectory {
+            // 由搜索打开的文件夹独立成卡，不描述与上层卡片的关系
+            let node = canvas.addNode(at: hit.url.path, parentID: nil)
+            canvas.focus(on: node.id)
+        } else {
+            canvas.reveal(url: hit.url)
+            NSWorkspace.shared.open(hit.url)
+        }
+        closeSearchPanel()
+    }
+
+    /// 将当前检索结果固定为画布上的独立卡片
+    @objc private func pinSearchResults() {
+        let q = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        let scope = searchScope
+        let node = canvas.addSearchCard(query: q, scope: scope.rawValue,
+                                        roots: searchRoots().map(\.path),
+                                        includeContent: includeSearchContent, pinned: true)
+        closeSearchPanel()
+        canvas.nodeView(for: node.id)?.refresh()
+    }
+
+    @objc private func quickLookSelectedSearchHit() {
+        guard let hit = selectedSearchHit() else { return }
+        QuickLookCenter.shared.present([hit.url], toggle: true)
+    }
+
+    @objc private func revealSearchHitInFinder() {
+        guard let hit = selectedSearchHit() else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([hit.url])
+    }
+
+    @objc private func copySearchHitPath() {
+        guard let hit = selectedSearchHit() else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(hit.path, forType: .string)
+    }
+
+    // MARK: - CanvasViewDelegate
+
+    func canvasViewDidChange(_ canvas: CanvasView) {
+        syncControls()
+        refreshSidebar()
+    }
+
+    func canvasViewDidSelect(_ urls: [URL]) {}
+}
+
+extension Array {
+    subscript(safe index: Int) -> Element? {
+        indices.contains(index) ? self[index] : nil
+    }
+}
+
+extension MainWindowController: NSTableViewDataSource, NSTableViewDelegate {
+    func numberOfRows(in tableView: NSTableView) -> Int { searchHits.count }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        let rv = SearchPanelRowView()
+        rv.colors = Formatters.colorForTheme(canvas.workspace.theme)
+        rv.stripe = row % 2 == 1
+        return rv
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard row < searchHits.count else { return nil }
+        let hit = searchHits[row]
+        let id = NSUserInterfaceItemIdentifier(rawValue: "SearchResultCell")
+        let cell = (tableView.makeView(withIdentifier: id, owner: self) as? SearchResultCellView) ?? {
+            let c = SearchResultCellView(frame: .zero)
+            c.identifier = id
+            return c
+        }()
+        let colors = Formatters.colorForTheme(canvas.workspace.theme)
+        cell.apply(hit, colors: colors, accent: Palette.color(0))
+        return cell
+    }
+
+    func tableView(_ tableView: NSTableView, menuForTableColumn tableColumn: NSTableColumn?, row: Int) -> NSMenu? {
+        guard row < searchHits.count else { return nil }
+        let hit = searchHits[row]
+        let menu = NSMenu()
+        menu.addItem(withTitle: hit.isDirectory ? "在画布中展开" : "打开并定位到卡片",
+                     action: #selector(openSelectedSearchHit), keyEquivalent: "")
+        menu.addItem(withTitle: "快速查看", action: #selector(quickLookSelectedSearchHit), keyEquivalent: "")
+        menu.addItem(withTitle: "在 Finder 中显示", action: #selector(revealSearchHitInFinder), keyEquivalent: "")
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(withTitle: "复制完整路径", action: #selector(copySearchHitPath), keyEquivalent: "")
+        for item in menu.items { item.target = self }
+        return menu
+    }
+}

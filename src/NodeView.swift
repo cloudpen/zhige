@@ -1,0 +1,637 @@
+import AppKit
+
+protocol NodeViewDelegate: AnyObject {
+    func nodeView(_ view: NodeView, didMoveBy delta: NSPoint)
+    func nodeViewDidEndDrag(_ view: NodeView)
+    func nodeView(_ view: NodeView, didResizeTo size: NSSize)
+    func nodeViewDidEndResize(_ view: NodeView)
+    func nodeViewDidClose(_ view: NodeView)
+    func nodeViewDidRequestMaximize(_ view: NodeView)
+    func nodeViewDidRequestRestore(_ view: NodeView)
+    func nodeViewDidRequestMinimize(_ view: NodeView)
+    func nodeView(_ view: NodeView, didOpenFolder url: URL)
+    func nodeView(_ view: NodeView, didDropFiles urls: [URL], from sourceNodeID: UUID?, copy: Bool)
+    func nodeViewDidChange(_ view: NodeView)
+    func nodeView(_ view: NodeView, didSelect urls: [URL])
+    func nodeView(_ view: NodeView, didRequestSort field: SortField)
+    func nodeView(_ view: NodeView, didChangeFilter kind: FileFilterKind, ext: String?)
+    func nodeView(_ view: NodeView, didResizeColumns sizeWidth: CGFloat?, dateWidth: CGFloat?)
+    func nodeViewDidTogglePin(_ view: NodeView)
+}
+
+final class CardHeaderView: NSView {
+    weak var owner: NodeView?
+    private var dragStart: NSPoint?
+    private var dragActive = false
+    private let closeButton = NSButton()
+    private var maximizeButton = NSButton()
+    private var restoreButton = NSButton()
+    private let minimizeButton = NSButton()
+    private let filterButton = NSButton()
+    private let refreshButton = NSButton()
+    private let pinButton = NSButton()
+
+    init(owner: NodeView) {
+        self.owner = owner
+        super.init(frame: .zero)
+        wantsLayer = true
+        closeButton.bezelStyle = .inline
+        closeButton.isBordered = false
+        closeButton.title = "✕"
+        closeButton.font = AppFonts.font(12)
+        closeButton.contentTintColor = .secondaryLabelColor
+        closeButton.target = self
+        closeButton.action = #selector(closeTapped)
+        closeButton.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(closeButton)
+
+        func makeWindowButton(symbol: String, fallback: String, toolTip: String, action: Selector) -> NSButton {
+            let btn = NSButton()
+            btn.bezelStyle = .inline
+            btn.isBordered = false
+            btn.toolTip = toolTip
+            if let sym = NSImage(systemSymbolName: symbol, accessibilityDescription: toolTip) {
+                btn.image = sym
+                btn.imageScaling = .scaleProportionallyDown
+            } else {
+                btn.title = fallback
+                btn.font = AppFonts.font(11)
+            }
+            btn.contentTintColor = .secondaryLabelColor
+            btn.target = self
+            btn.action = action
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            return btn
+        }
+
+        maximizeButton = makeWindowButton(symbol: "arrow.up.left.and.arrow.down.right",
+                                          fallback: "⤢", toolTip: "最大化此卡片", action: #selector(maximizeTapped))
+        restoreButton = makeWindowButton(symbol: "arrow.down.right.and.arrow.up.left",
+                                         fallback: "⤡", toolTip: "恢复卡片", action: #selector(restoreTapped))
+        restoreButton.isHidden = true
+        addSubview(maximizeButton)
+        addSubview(restoreButton)
+
+        minimizeButton.bezelStyle = .inline
+        minimizeButton.isBordered = false
+        minimizeButton.toolTip = "最小化此卡片为图标"
+        if let sym = NSImage(systemSymbolName: "minus", accessibilityDescription: "最小化") {
+            minimizeButton.image = sym
+            minimizeButton.imageScaling = .scaleProportionallyDown
+        } else {
+            minimizeButton.title = "—"
+            minimizeButton.font = AppFonts.font(13)
+        }
+        minimizeButton.contentTintColor = .secondaryLabelColor
+        minimizeButton.target = self
+        minimizeButton.action = #selector(minimizeTapped)
+        minimizeButton.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(minimizeButton)
+
+        filterButton.bezelStyle = .inline
+        filterButton.isBordered = false
+        filterButton.wantsLayer = true
+        filterButton.layer?.cornerRadius = 5
+        filterButton.toolTip = "按类型筛选"
+        if let sym = NSImage(systemSymbolName: "line.3.horizontal.decrease", accessibilityDescription: "筛选") {
+            filterButton.image = sym
+            filterButton.imageScaling = .scaleProportionallyDown
+        } else {
+            filterButton.title = "筛选"
+            filterButton.font = AppFonts.font(11)
+        }
+        filterButton.target = self
+        filterButton.action = #selector(filterTapped)
+        filterButton.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(filterButton)
+
+        refreshButton.bezelStyle = .inline
+        refreshButton.isBordered = false
+        refreshButton.toolTip = "重新检索"
+        if let sym = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "重新检索") {
+            refreshButton.image = sym
+            refreshButton.imageScaling = .scaleProportionallyDown
+        } else {
+            refreshButton.title = "↻"
+            refreshButton.font = AppFonts.font(11)
+        }
+        refreshButton.contentTintColor = .secondaryLabelColor
+        refreshButton.target = self
+        refreshButton.action = #selector(refreshTapped)
+        refreshButton.translatesAutoresizingMaskIntoConstraints = false
+        refreshButton.isHidden = true
+        addSubview(refreshButton)
+
+        pinButton.bezelStyle = .inline
+        pinButton.isBordered = false
+        pinButton.toolTip = "固定 / 取消固定在画布上"
+        if let sym = NSImage(systemSymbolName: "pin.fill", accessibilityDescription: "固定") {
+            pinButton.image = sym
+            pinButton.imageScaling = .scaleProportionallyDown
+        } else {
+            pinButton.title = "📌"
+            pinButton.font = AppFonts.font(11)
+        }
+        pinButton.contentTintColor = .secondaryLabelColor
+        pinButton.target = self
+        pinButton.action = #selector(pinTapped)
+        pinButton.translatesAutoresizingMaskIntoConstraints = false
+        pinButton.isHidden = true
+        addSubview(pinButton)
+
+        NSLayoutConstraint.activate([
+            closeButton.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            closeButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            closeButton.widthAnchor.constraint(equalToConstant: 22),
+            closeButton.heightAnchor.constraint(equalToConstant: 22),
+
+            // 与 macOS 窗口按钮顺序一致：关闭 → 最小化 → 最大化/恢复
+            minimizeButton.leadingAnchor.constraint(equalTo: closeButton.trailingAnchor, constant: 4),
+            minimizeButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            minimizeButton.widthAnchor.constraint(equalToConstant: 20),
+            minimizeButton.heightAnchor.constraint(equalToConstant: 22),
+
+            maximizeButton.leadingAnchor.constraint(equalTo: minimizeButton.trailingAnchor, constant: 4),
+            maximizeButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            maximizeButton.widthAnchor.constraint(equalToConstant: 22),
+            maximizeButton.heightAnchor.constraint(equalToConstant: 22),
+
+            restoreButton.leadingAnchor.constraint(equalTo: minimizeButton.trailingAnchor, constant: 4),
+            restoreButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            restoreButton.widthAnchor.constraint(equalToConstant: 22),
+            restoreButton.heightAnchor.constraint(equalToConstant: 22),
+
+            pinButton.trailingAnchor.constraint(equalTo: filterButton.leadingAnchor, constant: -2),
+            pinButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            pinButton.widthAnchor.constraint(equalToConstant: 22),
+            pinButton.heightAnchor.constraint(equalToConstant: 22),
+
+            refreshButton.trailingAnchor.constraint(equalTo: pinButton.leadingAnchor, constant: -2),
+            refreshButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            refreshButton.widthAnchor.constraint(equalToConstant: 22),
+            refreshButton.heightAnchor.constraint(equalToConstant: 22),
+
+            filterButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            filterButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            filterButton.widthAnchor.constraint(equalToConstant: 24),
+            filterButton.heightAnchor.constraint(equalToConstant: 24)
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func updateFilterState(active: Bool, color: NSColor, secondary: NSColor) {
+        filterButton.contentTintColor = active ? color : secondary
+        filterButton.layer?.backgroundColor = active ? color.withAlphaComponent(0.20).cgColor : NSColor.clear.cgColor
+    }
+
+    var showsMinimizeButton: Bool { !minimizeButton.isHidden }
+
+    func updateMaximizeState(_ maximized: Bool) {
+        maximizeButton.isHidden = maximized
+        restoreButton.isHidden = !maximized
+        minimizeButton.isHidden = false
+    }
+
+    func updateButtonColors(_ color: NSColor) {
+        closeButton.contentTintColor = color
+        maximizeButton.contentTintColor = color
+        restoreButton.contentTintColor = color
+        minimizeButton.contentTintColor = color
+        refreshButton.contentTintColor = color
+        pinButton.contentTintColor = pinned ? NSColor.controlAccentColor : color
+    }
+
+    var pinned: Bool = false {
+        didSet { pinButton.contentTintColor = pinned ? NSColor.controlAccentColor : (owner?.colors.secondary ?? .secondaryLabelColor) }
+    }
+
+    func updateSearchCardState(_ isSearchCard: Bool, pinned: Bool) {
+        refreshButton.isHidden = !isSearchCard
+        pinButton.isHidden = !isSearchCard
+        self.pinned = pinned
+    }
+
+    @objc private func closeTapped() { owner?.delegate?.nodeViewDidClose(owner!) }
+    @objc private func maximizeTapped() { if let o = owner { o.delegate?.nodeViewDidRequestMaximize(o) } }
+    @objc private func restoreTapped() { if let o = owner { o.delegate?.nodeViewDidRequestRestore(o) } }
+    @objc private func minimizeTapped() { if let o = owner { o.delegate?.nodeViewDidRequestMinimize(o) } }
+    @objc private func refreshTapped() { owner?.refresh() }
+    @objc private func pinTapped() { if let o = owner { o.delegate?.nodeViewDidTogglePin(o) } }
+
+    @objc private func filterTapped() {
+        guard let owner = owner else { return }
+        owner.fileList.popUpFilterMenu(from: filterButton)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        dragStart = event.locationInWindow
+        dragActive = false
+        // 明确消费按下事件，避免窗口背景拖动机制接管
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let start = dragStart, let owner = owner else { return }
+        let cur = event.locationInWindow
+        if !dragActive {
+            guard abs(cur.x - start.x) > 2 || abs(cur.y - start.y) > 2 else { return }
+            dragActive = true
+            dragStart = cur
+            return
+        }
+        let delta = NSPoint(x: cur.x - start.x, y: cur.y - start.y)
+        dragStart = cur
+        owner.delegate?.nodeView(owner, didMoveBy: delta)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if dragActive, let owner = owner {
+            owner.delegate?.nodeViewDidEndDrag(owner)
+        }
+        dragStart = nil
+        dragActive = false
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let owner = owner else { return }
+        owner.drawCardHeader(self)
+    }
+}
+
+// MARK: - 卡片右下角缩放手柄
+
+final class CardResizeHandleView: NSView {
+    weak var owner: NodeView?
+    private var lastPoint: NSPoint?
+    private var didResize = false
+
+    init() {
+        super.init(frame: NSRect(x: 0, y: 0, width: 22, height: 22))
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .crosshair)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        lastPoint = event.locationInWindow
+        didResize = false
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let last = lastPoint, let owner = owner else { return }
+        let cur = event.locationInWindow
+        let scale = max(0.1, owner.zoomScale)
+        // 窗口坐标 y 向上，卡片逻辑坐标 y 向下：向下拖动手柄即增加高度
+        let dw = (cur.x - last.x) / scale
+        let dh = -(cur.y - last.y) / scale
+        let current = owner.logicalSize
+        let size = NSSize(
+            width: max(NodeView.minCardWidth, current.width + dw),
+            height: max(NodeView.minCardHeight, current.height + dh)
+        )
+        lastPoint = cur
+        didResize = true
+        owner.setCardSize(size)
+        owner.delegate?.nodeView(owner, didResizeTo: size)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if didResize, let owner = owner { owner.delegate?.nodeViewDidEndResize(owner) }
+        lastPoint = nil
+        didResize = false
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let owner = owner else { return }
+        owner.colors.secondary.withAlphaComponent(0.85).setStroke()
+        let path = NSBezierPath()
+        for i in 0..<3 {
+            let off = CGFloat(i) * 4
+            path.move(to: NSPoint(x: bounds.maxX - 4 - off, y: bounds.minY + 3))
+            path.line(to: NSPoint(x: bounds.maxX - 3, y: bounds.minY + 4 + off))
+        }
+        path.lineWidth = 1.4
+        path.stroke()
+    }
+}
+
+final class NodeView: NSView, FileListViewDelegate {
+    let nodeID: UUID
+    var nodeURL: URL
+    var branchColor: NSColor
+    var header: CardHeaderView!
+    let fileList: FileListView
+    var colors: ThemeColors
+    var style: AppearanceStyle = .classic
+    var compact: Bool = false
+    var highlighted: Bool = false {
+        didSet {
+            layer?.borderColor = highlighted ? branchColor.cgColor : branchColor.withAlphaComponent(0.92).cgColor
+            layer?.borderWidth = highlighted ? 3.5 : 2
+        }
+    }
+    var isMaximized: Bool = false {
+        didSet {
+            header?.updateMaximizeState(isMaximized)
+            resizeHandle.isHidden = compact || isMaximized
+        }
+    }
+    var itemCount: Int = 0
+    var zoomScale: CGFloat = 1
+    /// 搜索结果卡片参数
+    var searchQuery: String?
+    var searchScope: String?
+    var searchRoots: [String] = []
+    var includeContent: Bool = false
+    var isPinned: Bool = false
+    var isSearchCard: Bool { searchQuery != nil }
+    var logicalSize: NSSize {
+        NSSize(width: bounds.width / max(0.1, zoomScale), height: bounds.height / max(0.1, zoomScale))
+    }
+    weak var delegate: NodeViewDelegate?
+
+    static let cardWidth: CGFloat = 456
+    static let cardHeight: CGFloat = 432
+    static let minCardWidth: CGFloat = 320
+    static let minCardHeight: CGFloat = 240
+
+    private let resizeHandle = CardResizeHandleView()
+
+    init(nodeID: UUID, url: URL, color: NSColor, colors: ThemeColors, sortField: SortField, ascending: Bool,
+         filterKind: FileFilterKind = .all, filterExtension: String? = nil,
+         sizeWidth: CGFloat? = nil, dateWidth: CGFloat? = nil,
+         size: NSSize = NSSize(width: cardWidth, height: cardHeight),
+         searchQuery: String? = nil, searchScope: String? = nil, searchRoots: [String] = [],
+         includeContent: Bool = false, pinned: Bool = false) {
+        self.nodeID = nodeID
+        self.nodeURL = url
+        self.branchColor = color
+        self.colors = colors
+        self.searchQuery = searchQuery
+        self.searchScope = searchScope
+        self.searchRoots = searchRoots
+        self.includeContent = includeContent
+        self.isPinned = pinned
+        let external: [FileEntry]? = searchQuery != nil ? [] : nil
+        self.fileList = FileListView(nodeID: nodeID, directoryURL: url, colors: colors,
+                                     accent: color, filterKind: filterKind, filterExtension: filterExtension,
+                                     sizeWidth: sizeWidth, dateWidth: dateWidth, externalEntries: external)
+        self.fileList.sortField = sortField
+        self.fileList.sortAscending = ascending
+        if searchQuery == nil { self.fileList.reload() }
+        super.init(frame: NSRect(x: 0, y: 0, width: size.width, height: size.height))
+        setup()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func setup() {
+        wantsLayer = true
+        registerForDraggedTypes([.fileURL, internalDragType])
+
+        header = CardHeaderView(owner: self)
+        header.translatesAutoresizingMaskIntoConstraints = false
+        fileList.translatesAutoresizingMaskIntoConstraints = false
+        resizeHandle.owner = self
+        resizeHandle.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(header)
+        addSubview(fileList)
+        addSubview(resizeHandle)
+        NSLayoutConstraint.activate([
+            header.topAnchor.constraint(equalTo: topAnchor),
+            header.leadingAnchor.constraint(equalTo: leadingAnchor),
+            header.trailingAnchor.constraint(equalTo: trailingAnchor),
+            header.heightAnchor.constraint(equalToConstant: 36),
+            fileList.topAnchor.constraint(equalTo: header.bottomAnchor),
+            fileList.leadingAnchor.constraint(equalTo: leadingAnchor),
+            fileList.trailingAnchor.constraint(equalTo: trailingAnchor),
+            fileList.bottomAnchor.constraint(equalTo: bottomAnchor),
+            resizeHandle.trailingAnchor.constraint(equalTo: trailingAnchor),
+            resizeHandle.bottomAnchor.constraint(equalTo: bottomAnchor),
+            resizeHandle.widthAnchor.constraint(equalToConstant: 22),
+            resizeHandle.heightAnchor.constraint(equalToConstant: 22)
+        ])
+        fileList.delegate = self
+        fileList.onFilterStateChanged = { [weak self] in self?.syncFilterButton() }
+        itemCount = fileList.entries.count
+        header.updateSearchCardState(isSearchCard, pinned: isPinned)
+        applyTheme(colors: colors, style: style, compact: compact, sortField: fileList.sortField, ascending: fileList.sortAscending)
+        if isSearchCard { refresh() }
+    }
+
+    /// size 为逻辑尺寸（未乘画布缩放），此处换算为屏幕帧尺寸
+    func setCardSize(_ size: NSSize) {
+        var f = frame
+        f.size = NSSize(width: size.width * zoomScale, height: size.height * zoomScale)
+        frame = f
+        resizeHandle.needsDisplay = true
+    }
+
+    func applyTheme(colors: ThemeColors, style: AppearanceStyle, compact: Bool, sortField: SortField, ascending: Bool) {
+        self.colors = colors
+        self.style = style
+        self.compact = compact
+        fileList.applyTheme(colors, accent: branchColor, sortField: sortField, ascending: ascending)
+        fileList.compact = compact
+        layer?.cornerRadius = style == .floating ? 14 : (style == .sunken ? 8 : 10)
+        layer?.borderWidth = highlighted ? 3.5 : 2
+        layer?.borderColor = branchColor.withAlphaComponent(0.92).cgColor
+        resizeHandle.isHidden = compact || isMaximized
+        layer?.backgroundColor = (style == .floating ? colors.card.withAlphaComponent(0.9) : colors.card).cgColor
+        layer?.masksToBounds = false
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = style == .floating ? 0.28 : 0.12
+        layer?.shadowRadius = style == .floating ? 18 : 6
+        layer?.shadowOffset = NSSize(width: 0, height: -3)
+        header.updateButtonColors(colors.secondary)
+        header.updateSearchCardState(isSearchCard, pinned: isPinned)
+        header.needsDisplay = true
+        syncFilterButton()
+    }
+
+    private func syncFilterButton() {
+        header?.updateFilterState(active: fileList.isFilterActive, color: branchColor, secondary: colors.secondary)
+    }
+
+    func drawCardHeader(_ view: NSView) {
+        colors.cardHeader.setFill()
+        view.bounds.fill()
+        colors.separator.setFill()
+        NSRect(x: 0, y: 0, width: view.bounds.width, height: 1).fill()
+
+        let title: String
+        let icon: NSImage
+        if isSearchCard {
+            title = "搜索：\(searchQuery ?? "")"
+            icon = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "搜索") ?? NSImage()
+        } else {
+            title = nodeURL.lastPathComponent.isEmpty ? nodeURL.path : nodeURL.lastPathComponent
+            icon = NSWorkspace.shared.icon(forFile: nodeURL.path)
+        }
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: AppFonts.font(13, weight: .semibold),
+            .foregroundColor: colors.primary
+        ]
+        let countAttrs: [NSAttributedString.Key: Any] = [
+            .font: AppFonts.font(11.5),
+            .foregroundColor: colors.secondary
+        ]
+        let count = "\(itemCount)" as NSString
+        let cw = count.size(withAttributes: countAttrs).width
+
+        // 按左右按钮实际占位预留安全区，标题与计数作为一个整体居中，避免与按钮或彼此重叠
+        let leftReserve: CGFloat = 8 + 22 + 4 + 20 + 4 + 22
+        let rightReserve: CGFloat = 6 + 24 + (isSearchCard ? 2 + 22 + 2 + 22 : 0)
+        let available = max(60, view.bounds.width - leftReserve - rightReserve - 16)
+        let maxTitleW = max(40, available - 16 - 6 - 8 - cw)
+        let nsTitle = title as NSString
+        var displayTitle = nsTitle
+        var titleWidth = nsTitle.size(withAttributes: attrs).width
+        if titleWidth > maxTitleW {
+            var lo = 0, hi = nsTitle.length
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2
+                let candidate = nsTitle.substring(to: mid) + "…"
+                if (candidate as NSString).size(withAttributes: attrs).width <= maxTitleW {
+                    lo = mid
+                } else {
+                    hi = mid - 1
+                }
+            }
+            displayTitle = (nsTitle.substring(to: lo) + "…") as NSString
+            titleWidth = displayTitle.size(withAttributes: attrs).width
+        }
+        let totalW: CGFloat = 16 + 6 + titleWidth + 8 + cw
+        let startX = view.bounds.midX - totalW / 2
+        let iconRect = NSRect(x: startX, y: 10, width: 16, height: 16)
+        if isSearchCard {
+            let tinted = icon.copy() as? NSImage
+            tinted?.isTemplate = true
+            branchColor.setFill()
+            NSRect(x: iconRect.minX + 2, y: iconRect.minY + 2, width: 12, height: 12).fill()
+            tinted?.draw(in: iconRect)
+        } else {
+            icon.draw(in: iconRect)
+        }
+        displayTitle.draw(
+            in: NSRect(x: iconRect.maxX + 6, y: 9.5, width: titleWidth + 2, height: 18),
+            withAttributes: attrs
+        )
+        count.draw(in: NSRect(x: iconRect.maxX + 6 + titleWidth + 8, y: 10.5, width: cw + 4, height: 16),
+                   withAttributes: countAttrs)
+    }
+
+    func updateNodeURL(_ url: URL) {
+        guard !isSearchCard else { return }
+        nodeURL = url
+        fileList.directoryURL = url
+        fileList.reload()
+    }
+
+    /// 搜索结果卡片按保存的查询条件重新检索；普通卡片刷新目录
+    func refresh() {
+        guard isSearchCard, let q = searchQuery else { fileList.reload(); return }
+        let scope = FileSearchScope(rawValue: searchScope ?? "") ?? .openCards
+        let roots = searchRoots.map { URL(fileURLWithPath: $0) }
+        FileSearchEngine.shared.search(query: q, scope: scope, roots: roots,
+                                       includeContent: includeContent,
+                                       cancelPrevious: false) { [weak self] hits, _ in
+            guard let self = self else { return }
+            let items = hits.map { FileEntry(url: $0.url, name: $0.name, isDirectory: $0.isDirectory,
+                                             size: $0.size, modified: $0.modified) }
+            self.fileList.setExternalEntries(items)
+            self.itemCount = self.fileList.entries.count
+            self.header.needsDisplay = true
+        }
+    }
+
+    // MARK: - FileListViewDelegate
+
+    func fileListView(_ view: FileListView, didOpenFolder url: URL, from nodeID: UUID) {
+        delegate?.nodeView(self, didOpenFolder: url)
+    }
+
+    func fileListViewDidChange(_ view: FileListView) {
+        itemCount = view.entries.count
+        header.needsDisplay = true
+        delegate?.nodeViewDidChange(self)
+    }
+
+    func fileListView(_ view: FileListView, didSelect urls: [URL]) {
+        delegate?.nodeView(self, didSelect: urls)
+    }
+
+    func fileListView(_ view: FileListView, didRequestSort field: SortField) {
+        delegate?.nodeView(self, didRequestSort: field)
+    }
+
+    func fileListView(_ view: FileListView, didChangeFilter kind: FileFilterKind, ext: String?) {
+        delegate?.nodeView(self, didChangeFilter: kind, ext: ext)
+    }
+
+    func fileListView(_ view: FileListView, didResizeColumns sizeWidth: CGFloat?, dateWidth: CGFloat?) {
+        delegate?.nodeView(self, didResizeColumns: sizeWidth, dateWidth: dateWidth)
+    }
+
+    // MARK: - 拖拽目标
+
+    private func extractDrop(_ info: NSDraggingInfo) -> (urls: [URL], source: UUID?) {
+        let pb = info.draggingPasteboard
+        var urls: [URL] = []
+        if let items = pb.pasteboardItems {
+            for item in items {
+                if let str = item.string(forType: .fileURL), let url = URL(string: str) {
+                    urls.append(url)
+                } else if let str = item.string(forType: .string), let url = URL(string: str), url.isFileURL {
+                    urls.append(url)
+                }
+            }
+        }
+        let source = pb.string(forType: internalDragType).flatMap { UUID(uuidString: $0) }
+        return (urls, source)
+    }
+
+    private func dropOperation(_ info: NSDraggingInfo) -> NSDragOperation {
+        if NSEvent.modifierFlags.contains(.option) { return .copy }
+        if info.draggingSourceOperationMask.contains(.move) { return .move }
+        if info.draggingSourceOperationMask.contains(.copy) { return .copy }
+        return []
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard !isSearchCard, !extractDrop(sender).urls.isEmpty else { return [] }
+        highlighted = true
+        return dropOperation(sender)
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard !isSearchCard, !extractDrop(sender).urls.isEmpty else { return [] }
+        highlighted = true
+        return dropOperation(sender)
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        highlighted = false
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        !isSearchCard && !extractDrop(sender).urls.isEmpty
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        highlighted = false
+        let (urls, source) = extractDrop(sender)
+        guard !urls.isEmpty else { return false }
+        let copy = dropOperation(sender) == .copy
+        delegate?.nodeView(self, didDropFiles: urls, from: source, copy: copy)
+        return true
+    }
+
+    override func concludeDragOperation(_ sender: NSDraggingInfo?) {
+        highlighted = false
+    }
+}

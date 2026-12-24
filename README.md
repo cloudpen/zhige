@@ -1,0 +1,70 @@
+# 枝格 Zhige
+
+面向 macOS 的画布式树状文件管理器。以卡片并排呈现目录的父子关系，用同色导线连接分支，让多级目录的对照与整理在一个可缩放的画布上完成。
+
+## 项目简介
+
+传统文件管理器依靠侧栏折叠与标签页切换，在同时照看多个层级时容易丢失上下文。枝格把目录树摊开：每打开一个文件夹，画布上就多出一张卡片，子目录以新卡片接续，父子之间由导线相连；被打开的目录整行铺以分支色淡背景，导线与子卡边框同色，层级关系一眼可辨。
+
+功能按五个板块组织：
+
+1. **画布树状浏览**：向右展开、向下展开、星形放射、手动摆放四种排布；开合带缓动动画；卡片可自由调节宽高、拖动列宽，画布支持缩放、平移、小地图与适配全部。
+2. **文件直接操作**：双击文件夹展开分支、双击文件调用系统默认程序；空格快速查看；拖拽移动、按住 Option 复制；右键提供打开方式、压缩与解压缩、在此处打开终端；删除与移动前弹出确认框，目录变动由 kqueue 实时刷新。
+3. **全文检索**：输入完毕按回车开始检索，覆盖文件名、目录名、文件内容与 `tag:` 标签语法，结果不设条数上限；结果须由用户选择后打开，也可固定为独立卡片并最小化，固定卡刷新不受检索面板关闭影响。
+4. **视图与外观**：主题跟随系统明暗，另备多种卡片配色、16 色蓝起始分支色、画布底纹与子分支继承配色，可联动 Finder 标签色；字号 9–16 pt 及自定义；所有卡片均可最小化，最大化一张卡片时其余卡片暗淡且不可操作。
+5. **侧栏与卷管理**：工作区、文件夹视图、收藏、位置、标签分区可按需显隐；外置磁盘、U 盘与 DMG 安装包挂载后自动出现，行尾常显退出按钮；主窗口无可见标题栏，单击顶部拖动、双击顶部最大化与恢复。
+
+## 灵感来源
+
+直接灵感来自 macOS 上的文件管理器 **Trellis**：将目录层级以卡片与导线铺陈在画布上，让父子关系不再藏在折叠树里。枝格沿用了这一视觉范式，并补上了分支同色联动、开合动画、可固定的搜索结果卡、侧栏项目配置、Finder 标签色与卷退出等能力。
+
+交互细节参照 macOS Finder：侧栏彩色分区图标、红黄绿窗口按钮顺序、空格快速查看、Finder 标签色、拖放与废纸篓语义、双击标题栏缩放窗口。配色取低饱和晴蓝起点与宣纸质感，界面文字遵循黑体、宋体、仿宋一类字体，不使用楷体。
+
+## 技术实现
+
+| 层面 | 采用的技术与实现 |
+| --- | --- |
+| 语言与界面 | Swift 5 + AppKit，纯代码构建 UI，无 Storyboard 与 XIB；`NSWindow`、`NSView`、`NSTableView`、`NSScrollView`、`NSSegmentedControl`、`NSMenu` |
+| 图形绘制 | CoreGraphics 自绘分支导线、整行高亮、卡片边框、最小化图标与小地图；翻转坐标系画布与缩放平移变换；SF Symbols 配合 `NSImage.SymbolConfiguration(paletteColors:)` 渲染彩色侧栏图标 |
+| 文件监听 | `DirectoryWatcher.swift` 基于 kqueue 监听目录变动，删除与移动同步刷新，并兼容废纸篓操作 |
+| 全文检索 | `FileSearch.swift` 调用 `/usr/bin/mdfind -0 -onlyin` 使用 Spotlight 索引，支持 `tag:` 与高级查询、评分排序、命中高亮；`NSMetadataQuery` 在本机返回 0 条，故改用命令行 `mdfind`，先交付部分结果再补齐完整结果 |
+| Finder 标签色 | `FinderColors.swift` 读取扩展属性 `com.apple.metadata:_kMDItemUserTags` 与 `com.apple.finder.plist` 的标签偏好，将七色映射到分支导线、行高亮与列表色点 |
+| 系统能力 | Quick Look / QuickLookUI 实现空格预览；`NSWorkspace` 处理默认程序、打开方式、终端、压缩解压与卷卸载；监听 `didMountNotification` / `didUnmountNotification` 实时更新侧栏 |
+| 动画 | `Timer` 以 60 fps 驱动目录开合与卡片最大化、恢复的缓动过渡 |
+| 配置持久化 | 工作区以 JSON 存于 `~/Library/Application Support/BranchCanvas/workspaces.json`，新增字段均兼容旧配置解码；侧栏显示项目独立持久化 |
+| 构建打包 | `build.sh` 调用 `swiftc -O` 编译 `src/*.swift`，链接 AppKit、QuickLook、QuickLookUI，生成 `枝格.app`；`make_icon.py` 生成 `AppIcon.icns` |
+
+## 构建与运行
+
+需要 macOS 13.0 及以上，并安装 Xcode 命令行工具（`xcode-select --install`）。
+
+```bash
+./build.sh
+open build/枝格.app
+```
+
+## 目录结构
+
+```text
+src/             Swift 源码（13 个文件）
+Info.plist       应用元数据
+AppIcon.icns     应用图标
+build.sh         编译打包脚本
+make_icon.py     图标生成脚本
+```
+
+## 常用快捷键
+
+| 操作 | 快捷键 |
+| --- | --- |
+| 打开文件夹 | ⌘O |
+| 聚焦搜索框 | ⇧⌘F |
+| 向右 / 向下 / 星形 / 手动排布 | ⌘1 / ⌘2 / ⌘3 / ⌘4 |
+| 缩小 / 放大 / 适配画布 | ⌘－ / ⌘＋ / ⌘0 |
+| 显示或隐藏侧栏 | ⌘\ |
+| 快速查看选中文件 | 空格 |
+| 查看快捷键一览 | 按住 Control |
+
+## 许可
+
+MIT License，详见 [LICENSE](LICENSE)。

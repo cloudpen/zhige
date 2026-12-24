@@ -1,0 +1,486 @@
+import AppKit
+
+// MARK: - 外观与排布枚举
+
+enum LayoutMode: String, Codable, CaseIterable {
+    case treeRight = "向右展开"
+    case treeDown = "向下展开"
+    case radial = "星形放射"
+    case manual = "手动摆放"
+}
+
+enum AppearanceStyle: String, Codable, CaseIterable {
+    case classic = "经典"
+    case floating = "悬浮"
+    case sunken = "嵌合"
+}
+
+enum CanvasTheme: String, Codable, CaseIterable {
+    case system = "跟随系统"
+    case dark = "深色"
+    case light = "浅色"
+
+    /// 实际生效的明暗模式；跟随系统时按当前系统外观解析
+    var resolvedIsDark: Bool {
+        switch self {
+        case .dark: return true
+        case .light: return false
+        case .system:
+            let appearance = NSApp?.effectiveAppearance ?? NSAppearance.currentDrawing()
+            return appearance.name.rawValue.localizedCaseInsensitiveContains("dark")
+        }
+    }
+}
+
+enum BackgroundPattern: String, Codable, CaseIterable {
+    case dots = "点阵"
+    case grid = "网格"
+    case crosses = "十字"
+}
+
+/// 卡片配色方案（在明暗主题基础上叠加色调，宣纸原色为默认）
+enum CardPalette: String, Codable, CaseIterable {
+    case paper = "宣纸原色"
+    case mist = "雾蓝"
+    case celadon = "青瓷"
+    case mauve = "藕荷"
+    case sandstone = "砂岩"
+    case slate = "岩灰"
+    case ink = "墨玉"
+
+    /// 浅色 / 深色下的 (色调, 卡片混合比, 表头混合比, 画布混合比)
+    var tints: (light: (NSColor, CGFloat, CGFloat, CGFloat),
+                dark: (NSColor, CGFloat, CGFloat, CGFloat)) {
+        switch self {
+        case .paper:
+            return ((.clear, 0, 0, 0), (.clear, 0, 0, 0))
+        case .mist:
+            return ((NSColor(srgbRed: 0.72, green: 0.82, blue: 0.92, alpha: 1), 0.58, 0.72, 0.18),
+                    (NSColor(srgbRed: 0.16, green: 0.27, blue: 0.39, alpha: 1), 0.52, 0.62, 0.16))
+        case .celadon:
+            return ((NSColor(srgbRed: 0.78, green: 0.89, blue: 0.82, alpha: 1), 0.55, 0.68, 0.16),
+                    (NSColor(srgbRed: 0.16, green: 0.31, blue: 0.24, alpha: 1), 0.50, 0.60, 0.14))
+        case .mauve:
+            return ((NSColor(srgbRed: 0.90, green: 0.80, blue: 0.88, alpha: 1), 0.52, 0.66, 0.16),
+                    (NSColor(srgbRed: 0.31, green: 0.21, blue: 0.30, alpha: 1), 0.48, 0.58, 0.14))
+        case .sandstone:
+            return ((NSColor(srgbRed: 0.94, green: 0.85, blue: 0.72, alpha: 1), 0.55, 0.68, 0.18),
+                    (NSColor(srgbRed: 0.34, green: 0.26, blue: 0.18, alpha: 1), 0.48, 0.58, 0.14))
+        case .slate:
+            return ((NSColor(srgbRed: 0.82, green: 0.84, blue: 0.86, alpha: 1), 0.60, 0.72, 0.20),
+                    (NSColor(srgbRed: 0.21, green: 0.23, blue: 0.26, alpha: 1), 0.50, 0.60, 0.15))
+        case .ink:
+            return ((NSColor(srgbRed: 0.13, green: 0.15, blue: 0.17, alpha: 1), 0.96, 0.96, 0.06),
+                    (NSColor(srgbRed: 0.09, green: 0.14, blue: 0.14, alpha: 1), 0.92, 0.92, 0.10))
+        }
+    }
+}
+
+enum SortField: String, Codable, CaseIterable {
+    case name = "Name"
+    case size = "Size"
+    case date = "Date Modified"
+}
+
+enum FileFilterKind: String, Codable, CaseIterable {
+    case all = "全部"
+    case folders = "文件夹"
+    case images = "图片"
+    case documents = "文档"
+    case media = "音视频"
+    case archives = "压缩包"
+    case code = "代码"
+    case other = "其他"
+
+    func matches(_ entry: FileEntry) -> Bool {
+        switch self {
+        case .all: return true
+        case .folders: return entry.isDirectory
+        default:
+            if entry.isDirectory { return false }
+            let ext = entry.url.pathExtension.lowercased()
+            switch self {
+            case .images:
+                return ["jpg", "jpeg", "png", "gif", "heic", "heif", "webp", "tif", "tiff",
+                        "bmp", "svg", "ico", "avif", "psd", "ai", "eps"].contains(ext)
+            case .documents:
+                return ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md",
+                        "rtf", "pages", "numbers", "keynote", "csv", "epub", "odt", "ods",
+                        "odp", "tex", "log"].contains(ext)
+            case .media:
+                return ["mp4", "mov", "m4v", "mkv", "avi", "webm", "flv", "wmv", "mp3",
+                        "wav", "aac", "flac", "m4a", "ogg", "aiff", "aif", "opus", "mid", "midi"].contains(ext)
+            case .archives:
+                return ["zip", "7z", "rar", "tar", "gz", "bz2", "xz", "tgz", "dmg", "iso", "pkg", "deb", "apk"].contains(ext)
+            case .code:
+                return ["swift", "m", "mm", "h", "c", "cpp", "cc", "hpp", "java", "kt", "py",
+                        "js", "jsx", "ts", "tsx", "html", "htm", "css", "scss", "less", "json",
+                        "jsonc", "xml", "plist", "yaml", "yml", "toml", "ini", "conf", "sh",
+                        "zsh", "bash", "sql", "go", "rb", "php", "rs", "vue", "svelte", "gradle",
+                        "dockerfile", "makefile", "ipynb", "r", "lua", "scala", "dart"].contains(ext)
+            case .other:
+                return true
+            case .all, .folders:
+                return false
+            }
+        }
+    }
+}
+
+// MARK: - 分支色板（莫兰迪色系，贴近参考图的橙与蓝）
+
+struct Palette {
+    /// 以晴蓝起始，按色相错开排列，保证相邻分支颜色辨识度
+    static let colors: [(String, NSColor)] = [
+        ("晴蓝", NSColor(srgbRed: 0.27, green: 0.53, blue: 0.82, alpha: 1)),
+        ("青瓷", NSColor(srgbRed: 0.35, green: 0.66, blue: 0.60, alpha: 1)),
+        ("陶土橙", NSColor(srgbRed: 0.81, green: 0.49, blue: 0.27, alpha: 1)),
+        ("藕荷", NSColor(srgbRed: 0.65, green: 0.50, blue: 0.72, alpha: 1)),
+        ("苔绿", NSColor(srgbRed: 0.47, green: 0.64, blue: 0.43, alpha: 1)),
+        ("绛红", NSColor(srgbRed: 0.79, green: 0.38, blue: 0.42, alpha: 1)),
+        ("赭石", NSColor(srgbRed: 0.73, green: 0.59, blue: 0.35, alpha: 1)),
+        ("靛青", NSColor(srgbRed: 0.32, green: 0.42, blue: 0.70, alpha: 1)),
+        ("玫瑰", NSColor(srgbRed: 0.85, green: 0.52, blue: 0.62, alpha: 1)),
+        ("湖绿", NSColor(srgbRed: 0.31, green: 0.62, blue: 0.54, alpha: 1)),
+        ("琥珀", NSColor(srgbRed: 0.87, green: 0.64, blue: 0.29, alpha: 1)),
+        ("丁香", NSColor(srgbRed: 0.56, green: 0.53, blue: 0.78, alpha: 1)),
+        ("石青", NSColor(srgbRed: 0.25, green: 0.60, blue: 0.74, alpha: 1)),
+        ("橄榄", NSColor(srgbRed: 0.56, green: 0.62, blue: 0.37, alpha: 1)),
+        ("栗棕", NSColor(srgbRed: 0.61, green: 0.44, blue: 0.34, alpha: 1)),
+        ("雾蓝", NSColor(srgbRed: 0.46, green: 0.69, blue: 0.88, alpha: 1))
+    ]
+
+    static func color(_ index: Int) -> NSColor {
+        colors[abs(index) % colors.count].1
+    }
+}
+
+// MARK: - 节点、工作区与多工作区容器
+
+struct CanvasNode: Codable, Identifiable {
+    var id: UUID = UUID()
+    var path: String
+    var x: Double
+    var y: Double
+    var colorIndex: Int
+    var parentID: UUID?
+    var pinned: Bool = false
+    var width: Double = 456
+    var height: Double = 432
+    var filterKind: FileFilterKind = .all
+    var filterExtension: String? = nil
+    var sizeColumnWidth: Double? = nil
+    var dateColumnWidth: Double? = nil
+    /// 非空表示该卡片为「搜索结果卡片」，内容为检索命中列表而非目录条目
+    var searchQuery: String? = nil
+    var searchScope: String? = nil
+    var searchRoots: [String] = []
+    var includeContent: Bool = false
+    /// 搜索卡片最小化后以图标形式停留在画布上
+    var minimized: Bool = false
+
+    var isSearchCard: Bool { searchQuery != nil }
+
+    var url: URL { URL(fileURLWithPath: path) }
+    var name: String { url.lastPathComponent.isEmpty ? path : url.lastPathComponent }
+    var size: NSSize { NSSize(width: CGFloat(width), height: CGFloat(height)) }
+
+    init(path: String, x: Double = 80, y: Double = 80, colorIndex: Int = 0, parentID: UUID? = nil) {
+        self.path = path
+        self.x = x
+        self.y = y
+        self.colorIndex = colorIndex
+        self.parentID = parentID
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, path, x, y, colorIndex, parentID, pinned, width, height
+        case filterKind, filterExtension, sizeColumnWidth, dateColumnWidth
+        case searchQuery, searchScope, searchRoots, includeContent, minimized
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        path = try c.decode(String.self, forKey: .path)
+        x = try c.decodeIfPresent(Double.self, forKey: .x) ?? 80
+        y = try c.decodeIfPresent(Double.self, forKey: .y) ?? 80
+        colorIndex = try c.decodeIfPresent(Int.self, forKey: .colorIndex) ?? 0
+        parentID = try c.decodeIfPresent(UUID.self, forKey: .parentID)
+        pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+        width = try c.decodeIfPresent(Double.self, forKey: .width) ?? 456
+        height = try c.decodeIfPresent(Double.self, forKey: .height) ?? 432
+        filterKind = try c.decodeIfPresent(FileFilterKind.self, forKey: .filterKind) ?? .all
+        filterExtension = try c.decodeIfPresent(String.self, forKey: .filterExtension)
+        sizeColumnWidth = try c.decodeIfPresent(Double.self, forKey: .sizeColumnWidth)
+        dateColumnWidth = try c.decodeIfPresent(Double.self, forKey: .dateColumnWidth)
+        searchQuery = try c.decodeIfPresent(String.self, forKey: .searchQuery)
+        searchScope = try c.decodeIfPresent(String.self, forKey: .searchScope)
+        searchRoots = try c.decodeIfPresent([String].self, forKey: .searchRoots) ?? []
+        includeContent = try c.decodeIfPresent(Bool.self, forKey: .includeContent) ?? false
+        minimized = try c.decodeIfPresent(Bool.self, forKey: .minimized) ?? false
+    }
+}
+
+struct Workspace: Codable {
+    var id: UUID = UUID()
+    var name: String = "Workspace 1"
+    var nodes: [CanvasNode] = []
+    var panX: Double = 0
+    var panY: Double = 0
+    var zoom: Double = 1
+    var layoutMode: LayoutMode = .treeRight
+    var appearance: AppearanceStyle = .classic
+    var theme: CanvasTheme = .dark
+    var cardPalette: CardPalette = .paper
+    var pattern: BackgroundPattern = .dots
+    var tintSubfolders: Bool = false
+    var allowFinderColors: Bool = false
+    var favorites: [String] = []
+    var recents: [String] = []
+    var sortField: SortField = .date
+    var sortAscending: Bool = false
+    var updatedAt: Date = Date()
+
+    init() {}
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, nodes, panX, panY, zoom, layoutMode, appearance, theme, cardPalette, pattern
+        case tintSubfolders, allowFinderColors, favorites, recents, sortField, sortAscending, updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Workspace 1"
+        nodes = try c.decodeIfPresent([CanvasNode].self, forKey: .nodes) ?? []
+        panX = try c.decodeIfPresent(Double.self, forKey: .panX) ?? 0
+        panY = try c.decodeIfPresent(Double.self, forKey: .panY) ?? 0
+        zoom = try c.decodeIfPresent(Double.self, forKey: .zoom) ?? 1
+        layoutMode = try c.decodeIfPresent(LayoutMode.self, forKey: .layoutMode) ?? .treeRight
+        appearance = try c.decodeIfPresent(AppearanceStyle.self, forKey: .appearance) ?? .classic
+        theme = try c.decodeIfPresent(CanvasTheme.self, forKey: .theme) ?? .dark
+        cardPalette = try c.decodeIfPresent(CardPalette.self, forKey: .cardPalette) ?? .paper
+        pattern = try c.decodeIfPresent(BackgroundPattern.self, forKey: .pattern) ?? .dots
+        tintSubfolders = try c.decodeIfPresent(Bool.self, forKey: .tintSubfolders) ?? false
+        allowFinderColors = try c.decodeIfPresent(Bool.self, forKey: .allowFinderColors) ?? false
+        favorites = try c.decodeIfPresent([String].self, forKey: .favorites) ?? []
+        recents = try c.decodeIfPresent([String].self, forKey: .recents) ?? []
+        sortField = try c.decodeIfPresent(SortField.self, forKey: .sortField) ?? .date
+        sortAscending = try c.decodeIfPresent(Bool.self, forKey: .sortAscending) ?? false
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+    }
+}
+
+/// 左侧边栏显示项目配置（应用级偏好，持久化于 workspaces.json）
+struct SidebarItems: Codable {
+    static let defaults: [String: Bool] = [
+        "workspaces": true, "folderViews": true, "shared": true,
+        "favorites": true, "locations": true, "tags": true,
+        "recents": true, "favHome": true, "favDesktop": true, "favDocuments": true,
+        "favDownloads": true, "favPictures": true, "favMovies": true,
+        "favMusic": true, "favApplications": true, "customFavorites": true,
+        "locICloud": true, "locHome": true, "locDisks": true, "locTrash": true
+    ]
+
+    var flags: [String: Bool] = [:]
+
+    subscript(key: String) -> Bool {
+        get { flags[key] ?? Self.defaults[key] ?? true }
+        set { flags[key] = newValue }
+    }
+
+    mutating func reset() { flags.removeAll() }
+
+    enum CodingKeys: String, CodingKey { case flags }
+    init() {}
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        flags = try c.decodeIfPresent([String: Bool].self, forKey: .flags) ?? [:]
+    }
+}
+
+struct WorkspaceCollection: Codable {
+    var workspaces: [Workspace] = []
+    var activeIndex: Int = 0
+    var fontSize: Double = 11
+    var sidebarVisible: Bool = true
+    var sidebarItems: SidebarItems = SidebarItems()
+
+    enum CodingKeys: String, CodingKey {
+        case workspaces, activeIndex, fontSize, sidebarVisible, sidebarItems
+    }
+
+    init() {}
+
+    init(workspaces: [Workspace], activeIndex: Int = 0, fontSize: Double = 11, sidebarVisible: Bool = true) {
+        self.workspaces = workspaces
+        self.activeIndex = activeIndex
+        self.fontSize = fontSize
+        self.sidebarVisible = sidebarVisible
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        workspaces = try c.decodeIfPresent([Workspace].self, forKey: .workspaces) ?? []
+        activeIndex = try c.decodeIfPresent(Int.self, forKey: .activeIndex) ?? 0
+        fontSize = try c.decodeIfPresent(Double.self, forKey: .fontSize) ?? 11
+        sidebarVisible = try c.decodeIfPresent(Bool.self, forKey: .sidebarVisible) ?? true
+        sidebarItems = try c.decodeIfPresent(SidebarItems.self, forKey: .sidebarItems) ?? SidebarItems()
+    }
+}
+
+/// 全局字号：以 12pt 为基准按比例缩放到各文本位置
+enum AppFonts {
+    static var base: CGFloat = 11
+    static let reference: CGFloat = 12
+
+    static func set(_ size: Double) {
+        base = max(8, min(20, CGFloat(size)))
+    }
+
+    static func font(_ nominalSize: CGFloat, weight: NSFont.Weight = .regular) -> NSFont {
+        .systemFont(ofSize: max(7.5, nominalSize * base / reference), weight: weight)
+    }
+}
+
+// MARK: - 文件项
+
+struct FileEntry {
+    let url: URL
+    let name: String
+    let isDirectory: Bool
+    let size: Int64?
+    let modified: Date?
+
+    init(url: URL) {
+        self.url = url
+        self.name = url.lastPathComponent
+        var isDir: ObjCBool = false
+        FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+        self.isDirectory = isDir.boolValue
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        self.size = (attrs?[.size] as? NSNumber)?.int64Value
+        self.modified = attrs?[.modificationDate] as? Date
+    }
+
+    init(url: URL, name: String, isDirectory: Bool, size: Int64?, modified: Date?) {
+        self.url = url
+        self.name = name
+        self.isDirectory = isDirectory
+        self.size = size
+        self.modified = modified
+    }
+}
+
+// MARK: - 通用工具
+
+enum Formatters {
+    static func byteCount(_ value: Int64) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        formatter.allowedUnits = [.useBytes, .useKB, .useMB, .useGB, .useTB]
+        return formatter.string(fromByteCount: value)
+    }
+
+    static func absoluteDate(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "yyyy/MM/dd, HH:mm"
+        return f.string(from: date)
+    }
+
+    private static func mix(_ a: NSColor, _ b: NSColor, _ fraction: CGFloat) -> NSColor {
+        guard let ca = a.usingColorSpace(.deviceRGB), let cb = b.usingColorSpace(.deviceRGB) else { return a }
+        return NSColor(srgbRed: ca.redComponent + (cb.redComponent - ca.redComponent) * fraction,
+                       green: ca.greenComponent + (cb.greenComponent - ca.greenComponent) * fraction,
+                       blue: ca.blueComponent + (cb.blueComponent - ca.blueComponent) * fraction,
+                       alpha: 1)
+    }
+
+    static func colorForTheme(_ theme: CanvasTheme, palette: CardPalette = .paper) -> ThemeColors {
+        // 墨玉在浅色主题下也使用深色卡片，需按深色基调取文字与分隔色
+        let baseTheme: CanvasTheme = (palette == .ink && !theme.resolvedIsDark) ? .dark : theme
+        let base = baseColors(for: baseTheme)
+        guard palette != .paper else { return base }
+
+        let t = palette.tints
+        let (tint, cardMix, headerMix, canvasMix) = baseTheme.resolvedIsDark ? t.dark : t.light
+        let canvas: NSColor
+        if palette == .ink && !theme.resolvedIsDark {
+            canvas = mix(NSColor(srgbRed: 0.945, green: 0.935, blue: 0.910, alpha: 1), tint, canvasMix)
+        } else {
+            canvas = mix(base.canvas, tint, canvasMix)
+        }
+        return ThemeColors(
+            canvas: canvas,
+            sidebar: base.sidebar,
+            card: mix(base.card, tint, cardMix),
+            cardHeader: mix(base.cardHeader, tint, headerMix),
+            separator: base.separator,
+            primary: base.primary,
+            secondary: base.secondary,
+            dot: base.dot,
+            rowSelected: base.rowSelected,
+            rowStripe: base.rowStripe,
+            rowHover: base.rowHover,
+            sidebarSelected: base.sidebarSelected,
+            sidebarTint: base.sidebarTint
+        )
+    }
+
+    private static func baseColors(for theme: CanvasTheme) -> ThemeColors {
+        switch theme.resolvedIsDark {
+        case true:
+            return ThemeColors(
+                canvas: NSColor(srgbRed: 0.115, green: 0.120, blue: 0.130, alpha: 1),
+                sidebar: NSColor(srgbRed: 0.135, green: 0.140, blue: 0.150, alpha: 1),
+                card: NSColor(srgbRed: 0.135, green: 0.140, blue: 0.150, alpha: 1),
+                cardHeader: NSColor(srgbRed: 0.155, green: 0.160, blue: 0.172, alpha: 1),
+                separator: NSColor(white: 1, alpha: 0.09),
+                primary: NSColor(srgbRed: 0.92, green: 0.92, blue: 0.91, alpha: 1),
+                secondary: NSColor(srgbRed: 0.60, green: 0.61, blue: 0.63, alpha: 1),
+                dot: NSColor(white: 1, alpha: 0.11),
+                rowSelected: NSColor(srgbRed: 0.16, green: 0.29, blue: 0.44, alpha: 1),
+                rowStripe: NSColor(white: 1, alpha: 0.045),
+                rowHover: NSColor(white: 1, alpha: 0.05),
+                sidebarSelected: NSColor(srgbRed: 0.16, green: 0.29, blue: 0.44, alpha: 1),
+                sidebarTint: NSColor(srgbRed: 0.45, green: 0.28, blue: 0.18, alpha: 1)
+            )
+        case false:
+            return ThemeColors(
+                canvas: NSColor(srgbRed: 0.945, green: 0.935, blue: 0.910, alpha: 1),
+                sidebar: NSColor(srgbRed: 0.925, green: 0.915, blue: 0.892, alpha: 1),
+                card: NSColor(srgbRed: 0.985, green: 0.980, blue: 0.965, alpha: 1),
+                cardHeader: NSColor(srgbRed: 0.960, green: 0.950, blue: 0.930, alpha: 1),
+                separator: NSColor(white: 0, alpha: 0.10),
+                primary: NSColor(srgbRed: 0.18, green: 0.18, blue: 0.17, alpha: 1),
+                secondary: NSColor(srgbRed: 0.46, green: 0.45, blue: 0.43, alpha: 1),
+                dot: NSColor(white: 0, alpha: 0.12),
+                rowSelected: NSColor(srgbRed: 0.30, green: 0.48, blue: 0.66, alpha: 0.32),
+                rowStripe: NSColor(srgbRed: 0.935, green: 0.932, blue: 0.922, alpha: 1),
+                rowHover: NSColor(white: 0, alpha: 0.04),
+                sidebarSelected: NSColor(srgbRed: 0.30, green: 0.48, blue: 0.66, alpha: 0.28),
+                sidebarTint: NSColor(srgbRed: 0.78, green: 0.50, blue: 0.32, alpha: 0.35)
+            )
+        }
+    }
+}
+
+struct ThemeColors {
+    let canvas: NSColor
+    let sidebar: NSColor
+    let card: NSColor
+    let cardHeader: NSColor
+    let separator: NSColor
+    let primary: NSColor
+    let secondary: NSColor
+    let dot: NSColor
+    let rowSelected: NSColor
+    let rowStripe: NSColor
+    let rowHover: NSColor
+    let sidebarSelected: NSColor
+    let sidebarTint: NSColor
+}
+
+let internalDragType = NSPasteboard.PasteboardType("local.branchcanvas.nodefile")

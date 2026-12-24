@@ -1,0 +1,308 @@
+import AppKit
+
+protocol SidebarDelegate: AnyObject {
+    func sidebarDidSelectWorkspace(_ index: Int)
+    func sidebarDidCreateWorkspace()
+    func sidebarDidCloseWorkspace(_ index: Int)
+    func sidebarDidOpenFolder(_ path: String)
+    func sidebarDidFocusNode(_ id: UUID)
+    func sidebarDidCloseNode(_ id: UUID)
+    func sidebarDidToggleFinderColors()
+    func sidebarDidSelectFinderTag(_ name: String)
+    func sidebarDidOpenAllTags()
+    func sidebarDidOpenTrash()
+    func sidebarDidRequestItemSettings()
+    func sidebarDidEjectVolume(_ path: String)
+}
+
+enum SidebarTrailingAction {
+    case none
+    case close
+    case eject
+}
+
+enum SidebarRow {
+    case section(String)
+    case workspace(Int, String, Bool)
+    case newWorkspace
+    case newFolderView
+    case folderView(CanvasNode, Bool)
+    case shared
+    case favorite(String, String, UUID?, String) // title, path, openedNodeID, symbol
+    case locations(String, String, String)       // title, path, symbol
+    case ejectableVolume(String, String, String) // title, path, symbol
+    case trash
+    case finderColorsToggle(Bool)
+    case finderTag(String, NSColor)
+    case allTags
+
+    var isSelectable: Bool {
+        switch self {
+        case .section, .shared: return false
+        default: return true
+        }
+    }
+
+    var trailingAction: SidebarTrailingAction {
+        switch self {
+        case .workspace(let idx, _, _): return idx >= 0 ? .close : .none
+        case .folderView: return .close
+        case .ejectableVolume: return .eject
+        default: return .none
+        }
+    }
+
+    var hasCloseButton: Bool { trailingAction == .close }
+}
+
+final class SidebarView: NSView {
+    weak var delegate: SidebarDelegate?
+    var colors: ThemeColors
+    var rows: [SidebarRow] = []
+    var activeWorkspaceIndex: Int = 0
+    var activeNodeID: UUID?
+    private var hoverRow: Int = -1
+    private var pressedRow: Int = -1
+    private let rowHeight: CGFloat = 30
+    private let sectionHeight: CGFloat = 26
+
+    init(colors: ThemeColors) {
+        self.colors = colors
+        super.init(frame: .zero)
+        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var isFlipped: Bool { true }
+
+    func refresh(rows: [SidebarRow], activeWorkspaceIndex: Int, activeNodeID: UUID?) {
+        self.rows = rows
+        self.activeWorkspaceIndex = activeWorkspaceIndex
+        self.activeNodeID = activeNodeID
+        var total: CGFloat = 8
+        for row in rows { total += height(for: row) }
+        total += 12
+        frame.size = NSSize(width: frame.width, height: max(total, bounds.height))
+        needsDisplay = true
+    }
+
+    private func height(for row: SidebarRow) -> CGFloat {
+        if case .section = row { return sectionHeight }
+        return rowHeight
+    }
+
+    private func rowIndex(at y: CGFloat) -> Int {
+        var cursor: CGFloat = 8
+        for (idx, row) in rows.enumerated() {
+            let h = height(for: row)
+            if y >= cursor && y < cursor + h { return idx }
+            cursor += h
+        }
+        return -1
+    }
+
+    private func rowRect(_ idx: Int) -> NSRect {
+        var cursor: CGFloat = 8
+        for i in 0..<idx { cursor += height(for: rows[i]) }
+        return NSRect(x: 6, y: cursor, width: bounds.width - 12, height: height(for: rows[idx]))
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for t in trackingAreas { removeTrackingArea(t) }
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow], owner: self, userInfo: nil))
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        let idx = rowIndex(at: p.y)
+        if idx != hoverRow {
+            hoverRow = idx
+            needsDisplay = true
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hoverRow = -1
+        needsDisplay = true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        pressedRow = rowIndex(at: p.y)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        let idx = rowIndex(at: p.y)
+        guard idx == pressedRow, idx >= 0, idx < rows.count else { pressedRow = -1; return }
+        pressedRow = -1
+        let row = rows[idx]
+        let r = rowRect(idx)
+        if p.x > r.maxX - 26 {
+            if case .ejectableVolume(_, let path, _) = row {
+                delegate?.sidebarDidEjectVolume(path)
+                return
+            }
+            if row.hasCloseButton {
+                handle(row, closeHit: true)
+                return
+            }
+        }
+        handle(row, closeHit: false)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        delegate?.sidebarDidRequestItemSettings()
+    }
+
+    private func handle(_ row: SidebarRow, closeHit: Bool) {
+        switch row {
+        case .workspace(let idx, _, _):
+            if closeHit { delegate?.sidebarDidCloseWorkspace(idx) }
+            else { delegate?.sidebarDidSelectWorkspace(idx) }
+        case .newWorkspace:
+            delegate?.sidebarDidCreateWorkspace()
+        case .newFolderView:
+            delegate?.sidebarDidOpenFolder(NSHomeDirectory())
+        case .folderView(let node, _):
+            if closeHit { delegate?.sidebarDidCloseNode(node.id) }
+            else { delegate?.sidebarDidFocusNode(node.id) }
+        case .favorite(_, let path, let nodeID, _):
+            if let nodeID = nodeID { delegate?.sidebarDidFocusNode(nodeID) }
+            else { delegate?.sidebarDidOpenFolder(path) }
+        case .locations(_, let path, _), .ejectableVolume(_, let path, _):
+            delegate?.sidebarDidOpenFolder(path)
+        case .trash:
+            delegate?.sidebarDidOpenTrash()
+        case .finderColorsToggle:
+            delegate?.sidebarDidToggleFinderColors()
+        case .finderTag(let name, _):
+            delegate?.sidebarDidSelectFinderTag(name)
+        case .allTags:
+            delegate?.sidebarDidOpenAllTags()
+        case .section, .shared:
+            break
+        }
+    }
+
+    // MARK: - 绘制
+
+    override func draw(_ dirtyRect: NSRect) {
+        colors.sidebar.setFill()
+        bounds.fill()
+
+        for (idx, row) in rows.enumerated() {
+            let r = rowRect(idx)
+            if case .section(let title) = row {
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: AppFonts.font(11, weight: .semibold),
+                    .foregroundColor: colors.secondary
+                ]
+                (title as NSString).draw(in: NSRect(x: 14, y: r.minY + 7, width: r.width - 20, height: 16), withAttributes: attrs)
+                continue
+            }
+
+            let selected = isSelected(row)
+            if selected || hoverRow == idx {
+                let bg = selected ? colors.sidebarSelected : colors.rowHover
+                bg.setFill()
+                NSBezierPath(roundedRect: r, xRadius: 5, yRadius: 5).fill()
+            }
+
+            let (title, symbol, tint) = display(for: row)
+            let ir = NSRect(x: r.minX + 8, y: r.minY + 6, width: 18, height: 18)
+            if case .finderTag(_, let color) = row {
+                let d: CGFloat = 11
+                let dot = NSRect(x: ir.minX + 2, y: ir.midY - d / 2, width: d, height: d)
+                color.setFill()
+                NSBezierPath(ovalIn: dot).fill()
+            } else {
+                drawIcon(symbol: symbol, tint: tint, in: ir)
+            }
+
+            let textAttrs: [NSAttributedString.Key: Any] = [
+                .font: AppFonts.font(13, weight: selected ? .medium : .regular),
+                .foregroundColor: colors.primary
+            ]
+            let maxW = r.width - (row.trailingAction == .none ? 36 : 58)
+            (title as NSString).draw(in: NSRect(x: r.minX + 33, y: r.minY + 6, width: maxW, height: 18), withAttributes: textAttrs)
+
+            if row.trailingAction == .eject {
+                // 挂载卷的退出按钮常显，避免悬停才能发现
+                if let img = NSImage(systemSymbolName: "eject", accessibilityDescription: nil) {
+                    let tint = hoverRow == idx ? Palette.color(0) : colors.primary.withAlphaComponent(0.55)
+                    let icon = img.withSymbolConfiguration(
+                        NSImage.SymbolConfiguration(paletteColors: [tint])) ?? img
+                    let er = NSRect(x: r.maxX - 23, y: r.minY + 7, width: 16, height: 16)
+                    NSGraphicsContext.saveGraphicsState()
+                    icon.draw(in: er, from: .zero, operation: .sourceOver, fraction: 1,
+                              respectFlipped: true, hints: nil)
+                    NSGraphicsContext.restoreGraphicsState()
+                }
+            } else if row.hasCloseButton && (selected || hoverRow == idx) {
+                let closeAttrs: [NSAttributedString.Key: Any] = [
+                    .font: AppFonts.font(12),
+                    .foregroundColor: colors.secondary
+                ]
+                ("✕" as NSString).draw(in: NSRect(x: r.maxX - 20, y: r.minY + 6, width: 16, height: 16), withAttributes: closeAttrs)
+            }
+        }
+    }
+
+    /// 参照 macOS Finder / Trellis 侧栏的彩色、描边双色图标
+    private func drawIcon(symbol: String, tint: NSColor?, in rect: NSRect) {
+        let orange = NSColor(srgbRed: 1.000, green: 0.584, blue: 0.000, alpha: 1)
+        let blue = NSColor(srgbRed: 0.000, green: 0.478, blue: 1.000, alpha: 1)
+        let green = NSColor(srgbRed: 0.204, green: 0.784, blue: 0.349, alpha: 1)
+        let red = NSColor(srgbRed: 1.000, green: 0.231, blue: 0.188, alpha: 1)
+        let outline = colors.primary.withAlphaComponent(0.78)
+        let palette: [NSColor]
+        switch symbol {
+        case "house", "house.fill": palette = [orange]
+        case "arrow.down.circle.fill": palette = [.white, blue]
+        case "photo.fill": palette = [.white, green]
+        case "music.note": palette = [red]
+        case "folder", "folder.fill": palette = [blue]
+        case "checkmark.circle.fill": palette = [.white, NSColor.controlAccentColor]
+        default: palette = [tint ?? outline]
+        }
+        guard let img = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) else { return }
+        let cfg = NSImage.SymbolConfiguration(paletteColors: palette)
+        let colored = img.withSymbolConfiguration(cfg) ?? img
+        colored.size = rect.size
+        NSGraphicsContext.saveGraphicsState()
+        colored.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1,
+                     respectFlipped: true, hints: nil)
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
+    private func isSelected(_ row: SidebarRow) -> Bool {
+        switch row {
+        case .workspace(let idx, _, _): return idx == activeWorkspaceIndex
+        case .folderView(let node, _): return node.id == activeNodeID
+        default: return false
+        }
+    }
+
+    private func display(for row: SidebarRow) -> (String, String, NSColor?) {
+        switch row {
+        case .section: return ("", "", nil)
+        case .workspace(_, let name, _): return (name, "square.grid.2x2", nil)
+        case .newWorkspace: return ("New Workspace", "plus", nil)
+        case .newFolderView: return ("New Folder View", "plus", nil)
+        case .folderView(let node, _): return (node.name, "folder", nil)
+        case .shared: return ("Shared", "person.2", nil)
+        case .favorite(let title, _, _, let symbol): return (title, symbol, nil)
+        case .locations(let title, _, let symbol): return (title, symbol, nil)
+        case .ejectableVolume(let title, _, let symbol): return (title, symbol, nil)
+        case .trash: return ("Trash", "trash", nil)
+        case .finderColorsToggle(let on):
+            return ("Allow Finder Colors…", on ? "checkmark.circle.fill" : "tag", nil)
+        case .finderTag(let name, let color): return (name, "circle.fill", color)
+        case .allTags: return ("All Tags…", "tag", nil)
+        }
+    }
+}

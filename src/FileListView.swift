@@ -1,0 +1,1044 @@
+import AppKit
+import QuickLook
+import QuickLookUI
+import UniformTypeIdentifiers
+
+protocol FileListViewDelegate: AnyObject {
+    func fileListView(_ view: FileListView, didOpenFolder url: URL, from nodeID: UUID)
+    func fileListViewDidChange(_ view: FileListView)
+    func fileListView(_ view: FileListView, didSelect urls: [URL])
+    func fileListView(_ view: FileListView, didRequestSort field: SortField)
+    func fileListView(_ view: FileListView, didChangeFilter kind: FileFilterKind, ext: String?)
+    func fileListView(_ view: FileListView, didResizeColumns sizeWidth: CGFloat?, dateWidth: CGFloat?)
+}
+
+struct FilterAction {
+    let kind: FileFilterKind
+    let ext: String?
+}
+
+// MARK: - 三列边界（Size 与 Date Modified 可拖动，卡片放大时增量全给 Name）
+
+enum FileListColumns {
+    static var scale: CGFloat { AppFonts.base / AppFonts.reference }
+    static func defaultSizeWidth() -> CGFloat { 72 * scale }
+    static func defaultDateWidth() -> CGFloat { 132 * scale }
+    static func minNameWidth() -> CGFloat { 110 * scale }
+    static func minSizeWidth() -> CGFloat { 52 * scale }
+    static func minDateWidth() -> CGFloat { 108 * scale }
+
+    static func boundaries(for width: CGFloat, sizeWidth: CGFloat?, dateWidth: CGFloat?) -> (nameEnd: CGFloat, sizeEnd: CGFloat) {
+        let maxDate = max(minDateWidth(), width - minNameWidth() - minSizeWidth())
+        let dw = min(max(minDateWidth(), dateWidth ?? defaultDateWidth()), maxDate)
+        let sizeEnd = width - dw
+        let maxSize = max(minSizeWidth(), sizeEnd - minNameWidth())
+        let sw = min(max(minSizeWidth(), sizeWidth ?? defaultSizeWidth()), maxSize)
+        return (sizeEnd - sw, sizeEnd)
+    }
+}
+
+// MARK: - 行视图（蓝色选中 / 悬停 / 细分隔线）
+
+final class FileListRowView: NSTableRowView {
+    var rowColors: ThemeColors?
+    /// 该行已展开为子卡片时的分支色，与导线、子卡片边框同色
+    var branchColor: NSColor?
+    var rowIndex: Int = 0
+    var isDarkTheme: Bool = false
+
+    override func drawSelection(in dirtyRect: NSRect) {
+        guard let c = rowColors else { return }
+        if let bc = branchColor {
+            // 已打开分支行被选中时，仅在同一色系内略微加深，保持整行高亮色一致
+            bc.withAlphaComponent(isDarkTheme ? 0.40 : 0.32).setFill()
+            bounds.fill()
+            bc.withAlphaComponent(0.95).setFill()
+            NSRect(x: 0, y: 0, width: 3, height: bounds.height).fill()
+        } else {
+            c.rowSelected.setFill()
+            bounds.fill()
+        }
+    }
+    override func drawBackground(in dirtyRect: NSRect) {
+        guard let c = rowColors else { return }
+        c.card.setFill()
+        bounds.fill()
+        // 交替浅底色形成色带，无条目分隔线（贴近参考图）
+        if rowIndex % 2 == 1 {
+            c.rowStripe.setFill()
+            bounds.fill()
+        }
+        // 已打开的目录整行以分支色高亮，与导线、子卡片边框同色
+        if let bc = branchColor {
+            bc.withAlphaComponent(isDarkTheme ? 0.28 : 0.24).setFill()
+            bounds.fill()
+        }
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        drawBackground(in: dirtyRect)
+        if isSelected { drawSelection(in: dirtyRect) }
+    }
+}
+
+// MARK: - 单元格（单列三段式，与表头对齐）
+
+final class FileListCellView: NSTableCellView {
+    let iconView = NSImageView()
+    let tagDot = NSView()
+    let nameLabel = NSTextField(labelWithString: "")
+    let sizeLabel = NSTextField(labelWithString: "")
+    let dateLabel = NSTextField(labelWithString: "")
+    var sizeWidth: CGFloat?
+    var dateWidth: CGFloat?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        iconView.imageScaling = .scaleProportionallyDown
+        nameLabel.lineBreakMode = .byTruncatingMiddle
+        sizeLabel.alignment = .right
+        dateLabel.alignment = .left
+        tagDot.wantsLayer = true
+        tagDot.layer?.cornerRadius = 4
+        tagDot.isHidden = true
+
+        addSubview(iconView)
+        addSubview(tagDot)
+        addSubview(nameLabel)
+        addSubview(sizeLabel)
+        addSubview(dateLabel)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        let w = bounds.width
+        let h = bounds.height
+        let y = (h - 18) / 2
+        let (nameEnd, sizeEnd) = FileListColumns.boundaries(for: w, sizeWidth: sizeWidth, dateWidth: dateWidth)
+        iconView.frame = NSRect(x: 10, y: y, width: 18, height: 18)
+        tagDot.frame = NSRect(x: 30, y: (h - 7) / 2, width: 7, height: 7)
+        nameLabel.frame = NSRect(x: 41, y: y - 1, width: max(40, nameEnd - 47), height: 20)
+        sizeLabel.frame = NSRect(x: nameEnd + 4, y: y - 1, width: max(30, sizeEnd - nameEnd - 8), height: 20)
+        dateLabel.frame = NSRect(x: sizeEnd + 6, y: y - 1, width: max(40, w - sizeEnd - 12), height: 20)
+    }
+
+    func apply(_ entry: FileEntry, colors: ThemeColors, selected: Bool) {
+        iconView.image = IconCache.shared.icon(for: entry.url, isDirectory: entry.isDirectory)
+        if FinderColors.enabled, let tagColor = FinderColors.primaryColor(for: entry.url) {
+            tagDot.isHidden = false
+            tagDot.layer?.backgroundColor = tagColor.cgColor
+        } else {
+            tagDot.isHidden = true
+        }
+        nameLabel.stringValue = entry.name
+        nameLabel.font = AppFonts.font(13.5, weight: .regular)
+        nameLabel.textColor = colors.primary
+        sizeLabel.stringValue = entry.isDirectory ? "--" : (entry.size.map { Formatters.byteCount($0) } ?? "--")
+        sizeLabel.font = AppFonts.font(11.5)
+        sizeLabel.textColor = colors.secondary
+        dateLabel.stringValue = entry.modified.map { Formatters.absoluteDate($0) } ?? ""
+        dateLabel.font = AppFonts.font(11.5)
+        dateLabel.textColor = colors.secondary
+    }
+}
+
+final class IconCache {
+    static let shared = IconCache()
+    private let cache = NSCache<NSString, NSImage>()
+    func icon(for url: URL, isDirectory: Bool) -> NSImage {
+        let key = url.path as NSString
+        if let cached = cache.object(forKey: key) { return cached }
+        let image = NSWorkspace.shared.icon(forFile: url.path)
+        image.size = NSSize(width: 18, height: 18)
+        cache.setObject(image, forKey: key)
+        return image
+    }
+}
+
+// MARK: - 表头（Name | Size | Date Modified ∨）
+
+final class FileListHeaderView: NSView {
+    var colors: ThemeColors
+    var accent: NSColor
+    var sortField: SortField = .date
+    var ascending: Bool = false
+    var sizeWidth: CGFloat?
+    var dateWidth: CGFloat?
+    var onSort: ((SortField) -> Void)?
+    var onColumnResize: ((CGFloat?, CGFloat?) -> Void)?
+    var onColumnResizeEnd: (() -> Void)?
+
+    private var dragging: Int?
+    private var dragStartX: CGFloat = 0
+    private var dragOrigSize: CGFloat = 0
+    private var dragOrigDate: CGFloat = 0
+    private var hovered: Int?
+
+    init(colors: ThemeColors, accent: NSColor) {
+        self.colors = colors
+        self.accent = accent
+        super.init(frame: .zero)
+        wantsLayer = true
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func dividerHit(_ x: CGFloat) -> Int? {
+        let (nameEnd, sizeEnd) = FileListColumns.boundaries(for: bounds.width, sizeWidth: sizeWidth, dateWidth: dateWidth)
+        if abs(x - nameEnd) <= 5 { return 0 }
+        if abs(x - sizeEnd) <= 5 { return 1 }
+        return nil
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow], owner: self, userInfo: nil))
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let x = convert(event.locationInWindow, from: nil).x
+        let hit = dividerHit(x)
+        if hit != hovered {
+            hovered = hit
+            window?.invalidateCursorRects(for: self)
+            needsDisplay = true
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if hovered != nil {
+            hovered = nil
+            window?.invalidateCursorRects(for: self)
+            needsDisplay = true
+        }
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        let (nameEnd, sizeEnd) = FileListColumns.boundaries(for: bounds.width, sizeWidth: sizeWidth, dateWidth: dateWidth)
+        for x in [nameEnd, sizeEnd] {
+            addCursorRect(NSRect(x: x - 5, y: 0, width: 10, height: bounds.height), cursor: .resizeLeftRight)
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let x = convert(event.locationInWindow, from: nil).x
+        if let hit = dividerHit(x) {
+            dragging = hit
+            dragStartX = event.locationInWindow.x
+            let (nameEnd, sizeEnd) = FileListColumns.boundaries(for: bounds.width, sizeWidth: sizeWidth, dateWidth: dateWidth)
+            dragOrigSize = sizeEnd - nameEnd
+            dragOrigDate = bounds.width - sizeEnd
+            needsDisplay = true
+            return
+        }
+        let (nameEnd, sizeEnd) = FileListColumns.boundaries(for: bounds.width, sizeWidth: sizeWidth, dateWidth: dateWidth)
+        if x < nameEnd { onSort?(.name) }
+        else if x < sizeEnd { onSort?(.size) }
+        else { onSort?(.date) }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let hit = dragging else { return }
+        let delta = event.locationInWindow.x - dragStartX
+        if hit == 0 {
+            onColumnResize?(max(FileListColumns.minSizeWidth(), dragOrigSize - delta), dragOrigDate)
+        } else {
+            onColumnResize?(dragOrigSize, max(FileListColumns.minDateWidth(), dragOrigDate - delta))
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if dragging != nil { onColumnResizeEnd?() }
+        dragging = nil
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        colors.cardHeader.setFill()
+        bounds.fill()
+        colors.separator.withAlphaComponent(0.55).setFill()
+        NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
+
+        let base: [NSAttributedString.Key: Any] = [
+            .font: AppFonts.font(11.5, weight: .regular),
+            .foregroundColor: colors.secondary
+        ]
+        let (nameEnd, sizeEnd) = FileListColumns.boundaries(for: bounds.width, sizeWidth: sizeWidth, dateWidth: dateWidth)
+
+        ("Name" as NSString).draw(in: NSRect(x: 37, y: 8, width: max(20, nameEnd - 43), height: 18), withAttributes: base)
+        let sizeTitle = "Size" as NSString
+        let sizeTitleWidth = sizeTitle.size(withAttributes: base).width
+        sizeTitle.draw(in: NSRect(x: sizeEnd - 4 - sizeTitleWidth, y: 8, width: sizeTitleWidth + 2, height: 18), withAttributes: base)
+
+        let arrow = sortField == .date ? (ascending ? " ∧" : " ∨") : ""
+        ("Date Modified" + arrow as NSString).draw(
+            in: NSRect(x: sizeEnd + 6, y: 8, width: max(40, bounds.width - sizeEnd - 12), height: 18), withAttributes: base
+        )
+        for (idx, x) in [nameEnd, sizeEnd].enumerated() {
+            let active = dragging == idx || (dragging == nil && hovered == idx)
+            (active ? accent.withAlphaComponent(0.9) : colors.separator).setFill()
+            NSRect(x: x, y: 6, width: active ? 2 : 1, height: 20).fill()
+        }
+    }
+}
+
+// MARK: - 支持空格快速查看的表格
+
+final class FileListTableView: NSTableView {
+    var onQuickLook: (() -> Void)?
+    private(set) var contextRow: Int = -1
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func rightMouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        contextRow = row(at: p)
+        if contextRow >= 0 && !selectedRowIndexes.contains(contextRow) {
+            selectRowIndexes(IndexSet(integer: contextRow), byExtendingSelection: false)
+        }
+        super.rightMouseDown(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 49 { // 空格键
+            onQuickLook?()
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? { menu }
+
+    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel) -> Bool { true }
+
+    override func beginPreviewPanelControl(_ panel: QLPreviewPanel) {
+        panel.dataSource = QuickLookCenter.shared
+        panel.delegate = QuickLookCenter.shared
+    }
+
+    override func endPreviewPanelControl(_ panel: QLPreviewPanel) {}
+}
+
+// MARK: - 文件列表
+
+final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSDraggingSource, NSMenuDelegate {
+    let nodeID: UUID
+    weak var delegate: FileListViewDelegate?
+    var directoryURL: URL
+    var colors: ThemeColors
+    var sortField: SortField = .date
+    var sortAscending: Bool = false
+    var filterKind: FileFilterKind = .all
+    var filterExtension: String? = nil
+    var sizeWidth: CGFloat? = nil
+    var dateWidth: CGFloat? = nil
+    var nameQuery: String = ""
+    /// 已打开子卡片的目录路径 → 分支色（用于行高亮与导线取色一致）
+    var openBranchColors: [String: NSColor] = [:] {
+        didSet { tableView.reloadData() }
+    }
+    /// 打开/关闭动画期间短暂抑制双击，避免连锁误开相邻目录
+    var suppressDoubleClickUntil: Date = .distantPast
+    var onFilterStateChanged: (() -> Void)?
+    var compact: Bool = false {
+        didSet { isHidden = compact }
+    }
+
+    private(set) var allEntries: [FileEntry] = []
+    private(set) var entries: [FileEntry] = []
+    /// 搜索结果卡片使用外部条目集合，不监听目录、不改写磁盘
+    private(set) var externalEntries: [FileEntry]?
+    let isExternalMode: Bool
+    let headerBar: FileListHeaderView
+    let nameFilterField = NSSearchField()
+    private var nameFilterHeight: NSLayoutConstraint?
+    let scrollView = NSScrollView()
+    let tableView = FileListTableView()
+    private let mainColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(rawValue: "main"))
+    private var watcher: DirectoryWatcher?
+
+    init(nodeID: UUID, directoryURL: URL, colors: ThemeColors, accent: NSColor,
+         filterKind: FileFilterKind = .all, filterExtension: String? = nil,
+         sizeWidth: CGFloat? = nil, dateWidth: CGFloat? = nil,
+         externalEntries: [FileEntry]? = nil) {
+        self.nodeID = nodeID
+        self.directoryURL = directoryURL
+        self.externalEntries = externalEntries
+        self.isExternalMode = externalEntries != nil
+        self.colors = colors
+        self.filterKind = filterKind
+        self.filterExtension = filterExtension
+        self.sizeWidth = sizeWidth
+        self.dateWidth = dateWidth
+        self.headerBar = FileListHeaderView(colors: colors, accent: accent)
+        super.init(frame: .zero)
+        setup()
+        reload()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    deinit { watcher?.stop() }
+
+    private func setup() {
+        headerBar.translatesAutoresizingMaskIntoConstraints = false
+        headerBar.sizeWidth = sizeWidth
+        headerBar.dateWidth = dateWidth
+        headerBar.onSort = { [weak self] field in self?.delegate?.fileListView(self!, didRequestSort: field) }
+        headerBar.onColumnResize = { [weak self] size, date in
+            guard let self = self else { return }
+            self.sizeWidth = size
+            self.dateWidth = date
+            self.headerBar.sizeWidth = size
+            self.headerBar.dateWidth = date
+            self.headerBar.needsDisplay = true
+            self.headerBar.window?.invalidateCursorRects(for: self.headerBar)
+            self.tableView.reloadData()
+        }
+        headerBar.onColumnResizeEnd = { [weak self] in
+            guard let self = self else { return }
+            self.delegate?.fileListView(self, didResizeColumns: self.sizeWidth, dateWidth: self.dateWidth)
+        }
+
+        nameFilterField.translatesAutoresizingMaskIntoConstraints = false
+        nameFilterField.placeholderString = "按名称筛选…"
+        nameFilterField.isBezeled = true
+        nameFilterField.bezelStyle = .roundedBezel
+        nameFilterField.font = AppFonts.font(11.5)
+        nameFilterField.target = self
+        nameFilterField.action = #selector(nameFilterChanged)
+        nameFilterField.isHidden = true
+        NotificationCenter.default.addObserver(self, selector: #selector(nameFilterTextChanged(_:)),
+                                               name: NSText.didChangeNotification, object: nameFilterField)
+
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.drawsBackground = false
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.borderType = .noBorder
+        addSubview(headerBar)
+        addSubview(nameFilterField)
+        addSubview(scrollView)
+        let filterHeight = nameFilterField.heightAnchor.constraint(equalToConstant: 0)
+        nameFilterHeight = filterHeight
+        NSLayoutConstraint.activate([
+            headerBar.topAnchor.constraint(equalTo: topAnchor),
+            headerBar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            headerBar.trailingAnchor.constraint(equalTo: trailingAnchor),
+            headerBar.heightAnchor.constraint(equalToConstant: 32),
+
+            nameFilterField.topAnchor.constraint(equalTo: headerBar.bottomAnchor),
+            nameFilterField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            nameFilterField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            filterHeight,
+
+            scrollView.topAnchor.constraint(equalTo: nameFilterField.bottomAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+
+        tableView.headerView = nil
+        if #available(macOS 11.0, *) { tableView.style = .plain }
+        tableView.rowHeight = 30
+        tableView.intercellSpacing = NSSize(width: 0, height: 0)
+        tableView.backgroundColor = .clear
+        tableView.gridStyleMask = []
+        tableView.selectionHighlightStyle = .regular
+        tableView.allowsMultipleSelection = true
+        tableView.allowsEmptySelection = true
+        tableView.dataSource = self
+        tableView.delegate = self
+        tableView.target = self
+        tableView.doubleAction = #selector(doubleClickRow)
+        tableView.onQuickLook = { [weak self] in
+            guard let self = self else { return }
+            let urls = self.selectedURLs()
+            if !urls.isEmpty { QuickLookCenter.shared.present(urls, toggle: true) }
+        }
+        let menu = NSMenu()
+        menu.delegate = self
+        tableView.menu = menu
+        scrollView.documentView = tableView
+
+        mainColumn.width = 456
+        mainColumn.resizingMask = NSTableColumn.ResizingOptions.autoresizingMask
+        tableView.addTableColumn(mainColumn)
+
+        if !isExternalMode {
+            let w = DirectoryWatcher(path: directoryURL.path)
+            w.onEvent = { [weak self] in self?.reloadPreservingSelection() }
+            watcher = w
+        }
+    }
+
+    /// 更新搜索结果卡片的内容（保留 relevance 顺序与用户筛选）
+    func setExternalEntries(_ items: [FileEntry]) {
+        externalEntries = items
+        allEntries = items
+        applyFilter()
+    }
+
+    /// 外部删除、新建、重命名后刷新，尽量保留原有选中项
+    private func reloadPreservingSelection() {
+        let selectedPaths = Set(selectedURLs().map { $0.path })
+        reload()
+        guard !selectedPaths.isEmpty else { return }
+        let indexes = IndexSet(entries.enumerated().filter { selectedPaths.contains($0.element.url.path) }.map { $0.offset })
+        if !indexes.isEmpty {
+            tableView.selectRowIndexes(indexes, byExtendingSelection: false)
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        if bounds.width > 10 && abs(mainColumn.width - bounds.width) > 0.5 {
+            mainColumn.width = bounds.width
+        }
+    }
+
+    func applyTheme(_ colors: ThemeColors, accent: NSColor, sortField: SortField, ascending: Bool) {
+        let sortChanged = self.sortField != sortField || self.sortAscending != ascending
+        self.colors = colors
+        self.sortField = sortField
+        self.sortAscending = ascending
+        if sortChanged { reload() }
+        if bounds.width > 10 { mainColumn.width = bounds.width }
+        headerBar.colors = colors
+        headerBar.accent = accent
+        headerBar.sortField = sortField
+        headerBar.ascending = ascending
+        headerBar.needsDisplay = true
+        nameFilterField.textColor = colors.primary
+        tableView.reloadData()
+    }
+
+    var isFilterActive: Bool {
+        filterExtension != nil || filterKind != .all || !nameQuery.isEmpty
+    }
+
+    func setFilter(_ kind: FileFilterKind, ext: String? = nil, notify: Bool = false) {
+        filterKind = kind
+        filterExtension = ext
+        if kind == .all && ext == nil {
+            nameQuery = ""
+            nameFilterField.stringValue = ""
+            hideNameFilter()
+        }
+        applyFilter()
+        onFilterStateChanged?()
+        if notify { delegate?.fileListView(self, didChangeFilter: kind, ext: ext) }
+    }
+
+    private func applyFilter() {
+        var list = allEntries
+        if let ext = filterExtension {
+            list = list.filter { !$0.isDirectory && $0.url.pathExtension.lowercased() == ext }
+        } else {
+            list = list.filter { filterKind.matches($0) }
+        }
+        if !nameQuery.isEmpty {
+            list = list.filter { $0.name.localizedCaseInsensitiveContains(nameQuery) }
+        }
+        entries = list
+        tableView.reloadData()
+        delegate?.fileListViewDidChange(self)
+    }
+
+    func reload() {
+        if let items = externalEntries {
+            allEntries = items
+        } else {
+            allEntries = Store.shared.entries(in: directoryURL.path, sortField: sortField, ascending: sortAscending)
+        }
+        applyFilter()
+    }
+
+    // MARK: - 右上角筛选菜单（仿 Trellis）
+
+    func popUpFilterMenu(from anchor: NSView) {
+        let menu = buildFilterMenu()
+        let x = anchor.bounds.maxX - 150
+        let y = anchor.bounds.minY - 4
+        menu.popUp(positioning: nil, at: NSPoint(x: x, y: y), in: anchor)
+    }
+
+    private func buildFilterMenu() -> NSMenu {
+        let menu = NSMenu()
+        let total = allEntries.count
+        let active = isFilterActive
+
+        func add(_ title: String, action: FilterAction, checked: Bool) {
+            let item = NSMenuItem(title: title, action: #selector(filterAction(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = action
+            item.state = checked ? .on : .off
+            menu.addItem(item)
+        }
+
+        add("全部 (\(total))", action: FilterAction(kind: .all, ext: nil), checked: !active)
+        let nameItem = NSMenuItem(title: "按名称筛选…", action: #selector(showNameFilter), keyEquivalent: "")
+        nameItem.target = self
+        menu.addItem(nameItem)
+        menu.addItem(NSMenuItem.separator())
+
+        let folders = allEntries.filter { $0.isDirectory }.count
+        if folders > 0 {
+            add("文件夹 (\(folders))", action: FilterAction(kind: .folders, ext: nil),
+                checked: filterExtension == nil && filterKind == .folders)
+        }
+
+        var extCounts: [String: Int] = [:]
+        for entry in allEntries where !entry.isDirectory {
+            let ext = entry.url.pathExtension.lowercased()
+            if !ext.isEmpty { extCounts[ext, default: 0] += 1 }
+        }
+        let sortedExts = extCounts.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
+        for (ext, count) in sortedExts.prefix(10) {
+            add("\(ext) (\(count))", action: FilterAction(kind: .all, ext: ext), checked: filterExtension == ext)
+        }
+
+        menu.addItem(NSMenuItem.separator())
+        let category = NSMenuItem(title: "按类别", action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        for kind in FileFilterKind.allCases {
+            let count = allEntries.filter { kind.matches($0) }.count
+            let item = NSMenuItem(title: "\(kind.rawValue) (\(count))", action: #selector(filterAction(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = FilterAction(kind: kind, ext: nil)
+            item.state = (filterExtension == nil && filterKind == kind) ? .on : .off
+            sub.addItem(item)
+        }
+        category.submenu = sub
+        menu.addItem(category)
+
+        if active {
+            menu.addItem(NSMenuItem.separator())
+            let clear = NSMenuItem(title: "清除筛选", action: #selector(clearFilter), keyEquivalent: "")
+            clear.target = self
+            menu.addItem(clear)
+        }
+        return menu
+    }
+
+    @objc private func filterAction(_ sender: NSMenuItem) {
+        guard let action = sender.representedObject as? FilterAction else { return }
+        setFilter(action.kind, ext: action.ext, notify: true)
+    }
+
+    @objc private func clearFilter() {
+        setFilter(.all, ext: nil, notify: true)
+    }
+
+    @objc private func showNameFilter() {
+        nameFilterField.isHidden = false
+        nameFilterHeight?.constant = 26
+        needsLayout = true
+        window?.makeFirstResponder(nameFilterField)
+    }
+
+    private func hideNameFilter() {
+        nameFilterField.isHidden = true
+        nameFilterHeight?.constant = 0
+        needsLayout = true
+    }
+
+    @objc private func nameFilterChanged() {
+        if nameFilterField.stringValue.isEmpty { hideNameFilter() }
+    }
+
+    @objc private func nameFilterTextChanged(_ note: Notification) {
+        nameQuery = nameFilterField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        applyFilter()
+        onFilterStateChanged?()
+    }
+
+    func selectedURLs() -> [URL] {
+        tableView.selectedRowIndexes.compactMap { row in
+            row < entries.count ? entries[row].url : nil
+        }
+    }
+
+    func selectAndScroll(to url: URL) -> Bool {
+        guard let idx = entries.firstIndex(where: { $0.url.path == url.path }) else { return false }
+        tableView.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+        tableView.scrollRowToVisible(idx)
+        return true
+    }
+
+    // MARK: - 表格数据
+
+    func numberOfRows(in tableView: NSTableView) -> Int { entries.count }
+
+    private var isDarkTheme: Bool {
+        (colors.card.usingColorSpace(.deviceRGB)?.brightnessComponent ?? 0.5) < 0.5
+    }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        let rv = FileListRowView()
+        rv.rowColors = colors
+        rv.rowIndex = row
+        rv.isDarkTheme = isDarkTheme
+        guard row < entries.count else { return rv }
+        rv.branchColor = openBranchColors[entries[row].url.path]
+        return rv
+    }
+
+    /// 指定目录行在卡片内的纵向中心（用于导线从对应行右边缘出发）
+    func rowCenterY(for urlPath: String) -> CGFloat? {
+        guard let idx = entries.firstIndex(where: { $0.url.path == urlPath }) else { return nil }
+        let rect = tableView.rect(ofRow: idx)
+        // FileListView 非翻转坐标，窗口顶部到表格顶部的距离需由 maxY 反推
+        let topInset = bounds.height - scrollView.frame.maxY
+        return topInset - scrollView.contentView.bounds.origin.y + rect.midY
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard row < entries.count else { return nil }
+        let id = NSUserInterfaceItemIdentifier(rawValue: "Cell")
+        let cell = (tableView.makeView(withIdentifier: id, owner: self) as? FileListCellView) ?? {
+            let c = FileListCellView(frame: .zero)
+            c.identifier = id
+            return c
+        }()
+        cell.sizeWidth = sizeWidth
+        cell.dateWidth = dateWidth
+        cell.apply(entries[row], colors: colors, selected: tableView.selectedRowIndexes.contains(row))
+        return cell
+    }
+
+    @objc private func doubleClickRow() {
+        if Date() < suppressDoubleClickUntil { return }
+        let row = tableView.clickedRow
+        guard row >= 0, row < entries.count else { return }
+        let entry = entries[row]
+        if entry.isDirectory {
+            delegate?.fileListView(self, didOpenFolder: entry.url, from: nodeID)
+        } else {
+            NSWorkspace.shared.open(entry.url)
+        }
+    }
+
+    // MARK: - 拖拽源
+
+    func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> (any NSPasteboardWriting)? {
+        guard row < entries.count else { return nil }
+        let url = entries[row].url
+        let item = NSPasteboardItem()
+        item.setString(url.absoluteString, forType: .fileURL)
+        item.setString(nodeID.uuidString, forType: internalDragType)
+        return item
+    }
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        context == .outsideApplication ? [.copy, .move] : [.move, .copy]
+    }
+
+    // MARK: - 右键菜单
+
+    private static let archiveExtensions: Set<String> = [
+        "zip", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "7z", "rar", "cpio", "iso"
+    ]
+
+    private static func isArchive(_ url: URL) -> Bool {
+        archiveExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    private struct OpenWithPayload {
+        let app: URL
+        let urls: [URL]
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let urls = targetURLs()
+        let hasTarget = !urls.isEmpty
+        let archives = urls.filter { Self.isArchive($0) }
+
+        func add(_ title: String, _ action: Selector, enabled: Bool = true) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            item.isEnabled = enabled
+            menu.addItem(item)
+        }
+
+        add("打开", #selector(openSelected), enabled: hasTarget)
+
+        let openWith = NSMenuItem(title: "打开方式", action: nil, keyEquivalent: "")
+        openWith.isEnabled = hasTarget
+        if hasTarget { openWith.submenu = openWithMenu(for: urls) }
+        menu.addItem(openWith)
+
+        add("在 Finder 中显示", #selector(revealSelected), enabled: hasTarget)
+        add("快速查看", #selector(quickLookSelected), enabled: hasTarget)
+
+        if isExternalMode {
+            // 搜索结果卡片只读，不提供会改写其假装目录的操作
+            menu.addItem(NSMenuItem.separator())
+            add("拷贝路径", #selector(copyPath), enabled: urls.count == 1)
+            return
+        }
+
+        menu.addItem(NSMenuItem.separator())
+
+        add("新建文件夹", #selector(newFolderHere))
+        add(urls.count > 1 ? "压缩 \(urls.count) 项" : "压缩",
+            #selector(compressSelected), enabled: hasTarget)
+        add("解压缩到此处", #selector(extractSelected), enabled: !archives.isEmpty)
+        add("重命名…", #selector(renameSelected), enabled: urls.count == 1)
+        add("移到废纸篓", #selector(trashSelected), enabled: hasTarget)
+        menu.addItem(NSMenuItem.separator())
+
+        add("在此处打开终端", #selector(openTerminalHere))
+        add("拷贝路径", #selector(copyPath), enabled: urls.count == 1)
+    }
+
+    private func targetURLs() -> [URL] {
+        let row = tableView.contextRow
+        if row >= 0, row < entries.count {
+            if !tableView.selectedRowIndexes.contains(row) { return [entries[row].url] }
+            return selectedURLs()
+        }
+        return selectedURLs()
+    }
+
+    private func terminalDirectory() -> URL {
+        let row = tableView.contextRow
+        if row >= 0, row < entries.count, entries[row].isDirectory { return entries[row].url }
+        return directoryURL
+    }
+
+    private func openWithMenu(for urls: [URL]) -> NSMenu {
+        let menu = NSMenu(title: "打开方式")
+        if let target = urls.first {
+            for app in NSWorkspace.shared.urlsForApplications(toOpen: target).prefix(10) {
+                let item = NSMenuItem(title: app.deletingPathExtension().lastPathComponent,
+                                      action: #selector(openWithApp(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = OpenWithPayload(app: app, urls: urls)
+                item.image = NSWorkspace.shared.icon(forFile: app.path)
+                menu.addItem(item)
+            }
+        }
+        if !menu.items.isEmpty { menu.addItem(NSMenuItem.separator()) }
+        let other = NSMenuItem(title: "选择其他应用…", action: #selector(chooseAppToOpen(_:)), keyEquivalent: "")
+        other.target = self
+        other.representedObject = urls
+        menu.addItem(other)
+        return menu
+    }
+
+    @objc private func openWithApp(_ sender: NSMenuItem) {
+        guard let payload = sender.representedObject as? OpenWithPayload else { return }
+        NSWorkspace.shared.open(payload.urls, withApplicationAt: payload.app,
+                                configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
+            if let error = error {
+                DispatchQueue.main.async { self?.showError("无法打开", error.localizedDescription) }
+            }
+        }
+    }
+
+    @objc private func chooseAppToOpen(_ sender: NSMenuItem) {
+        guard let urls = sender.representedObject as? [URL], !urls.isEmpty else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.application]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.title = "选择打开方式"
+        if panel.runModal() == .OK, let app = panel.url {
+            NSWorkspace.shared.open(urls, withApplicationAt: app,
+                                    configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
+                if let error = error {
+                    DispatchQueue.main.async { self?.showError("无法打开", error.localizedDescription) }
+                }
+            }
+        }
+    }
+
+    @objc private func openSelected() {
+        for url in targetURLs() {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                delegate?.fileListView(self, didOpenFolder: url, from: nodeID)
+            } else {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
+
+    @objc private func revealSelected() {
+        for url in targetURLs() { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+    }
+
+    @objc private func quickLookSelected() {
+        QuickLookCenter.shared.present(targetURLs())
+    }
+
+    @objc private func newFolderHere() {
+        guard let created = Store.shared.createFolder(in: directoryURL) else { return }
+        reload()
+        _ = selectAndScroll(to: created)
+        rename(created)
+    }
+
+    @objc private func renameSelected() {
+        guard let url = targetURLs().first else { return }
+        rename(url)
+    }
+
+    private func rename(_ url: URL) {
+        let alert = NSAlert()
+        alert.messageText = "重命名"
+        alert.informativeText = "为“\(url.lastPathComponent)”输入新名称。"
+        alert.addButton(withTitle: "确定")
+        alert.addButton(withTitle: "取消")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        field.stringValue = url.lastPathComponent
+        alert.accessoryView = field
+        if alert.runModal() == .alertFirstButtonReturn {
+            if !Store.shared.rename(url, to: field.stringValue) {
+                let warn = NSAlert()
+                warn.messageText = "无法重命名"
+                warn.informativeText = "名称已存在或路径不可写。"
+                warn.runModal()
+            }
+            reload()
+        }
+    }
+
+    @objc func trashSelected() {
+        let urls = targetURLs()
+        guard !urls.isEmpty else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = urls.count == 1
+            ? "确定将“\(urls[0].lastPathComponent)”移到废纸篓吗？"
+            : "确定将 \(urls.count) 个项目移到废纸篓吗？"
+        alert.informativeText = "所选文件或目录将被移入废纸篓，可从废纸篓恢复。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "移到废纸篓")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        let ok = Store.shared.trash(urls)
+        reload()
+        if !ok { showError("无法移到废纸篓", "部分项目未能删除，请检查文件权限。") }
+    }
+
+    @objc private func copyPath() {
+        guard let url = targetURLs().first else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(url.path, forType: .string)
+    }
+
+    // MARK: - 压缩 / 解压缩 / 终端
+
+    @discardableResult
+    private func runTool(_ path: String, _ arguments: [String], workingDirectory: URL? = nil) -> (Bool, String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: path)
+        proc.arguments = arguments
+        if let dir = workingDirectory { proc.currentDirectoryURL = dir }
+        let errPipe = Pipe()
+        proc.standardError = errPipe
+        proc.standardOutput = Pipe()
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            let data = errPipe.fileHandleForReading.readDataToEndOfFile()
+            let msg = (String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return (proc.terminationStatus == 0, msg)
+        } catch {
+            return (false, error.localizedDescription)
+        }
+    }
+
+    private func uniqueURL(for preferred: URL) -> URL {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: preferred.path) { return preferred }
+        let base = preferred.deletingPathExtension().lastPathComponent
+        let ext = preferred.pathExtension
+        for i in 2...999 {
+            let name = ext.isEmpty ? "\(base) \(i)" : "\(base) \(i).\(ext)"
+            let candidate = preferred.deletingLastPathComponent().appendingPathComponent(name)
+            if !fm.fileExists(atPath: candidate.path) { return candidate }
+        }
+        return preferred
+    }
+
+    @objc private func compressSelected() {
+        let urls = targetURLs()
+        guard !urls.isEmpty else { return }
+        let fm = FileManager.default
+        let zipURL = uniqueURL(for: urls.count == 1
+            ? urls[0].appendingPathExtension("zip")
+            : directoryURL.appendingPathComponent("归档.zip"))
+
+        if urls.count == 1 {
+            let (ok, msg) = runTool("/usr/bin/ditto",
+                                    ["-c", "-k", "--sequesterRsrc", "--keepParent", urls[0].path, zipURL.path])
+            if !ok { showError("压缩失败", msg); return }
+        } else {
+            let tmp = fm.temporaryDirectory.appendingPathComponent("zhige-archive-" + UUID().uuidString, isDirectory: true)
+            do {
+                try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+                for url in urls {
+                    let (ok, msg) = runTool("/usr/bin/ditto", [url.path, tmp.appendingPathComponent(url.lastPathComponent).path])
+                    if !ok { throw NSError(domain: "Archive", code: 1, userInfo: [NSLocalizedDescriptionKey: msg]) }
+                }
+                let (ok, msg) = runTool("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", ".", zipURL.path],
+                                        workingDirectory: tmp)
+                if !ok { throw NSError(domain: "Archive", code: 1, userInfo: [NSLocalizedDescriptionKey: msg]) }
+            } catch {
+                showError("压缩失败", error.localizedDescription)
+                try? fm.removeItem(at: tmp)
+                return
+            }
+            try? fm.removeItem(at: tmp)
+        }
+        reload()
+        _ = selectAndScroll(to: zipURL)
+    }
+
+    @objc private func extractSelected() {
+        let archives = targetURLs().filter { Self.isArchive($0) }
+        guard !archives.isEmpty else { return }
+        let fm = FileManager.default
+        for archive in archives {
+            let dest = uniqueURL(for: archive.deletingPathExtension())
+            do {
+                try fm.createDirectory(at: dest, withIntermediateDirectories: true)
+                let ext = archive.pathExtension.lowercased()
+                let result = ext == "zip"
+                    ? runTool("/usr/bin/ditto", ["-x", "-k", archive.path, dest.path])
+                    : runTool("/usr/bin/tar", ["-xf", archive.path, "-C", dest.path])
+                if !result.0 {
+                    try? fm.removeItem(at: dest)
+                    NSWorkspace.shared.open(archive)
+                    showError("无法解压缩", "\(archive.lastPathComponent)：\(result.1)\n已交给系统默认应用尝试打开。")
+                }
+            } catch {
+                showError("解压缩失败", error.localizedDescription)
+                break
+            }
+        }
+        reload()
+    }
+
+    @objc private func openTerminalHere() {
+        let dir = terminalDirectory()
+        let (ok, msg) = runTool("/usr/bin/open", ["-a", "Terminal", dir.path])
+        if !ok { showError("无法打开终端", msg) }
+    }
+
+    private func showError(_ title: String, _ message: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message.isEmpty ? "请检查文件权限或格式。" : message
+        alert.addButton(withTitle: "确定")
+        alert.runModal()
+    }
+}
