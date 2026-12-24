@@ -313,7 +313,8 @@ final class CanvasView: NSView, NodeViewDelegate {
         view.style = workspace.appearance
         view.applyTheme(colors: colors, style: workspace.appearance, compact: false,
                         sortField: workspace.sortField, ascending: workspace.sortAscending)
-        view.updateNote(text: node.note, colorHex: node.noteColor)
+        let storedNote = workspace.cardNotes[node.path]
+        view.updateNote(text: storedNote?.text ?? node.note, colorHex: storedNote?.colorHex ?? node.noteColor)
         view.onNoteChanged = { [weak self, weak view] in
             guard let self = self, let view = view,
                   let idx = self.workspace.nodes.firstIndex(where: { $0.id == view.nodeID }) else { return }
@@ -322,6 +323,12 @@ final class CanvasView: NSView, NodeViewDelegate {
             let heightChanged = hadNote != hasNote
             self.workspace.nodes[idx].note = view.noteText
             self.workspace.nodes[idx].noteColor = view.noteColorHex
+            // 便签按目录路径独立保存，关闭卡片再打开也能恢复
+            if view.noteHasContent {
+                self.workspace.cardNotes[view.nodeURL.path] = CardNoteData(text: view.noteText, colorHex: view.noteColorHex)
+            } else {
+                self.workspace.cardNotes.removeValue(forKey: view.nodeURL.path)
+            }
             if heightChanged {
                 self.autoFitCardHeights()
                 self.relayout()
@@ -911,9 +918,25 @@ final class CanvasView: NSView, NodeViewDelegate {
         needsDisplay = true
     }
 
+    /// 目录改名或移动后，同步按路径保存的便签键
+    private func migrateCardNotes(_ relocations: [(from: String, to: String)]) {
+        guard !relocations.isEmpty, !workspace.cardNotes.isEmpty else { return }
+        var migrated: [String: CardNoteData] = [:]
+        for (path, note) in workspace.cardNotes {
+            var newPath = path
+            for (from, to) in relocations where path == from || path.hasPrefix(from + "/") {
+                newPath = to + path.dropFirst(from.count)
+                break
+            }
+            migrated[newPath] = note
+        }
+        workspace.cardNotes = migrated
+    }
+
     /// 撤销/重做后同步已打开卡片的路径、父子连线与列表内容
     func applyPathRelocations(_ relocations: [(from: String, to: String)]) {
         if !relocations.isEmpty {
+            migrateCardNotes(relocations)
             for i in workspace.nodes.indices {
                 var path = workspace.nodes[i].path
                 for (from, to) in relocations where path == from || path.hasPrefix(from + "/") {
@@ -1127,7 +1150,11 @@ final class CanvasView: NSView, NodeViewDelegate {
             ? parentColor!
             : ((0..<Palette.colors.count).map { (startSlot + $0) % Palette.colors.count }.first { !usedColors.contains($0) }
                 ?? (startSlot % Palette.colors.count))
-        let node = CanvasNode(path: path, x: 80, y: 80, colorIndex: colorIndex, parentID: parentID)
+        var node = CanvasNode(path: path, x: 80, y: 80, colorIndex: colorIndex, parentID: parentID)
+        if let stored = workspace.cardNotes[path] {
+            node.note = stored.text
+            node.noteColor = stored.colorHex
+        }
         workspace.nodes.append(node)
         makeNodeView(for: node)
         // 打开子文件夹时回到树状并排布局，避免卡片叠加
@@ -1547,7 +1574,6 @@ final class CanvasView: NSView, NodeViewDelegate {
         let onOverlay = (!(searchResultsOverlay?.isHidden ?? true) && (searchResultsOverlay?.frame.contains(p) ?? false))
             || (!(shortcutOverlayView?.isHidden ?? true) && (shortcutOverlayView?.frame.contains(p) ?? false))
         if !onCard && !onOverlay {
-            FileInspectorWindowController.shared.hide()
             if selectionMode || event.modifierFlags.contains(.shift) {
                 selectionStart = p
                 selectionCurrent = p
@@ -1593,7 +1619,6 @@ final class CanvasView: NSView, NodeViewDelegate {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        FileInspectorWindowController.shared.hide()
         if maximizedNodeID != nil { return }
         if event.modifierFlags.contains(.control) || event.modifierFlags.contains(.command) {
             let factor = exp(-event.deltaY * 0.008)
@@ -1954,14 +1979,6 @@ final class CanvasView: NSView, NodeViewDelegate {
     }
 
     func nodeView(_ view: NodeView, didSelect urls: [URL]) {
-        if FileInspectorWindowController.shared.enabled {
-            if urls.count == 1, let win = view.window {
-                let screenRect = win.convertToScreen(view.convert(view.bounds, to: nil))
-                FileInspectorWindowController.shared.show(for: urls[0], near: screenRect)
-            } else {
-                FileInspectorWindowController.shared.hide()
-            }
-        }
         delegate?.canvasViewDidSelect(urls)
     }
 
@@ -1997,6 +2014,7 @@ final class CanvasView: NSView, NodeViewDelegate {
     /// 磁盘路径变化后同步已打开卡片及其子卡片路径、父子关系与导线
     func applyPathRelocations(_ changes: [(String, String)]) {
         guard !changes.isEmpty else { return }
+        migrateCardNotes(changes)
         for i in workspace.nodes.indices {
             var path = workspace.nodes[i].path
             for (from, to) in changes where path == from || path.hasPrefix(from + "/") {

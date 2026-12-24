@@ -89,7 +89,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         let loaded = Store.shared.loadCollection()
         AppFonts.set(loaded.fontSize)
         OperationLog.shared.enabled = loaded.logFileOperations
-        FileInspectorWindowController.shared.enabled = loaded.showFileInspector
         self.collection = loaded
         let canvas = CanvasView(workspace: loaded.workspaces[loaded.activeIndex])
         canvas.autoCardHeightEnabled = loaded.autoCardHeight
@@ -960,10 +959,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         autoHeightItem.state = collection.autoCardHeight ? .on : .off
         viewMenu.addItem(autoHeightItem)
         autoCardHeightMenuItem = autoHeightItem
-        let inspectorItem = NSMenuItem(title: "选中即看文件详情".localized, action: #selector(toggleFileInspector), keyEquivalent: "")
-        inspectorItem.target = self
-        inspectorItem.state = collection.showFileInspector ? .on : .off
-        viewMenu.addItem(inspectorItem)
         viewMenu.addItem(NSMenuItem.separator())
         let sideItem = NSMenuItem(title: "隐藏左侧面板".localized, action: #selector(toggleSidebar), keyEquivalent: "\\")
         sideItem.keyEquivalentModifierMask = .command
@@ -1105,6 +1100,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         guard alert.runModal() == .alertSecondButtonReturn else { return }
         var ws = canvas.workspace
         ws.nodes = snap.nodes
+        for node in snap.nodes where !node.isSearchCard {
+            if !node.note.isEmpty || !node.noteColor.isEmpty {
+                ws.cardNotes[node.path] = CardNoteData(text: node.note, colorHex: node.noteColor)
+            }
+        }
         ws.panX = snap.panX
         ws.panY = snap.panY
         ws.zoom = snap.zoom
@@ -1408,13 +1408,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             for idx in canvas.workspace.nodes.indices { canvas.workspace.nodes[idx].autoHeight = true }
         }
         canvas.refitCardHeights()
-        syncControls()
-        persist()
-    }
-
-    @objc private func toggleFileInspector() {
-        collection.showFileInspector.toggle()
-        FileInspectorWindowController.shared.enabled = collection.showFileInspector
         syncControls()
         persist()
     }

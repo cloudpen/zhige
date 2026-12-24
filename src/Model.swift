@@ -275,10 +275,17 @@ struct CanvasNode: Codable, Identifiable {
     }
 }
 
+/// 按目录路径保存的便签，独立于卡片生命周期（关闭卡片后仍保留）
+struct CardNoteData: Codable {
+    var text: String = ""
+    var colorHex: String = ""
+}
+
 struct Workspace: Codable {
     var id: UUID = UUID()
     var name: String = "Workspace 1"
     var nodes: [CanvasNode] = []
+    var cardNotes: [String: CardNoteData] = [:]
     var panX: Double = 0
     var panY: Double = 0
     var zoom: Double = 1
@@ -300,7 +307,7 @@ struct Workspace: Codable {
     init() {}
 
     enum CodingKeys: String, CodingKey {
-        case id, name, nodes, panX, panY, zoom, layoutMode, appearance, theme, cardPalette, pattern
+        case id, name, nodes, cardNotes, panX, panY, zoom, layoutMode, appearance, theme, cardPalette, pattern
         case canvasBackground, customCanvasColor
         case tintSubfolders, allowFinderColors, favorites, recents, sortField, sortAscending, updatedAt
     }
@@ -310,6 +317,13 @@ struct Workspace: Codable {
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Workspace 1"
         nodes = try c.decodeIfPresent([CanvasNode].self, forKey: .nodes) ?? []
+        cardNotes = try c.decodeIfPresent([String: CardNoteData].self, forKey: .cardNotes) ?? [:]
+        // 兼容旧版：将节点上的便签迁移到按路径保存的侧车表
+        for node in nodes where !node.isSearchCard {
+            if cardNotes[node.path] == nil, !node.note.isEmpty || !node.noteColor.isEmpty {
+                cardNotes[node.path] = CardNoteData(text: node.note, colorHex: node.noteColor)
+            }
+        }
         panX = try c.decodeIfPresent(Double.self, forKey: .panX) ?? 0
         panY = try c.decodeIfPresent(Double.self, forKey: .panY) ?? 0
         zoom = try c.decodeIfPresent(Double.self, forKey: .zoom) ?? 1
@@ -378,12 +392,11 @@ struct WorkspaceCollection: Codable {
     var sidebarItems: SidebarItems = SidebarItems()
     var logFileOperations: Bool = false
     var autoCardHeight: Bool = true
-    var showFileInspector: Bool = true
     var snapshots: [CanvasSnapshot] = []
 
     enum CodingKeys: String, CodingKey {
         case workspaces, activeIndex, fontSize, sidebarVisible, sidebarItems, logFileOperations
-        case autoCardHeight, showFileInspector, snapshots
+        case autoCardHeight, snapshots
     }
 
     init() {}
@@ -406,7 +419,6 @@ struct WorkspaceCollection: Codable {
         sidebarItems = try c.decodeIfPresent(SidebarItems.self, forKey: .sidebarItems) ?? SidebarItems()
         logFileOperations = try c.decodeIfPresent(Bool.self, forKey: .logFileOperations) ?? false
         autoCardHeight = try c.decodeIfPresent(Bool.self, forKey: .autoCardHeight) ?? true
-        showFileInspector = try c.decodeIfPresent(Bool.self, forKey: .showFileInspector) ?? true
         snapshots = try c.decodeIfPresent([CanvasSnapshot].self, forKey: .snapshots) ?? []
     }
 }
