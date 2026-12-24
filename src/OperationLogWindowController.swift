@@ -9,7 +9,7 @@ final class OperationLogWindowController: NSWindowController,
     var onToggleEnabled: ((Bool) -> Void)?
     private var filtered: [OperationRecord] = []
 
-    private let enableBox = NSButton(checkboxWithTitle: "记录文件操作", target: nil, action: nil)
+    private let enableBox = NSButton(checkboxWithTitle: "记录文件操作".localized, target: nil, action: nil)
     private let kindPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let searchField = NSSearchField()
     private let tableView = NSTableView()
@@ -28,7 +28,7 @@ final class OperationLogWindowController: NSWindowController,
             backing: .buffered,
             defer: false
         )
-        win.title = "文件操作记录"
+        win.title = "文件操作记录".localized
         win.minSize = NSSize(width: 760, height: 380)
         super.init(window: win)
         win.delegate = self
@@ -72,24 +72,24 @@ final class OperationLogWindowController: NSWindowController,
         bar.addSubview(enableBox)
 
         kindPopup.translatesAutoresizingMaskIntoConstraints = false
-        kindPopup.addItems(withTitles: ["全部操作"] + OperationKind.allCases.map { $0.rawValue })
+        kindPopup.addItems(withTitles: ["全部操作".localized] + OperationKind.allCases.map { $0.rawValue.localized })
         kindPopup.target = self
         kindPopup.action = #selector(reload)
         bar.addSubview(kindPopup)
 
         searchField.translatesAutoresizingMaskIntoConstraints = false
-        searchField.placeholderString = "筛选操作内容或路径"
+        searchField.placeholderString = "筛选操作内容或路径".localized
         searchField.font = AppFonts.font(11.5)
         searchField.delegate = self
         bar.addSubview(searchField)
 
-        let clearBtn = NSButton(title: "清空记录", target: self, action: #selector(clearRecords))
+        let clearBtn = NSButton(title: "清空记录".localized, target: self, action: #selector(clearRecords))
         clearBtn.translatesAutoresizingMaskIntoConstraints = false
         clearBtn.bezelStyle = .rounded
         clearBtn.font = AppFonts.font(11.5)
         bar.addSubview(clearBtn)
 
-        let closeBtn = NSButton(title: "关闭", target: self, action: #selector(closeWindow))
+        let closeBtn = NSButton(title: "关闭".localized, target: self, action: #selector(closeWindow))
         closeBtn.translatesAutoresizingMaskIntoConstraints = false
         closeBtn.bezelStyle = .rounded
         closeBtn.font = AppFonts.font(11.5)
@@ -135,7 +135,7 @@ final class OperationLogWindowController: NSWindowController,
         scroll.documentView = tableView
 
         let identifiers = ["time", "kind", "summary", "result"]
-        let titles = ["时间", "操作", "内容", "结果"]
+        let titles = ["时间".localized, "操作".localized, "内容".localized, "结果".localized]
         let widths: [CGFloat] = [150, 90, 720, 64]
         for (i, id) in identifiers.enumerated() {
             let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(id))
@@ -176,18 +176,18 @@ final class OperationLogWindowController: NSWindowController,
     }
 
     @objc private func reload() {
-        let kind = kindPopup.titleOfSelectedItem ?? "全部操作"
+        let kind = kindPopup.titleOfSelectedItem ?? "全部操作".localized
         let query = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         filtered = OperationLog.shared.records.filter { rec in
-            if kind != "全部操作" && rec.kind != kind { return false }
+            if kind != "全部操作".localized && rec.kind != kind { return false }
             guard !query.isEmpty else { return true }
             let hay = ([rec.summary, rec.kind, rec.destination ?? ""] + rec.sources).joined(separator: " ").lowercased()
             return hay.contains(query)
         }
         tableView.reloadData()
         countLabel.stringValue = enableBox.state == .on
-            ? "共 \(filtered.count) 条记录（记录已开启，最多保留 3000 条）"
-            : "共 \(filtered.count) 条历史记录（记录未开启，当前操作不会写入）"
+            ? L10n.fmt("共 %@ 条记录（记录已开启，最多保留 3000 条）", String(filtered.count))
+            : L10n.fmt("共 %@ 条历史记录（记录未开启，当前操作不会写入）", String(filtered.count))
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { filtered.count }
@@ -199,7 +199,7 @@ final class OperationLogWindowController: NSWindowController,
         case "time": return dateFormatter.string(from: rec.timestamp)
         case "kind": return rec.kind
         case "summary": return rec.summary
-        case "result": return rec.succeeded ? "成功" : "失败"
+        case "result": return rec.succeeded ? "成功".localized : "失败".localized
         default: return nil
         }
     }
@@ -210,11 +210,11 @@ final class OperationLogWindowController: NSWindowController,
         guard row < filtered.count else { return "" }
         let rec = filtered[row]
         let lines = [
-            "时间：\(dateFormatter.string(from: rec.timestamp))",
-            "操作：\(rec.kind)（\(rec.succeeded ? "成功" : "失败")）",
-            "内容：\(rec.summary)",
-            "源路径：\(rec.sources.joined(separator: "\n"))",
-            rec.destination != nil ? "目标路径：\(rec.destination!)" : nil
+            L10n.fmt("时间：%@", String(dateFormatter.string(from: rec.timestamp))),
+            L10n.fmt("操作：%@（%@）", String(rec.kind.localized), String(rec.succeeded ? "成功".localized : "失败".localized)),
+            L10n.fmt("内容：%@", String(rec.summary)),
+            L10n.fmt("源路径：%@", String(rec.sources.joined(separator: "\n"))),
+            rec.destination != nil ? L10n.fmt("目标路径：%@", String(rec.destination!)) : nil
         ].compactMap { $0 }
         return lines.joined(separator: "\n")
     }
@@ -230,10 +230,10 @@ final class OperationLogWindowController: NSWindowController,
     @objc private func clearRecords() {
         guard !OperationLog.shared.records.isEmpty else { return }
         let alert = NSAlert()
-        alert.messageText = "清空操作记录"
-        alert.informativeText = "确定删除全部 \(OperationLog.shared.records.count) 条文件操作记录吗？不会改动任何实际文件。"
-        alert.addButton(withTitle: "取消")
-        alert.addButton(withTitle: "清空")
+        alert.messageText = "清空操作记录".localized
+        alert.informativeText = L10n.fmt("确定删除全部 %@ 条文件操作记录吗？不会改动任何实际文件。", String(OperationLog.shared.records.count))
+        alert.addButton(withTitle: "取消".localized)
+        alert.addButton(withTitle: "清空".localized)
         if alert.runModal() == .alertSecondButtonReturn {
             OperationLog.shared.clear()
         }

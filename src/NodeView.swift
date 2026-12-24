@@ -68,17 +68,17 @@ final class CardHeaderView: NSView {
         }
 
         maximizeButton = makeWindowButton(symbol: "arrow.up.left.and.arrow.down.right",
-                                          fallback: "⤢", toolTip: "最大化此卡片", action: #selector(maximizeTapped))
+                                          fallback: "⤢", toolTip: "最大化此卡片".localized, action: #selector(maximizeTapped))
         restoreButton = makeWindowButton(symbol: "arrow.down.right.and.arrow.up.left",
-                                         fallback: "⤡", toolTip: "恢复卡片", action: #selector(restoreTapped))
+                                         fallback: "⤡", toolTip: "恢复卡片".localized, action: #selector(restoreTapped))
         restoreButton.isHidden = true
         addSubview(maximizeButton)
         addSubview(restoreButton)
 
         minimizeButton.bezelStyle = .inline
         minimizeButton.isBordered = false
-        minimizeButton.toolTip = "最小化此卡片为图标"
-        if let sym = NSImage(systemSymbolName: "minus", accessibilityDescription: "最小化") {
+        minimizeButton.toolTip = "最小化此卡片为图标".localized
+        if let sym = NSImage(systemSymbolName: "minus", accessibilityDescription: "最小化".localized) {
             minimizeButton.image = sym
             minimizeButton.imageScaling = .scaleProportionallyDown
         } else {
@@ -95,12 +95,12 @@ final class CardHeaderView: NSView {
         filterButton.isBordered = false
         filterButton.wantsLayer = true
         filterButton.layer?.cornerRadius = 5
-        filterButton.toolTip = "按类型筛选"
-        if let sym = NSImage(systemSymbolName: "line.3.horizontal.decrease", accessibilityDescription: "筛选") {
+        filterButton.toolTip = "按类型筛选".localized
+        if let sym = NSImage(systemSymbolName: "line.3.horizontal.decrease", accessibilityDescription: "筛选".localized) {
             filterButton.image = sym
             filterButton.imageScaling = .scaleProportionallyDown
         } else {
-            filterButton.title = "筛选"
+            filterButton.title = "筛选".localized
             filterButton.font = AppFonts.font(11)
         }
         filterButton.target = self
@@ -110,8 +110,8 @@ final class CardHeaderView: NSView {
 
         refreshButton.bezelStyle = .inline
         refreshButton.isBordered = false
-        refreshButton.toolTip = "重新检索"
-        if let sym = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "重新检索") {
+        refreshButton.toolTip = "重新检索".localized
+        if let sym = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "重新检索".localized) {
             refreshButton.image = sym
             refreshButton.imageScaling = .scaleProportionallyDown
         } else {
@@ -127,8 +127,8 @@ final class CardHeaderView: NSView {
 
         pinButton.bezelStyle = .inline
         pinButton.isBordered = false
-        pinButton.toolTip = "固定 / 取消固定在画布上"
-        if let sym = NSImage(systemSymbolName: "pin.fill", accessibilityDescription: "固定") {
+        pinButton.toolTip = "固定 / 取消固定在画布上".localized
+        if let sym = NSImage(systemSymbolName: "pin.fill", accessibilityDescription: "固定".localized) {
             pinButton.image = sym
             pinButton.imageScaling = .scaleProportionallyDown
         } else {
@@ -499,8 +499,8 @@ final class NodeView: NSView, FileListViewDelegate {
         let title: String
         let icon: NSImage
         if isSearchCard {
-            title = "搜索：\(searchQuery ?? "")"
-            icon = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "搜索") ?? NSImage()
+            title = L10n.fmt("搜索：%@", String(searchQuery ?? ""))
+            icon = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "搜索".localized) ?? NSImage()
         } else {
             title = nodeURL.lastPathComponent.isEmpty ? nodeURL.path : nodeURL.lastPathComponent
             icon = NSWorkspace.shared.icon(forFile: nodeURL.path)

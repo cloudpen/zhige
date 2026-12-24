@@ -95,10 +95,10 @@ final class Store {
         }
         if !FileManager.default.fileExists(atPath: candidate("").path) { return candidate("") }
         for i in 2...9999 {
-            let url = candidate(" 副本\(i == 2 ? "" : " \(i)")")
+            let url = candidate(L10n.fmt(" 副本%@", String(i == 2 ? "" : " \(i)")))
             if !FileManager.default.fileExists(atPath: url.path) { return url }
         }
-        return candidate(" 副本")
+        return candidate(" 副本".localized)
     }
 
     // MARK: - 撤销 / 重做底层原语
@@ -108,13 +108,13 @@ final class Store {
     func applyMove(from src: URL, to dst: URL) -> UndoResult {
         let fm = FileManager.default
         guard fm.fileExists(atPath: src.path) else {
-            return UndoResult(errors: ["“\(src.lastPathComponent)”已不在原位置，无法移动。"])
+            return UndoResult(errors: [L10n.fmt("“%@”已不在原位置，无法移动。", String(src.lastPathComponent))])
         }
         let parent = dst.deletingLastPathComponent()
         do {
             try fm.createDirectory(at: parent, withIntermediateDirectories: true)
         } catch {
-            return UndoResult(errors: ["无法创建目标目录“\(parent.path)”：\(error.localizedDescription)"])
+            return UndoResult(errors: [L10n.fmt("无法创建目标目录“%@”：%@", String(parent.path), String(error.localizedDescription))])
         }
         let actual = fm.fileExists(atPath: dst.path)
             ? uniqueDestination(for: src, in: parent)
@@ -123,7 +123,7 @@ final class Store {
             try fm.moveItem(at: src, to: actual)
             return UndoResult(relocations: [(src.path, actual.path)])
         } catch {
-            return UndoResult(errors: ["无法移动“\(src.lastPathComponent)”：\(error.localizedDescription)"])
+            return UndoResult(errors: [L10n.fmt("无法移动“%@”：%@", String(src.lastPathComponent), String(error.localizedDescription))])
         }
     }
 
@@ -134,7 +134,7 @@ final class Store {
             try FileManager.default.trashItem(at: url, resultingItemURL: &resulting)
             return (UndoResult(), resulting as URL?)
         } catch {
-            return (UndoResult(errors: ["无法移除“\(url.lastPathComponent)”：\(error.localizedDescription)"]), nil)
+            return (UndoResult(errors: [L10n.fmt("无法移除“%@”：%@", String(url.lastPathComponent), String(error.localizedDescription))]), nil)
         }
     }
 
@@ -149,7 +149,7 @@ final class Store {
                 OperationLog.shared.record(.move, sources: [url], destination: dest)
                 var backURL = url
                 UndoStack.shared.push(UndoEntry(
-                    label: "移动“\(url.lastPathComponent)”",
+                    label: L10n.fmt("移动“%@”", String(url.lastPathComponent)),
                     undo: {
                         let r = Store.shared.applyMove(from: dest, to: backURL)
                         if let reloc = r.relocations.first { backURL = URL(fileURLWithPath: reloc.to) }
@@ -173,7 +173,7 @@ final class Store {
             do {
                 try fm.copyItem(at: url, to: dest)
                 OperationLog.shared.record(.copy, sources: [url], destination: dest)
-                pushRemovalUndo(label: "复制“\(url.lastPathComponent)”", created: dest)
+                pushRemovalUndo(label: L10n.fmt("复制“%@”", String(url.lastPathComponent)), created: dest)
             } catch {
                 failures.append((url, error))
                 OperationLog.shared.record(.copy, sources: [url], destination: dest, succeeded: false)
@@ -182,7 +182,7 @@ final class Store {
         return failures
     }
 
-    func createFolder(in directory: URL, named name: String = "未命名文件夹") -> URL? {
+    func createFolder(in directory: URL, named name: String = "未命名文件夹".localized) -> URL? {
         let fm = FileManager.default
         var candidate = directory.appendingPathComponent(name)
         var i = 2
@@ -193,7 +193,7 @@ final class Store {
         do {
             try fm.createDirectory(at: candidate, withIntermediateDirectories: false)
             OperationLog.shared.record(.createFolder, sources: [candidate], destination: candidate)
-            pushRemovalUndo(label: "新建文件夹“\(candidate.lastPathComponent)”", created: candidate)
+            pushRemovalUndo(label: L10n.fmt("新建文件夹“%@”", String(candidate.lastPathComponent)), created: candidate)
             return candidate
         } catch {
             OperationLog.shared.record(.createFolder, sources: [candidate], destination: candidate, succeeded: false)
@@ -214,7 +214,7 @@ final class Store {
             OperationLog.shared.record(.rename, sources: [url], destination: dest)
             var backURL = url
             UndoStack.shared.push(UndoEntry(
-                label: "重命名“\(url.lastPathComponent)”",
+                label: L10n.fmt("重命名“%@”", String(url.lastPathComponent)),
                 undo: {
                     let r = Store.shared.applyMove(from: dest, to: backURL)
                     if let reloc = r.relocations.first { backURL = URL(fileURLWithPath: reloc.to) }
@@ -239,7 +239,7 @@ final class Store {
                 // 同步移入废纸篓，保证返回时文件已从原目录消失
                 try fm.trashItem(at: url, resultingItemURL: &resulting)
                 OperationLog.shared.record(.trash, sources: [url])
-                pushTrashUndo(label: "移到废纸篓“\(url.lastPathComponent)”", original: url, trashed: resulting as URL?)
+                pushTrashUndo(label: L10n.fmt("移到废纸篓“%@”", String(url.lastPathComponent)), original: url, trashed: resulting as URL?)
             } catch {
                 allOK = false
                 // 个别卷不支持 trashItem 时交给系统废纸篓
@@ -262,7 +262,7 @@ final class Store {
             },
             redo: {
                 guard let t = trashed else {
-                    return UndoResult(errors: ["无法重做：已移除的项目不在废纸篓中。"])
+                    return UndoResult(errors: ["无法重做：已移除的项目不在废纸篓中。".localized])
                 }
                 return Store.shared.applyMove(from: t, to: created)
             }
@@ -276,7 +276,7 @@ final class Store {
             label: label,
             undo: {
                 guard let t = trashedURL else {
-                    return UndoResult(errors: ["无法撤销：未获取到废纸篓中的项目位置，请从废纸篓手动还原。"])
+                    return UndoResult(errors: ["无法撤销：未获取到废纸篓中的项目位置，请从废纸篓手动还原。".localized])
                 }
                 return Store.shared.applyMove(from: t, to: original)
             },

@@ -23,7 +23,7 @@ final class CommandPaletteWindowController: NSWindowController,
             backing: .buffered,
             defer: false
         )
-        win.title = "命令面板"
+        win.title = "命令面板".localized
         win.minSize = NSSize(width: 440, height: 280)
         super.init(window: win)
         win.contentView = buildContent()
@@ -58,7 +58,7 @@ final class CommandPaletteWindowController: NSWindowController,
         root.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
 
         searchField.translatesAutoresizingMaskIntoConstraints = false
-        searchField.placeholderString = "搜索命令…（↑↓ 选择，回车执行，Esc 关闭）"
+        searchField.placeholderString = "搜索命令…（↑↓ 选择，回车执行，Esc 关闭）".localized
         searchField.font = AppFonts.font(13)
         searchField.delegate = self
         root.addSubview(searchField)
@@ -82,7 +82,7 @@ final class CommandPaletteWindowController: NSWindowController,
         tableView.font = AppFonts.font(12)
         scroll.documentView = tableView
 
-        let titles = ["命令", "分类", "快捷键"]
+        let titles = ["命令".localized, "分类".localized, "快捷键".localized]
         let widths: [CGFloat] = [300, 110, 90]
         for (i, title) in titles.enumerated() {
             let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("col\(i)"))
@@ -145,7 +145,7 @@ final class CommandPaletteWindowController: NSWindowController,
             tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
             tableView.scrollRowToVisible(0)
         }
-        statusLabel.stringValue = "共 \(filtered.count) 条命令（共 \(allCommands.count) 条）"
+        statusLabel.stringValue = L10n.fmt("共 %@ 条命令（共 %@ 条）", String(filtered.count), String(allCommands.count))
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { filtered.count }

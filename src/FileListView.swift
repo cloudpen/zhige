@@ -525,7 +525,7 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         }
 
         nameFilterField.translatesAutoresizingMaskIntoConstraints = false
-        nameFilterField.placeholderString = "按名称筛选…"
+        nameFilterField.placeholderString = "按名称筛选…".localized
         nameFilterField.isBezeled = true
         nameFilterField.bezelStyle = .roundedBezel
         nameFilterField.font = AppFonts.font(11.5)
@@ -721,15 +721,15 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             menu.addItem(item)
         }
 
-        add("全部 (\(total))", action: FilterAction(kind: .all, ext: nil), checked: !active)
-        let nameItem = NSMenuItem(title: "按名称筛选…", action: #selector(showNameFilter), keyEquivalent: "")
+        add(L10n.fmt("全部 (%@)", String(total)), action: FilterAction(kind: .all, ext: nil), checked: !active)
+        let nameItem = NSMenuItem(title: "按名称筛选…".localized, action: #selector(showNameFilter), keyEquivalent: "")
         nameItem.target = self
         menu.addItem(nameItem)
         menu.addItem(NSMenuItem.separator())
 
         let folders = allEntries.filter { $0.isDirectory }.count
         if folders > 0 {
-            add("文件夹 (\(folders))", action: FilterAction(kind: .folders, ext: nil),
+            add(L10n.fmt("文件夹 (%@)", String(folders)), action: FilterAction(kind: .folders, ext: nil),
                 checked: filterExtension == nil && filterKind == .folders)
         }
 
@@ -744,11 +744,11 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         }
 
         menu.addItem(NSMenuItem.separator())
-        let category = NSMenuItem(title: "按类别", action: nil, keyEquivalent: "")
+        let category = NSMenuItem(title: "按类别".localized, action: nil, keyEquivalent: "")
         let sub = NSMenu()
         for kind in FileFilterKind.allCases {
             let count = allEntries.filter { kind.matches($0) }.count
-            let item = NSMenuItem(title: "\(kind.rawValue) (\(count))", action: #selector(filterAction(_:)), keyEquivalent: "")
+            let item = NSMenuItem(title: "\(kind.rawValue.localized) (\(count))", action: #selector(filterAction(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = FilterAction(kind: kind, ext: nil)
             item.state = (filterExtension == nil && filterKind == kind) ? .on : .off
@@ -759,7 +759,7 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
         if active {
             menu.addItem(NSMenuItem.separator())
-            let clear = NSMenuItem(title: "清除筛选", action: #selector(clearFilter), keyEquivalent: "")
+            let clear = NSMenuItem(title: "清除筛选".localized, action: #selector(clearFilter), keyEquivalent: "")
             clear.target = self
             menu.addItem(clear)
         }
@@ -1004,37 +1004,37 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             menu.addItem(item)
         }
 
-        add("打开", #selector(openSelected), enabled: hasTarget)
+        add("打开".localized, #selector(openSelected), enabled: hasTarget)
 
-        let openWith = NSMenuItem(title: "打开方式", action: nil, keyEquivalent: "")
+        let openWith = NSMenuItem(title: "打开方式".localized, action: nil, keyEquivalent: "")
         openWith.isEnabled = hasTarget
         if hasTarget { openWith.submenu = openWithMenu(for: urls) }
         menu.addItem(openWith)
 
-        add("在 Finder 中显示", #selector(revealSelected), enabled: hasTarget)
-        add("快速查看", #selector(quickLookSelected), enabled: hasTarget)
+        add("在 Finder 中显示".localized, #selector(revealSelected), enabled: hasTarget)
+        add("快速查看".localized, #selector(quickLookSelected), enabled: hasTarget)
         menu.addItem(NSMenuItem.separator())
-        add("复制", #selector(copySelected), keyEquivalent: "c", enabled: hasTarget)
+        add("复制".localized, #selector(copySelected), keyEquivalent: "c", enabled: hasTarget)
 
         if isExternalMode {
             // 搜索结果卡片只读，可复制结果项但不提供粘贴等改写操作
-            add("拷贝路径", #selector(copyPath), enabled: urls.count == 1)
+            add("拷贝路径".localized, #selector(copyPath), enabled: urls.count == 1)
             return
         }
 
-        add("粘贴", #selector(pasteHere), keyEquivalent: "v", enabled: !clipboardFileURLs().isEmpty)
+        add("粘贴".localized, #selector(pasteHere), keyEquivalent: "v", enabled: !clipboardFileURLs().isEmpty)
         menu.addItem(NSMenuItem.separator())
 
-        add("新建文件夹", #selector(newFolderHere))
-        add(urls.count > 1 ? "压缩 \(urls.count) 项" : "压缩",
+        add("新建文件夹".localized, #selector(newFolderHere))
+        add(urls.count > 1 ? L10n.fmt("压缩 %@ 项", String(urls.count)) : "压缩".localized,
             #selector(compressSelected), enabled: hasTarget)
-        add("解压缩到此处", #selector(extractSelected), enabled: !archives.isEmpty)
-        add("重命名…", #selector(renameSelected), enabled: urls.count == 1)
-        add("移到废纸篓", #selector(trashSelected), enabled: hasTarget)
+        add("解压缩到此处".localized, #selector(extractSelected), enabled: !archives.isEmpty)
+        add("重命名…".localized, #selector(renameSelected), enabled: urls.count == 1)
+        add("移到废纸篓".localized, #selector(trashSelected), enabled: hasTarget)
         menu.addItem(NSMenuItem.separator())
 
-        add("在此处打开终端", #selector(openTerminalHere))
-        add("拷贝路径", #selector(copyPath), enabled: urls.count == 1)
+        add("在此处打开终端".localized, #selector(openTerminalHere))
+        add("拷贝路径".localized, #selector(copyPath), enabled: urls.count == 1)
     }
 
     private func targetURLs() -> [URL] {
@@ -1053,7 +1053,7 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     }
 
     private func openWithMenu(for urls: [URL]) -> NSMenu {
-        let menu = NSMenu(title: "打开方式")
+        let menu = NSMenu(title: "打开方式".localized)
         if let target = urls.first {
             for app in NSWorkspace.shared.urlsForApplications(toOpen: target).prefix(10) {
                 let item = NSMenuItem(title: app.deletingPathExtension().lastPathComponent,
@@ -1065,7 +1065,7 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             }
         }
         if !menu.items.isEmpty { menu.addItem(NSMenuItem.separator()) }
-        let other = NSMenuItem(title: "选择其他应用…", action: #selector(chooseAppToOpen(_:)), keyEquivalent: "")
+        let other = NSMenuItem(title: "选择其他应用…".localized, action: #selector(chooseAppToOpen(_:)), keyEquivalent: "")
         other.target = self
         other.representedObject = urls
         menu.addItem(other)
@@ -1077,7 +1077,7 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         NSWorkspace.shared.open(payload.urls, withApplicationAt: payload.app,
                                 configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
             if let error = error {
-                DispatchQueue.main.async { self?.showError("无法打开", error.localizedDescription) }
+                DispatchQueue.main.async { self?.showError("无法打开".localized, error.localizedDescription) }
             }
         }
     }
@@ -1090,12 +1090,12 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.application]
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
-        panel.title = "选择打开方式"
+        panel.title = "选择打开方式".localized
         if panel.runModal() == .OK, let app = panel.url {
             NSWorkspace.shared.open(urls, withApplicationAt: app,
                                     configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
                 if let error = error {
-                    DispatchQueue.main.async { self?.showError("无法打开", error.localizedDescription) }
+                    DispatchQueue.main.async { self?.showError("无法打开".localized, error.localizedDescription) }
                 }
             }
         }
@@ -1134,18 +1134,18 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
     private func rename(_ url: URL) {
         let alert = NSAlert()
-        alert.messageText = "重命名"
-        alert.informativeText = "为“\(url.lastPathComponent)”输入新名称。"
-        alert.addButton(withTitle: "确定")
-        alert.addButton(withTitle: "取消")
+        alert.messageText = "重命名".localized
+        alert.informativeText = L10n.fmt("为“%@”输入新名称。", String(url.lastPathComponent))
+        alert.addButton(withTitle: "确定".localized)
+        alert.addButton(withTitle: "取消".localized)
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
         field.stringValue = url.lastPathComponent
         alert.accessoryView = field
         if alert.runModal() == .alertFirstButtonReturn {
             if !Store.shared.rename(url, to: field.stringValue) {
                 let warn = NSAlert()
-                warn.messageText = "无法重命名"
-                warn.informativeText = "名称已存在或路径不可写。"
+                warn.messageText = "无法重命名".localized
+                warn.informativeText = "名称已存在或路径不可写。".localized
                 warn.runModal()
             }
             reload()
@@ -1158,15 +1158,15 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = urls.count == 1
-            ? "确定将“\(urls[0].lastPathComponent)”移到废纸篓吗？"
-            : "确定将 \(urls.count) 个项目移到废纸篓吗？"
-        alert.informativeText = "所选文件或目录将被移入废纸篓，可从废纸篓恢复。"
-        alert.addButton(withTitle: "取消")
-        alert.addButton(withTitle: "移到废纸篓")
+            ? L10n.fmt("确定将“%@”移到废纸篓吗？", String(urls[0].lastPathComponent))
+            : L10n.fmt("确定将 %@ 个项目移到废纸篓吗？", String(urls.count))
+        alert.informativeText = "所选文件或目录将被移入废纸篓，可从废纸篓恢复。".localized
+        alert.addButton(withTitle: "取消".localized)
+        alert.addButton(withTitle: "移到废纸篓".localized)
         guard alert.runModal() == .alertSecondButtonReturn else { return }
         let ok = Store.shared.trash(urls)
         reload()
-        if !ok { showError("无法移到废纸篓", "部分项目未能删除，请检查文件权限。") }
+        if !ok { showError("无法移到废纸篓".localized, "部分项目未能删除，请检查文件权限。".localized) }
     }
 
     @objc private func copyPath() {
@@ -1208,7 +1208,7 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         let failures = Store.shared.copy(urls: urls, into: directoryURL)
         reload()
         if !failures.isEmpty {
-            showError("粘贴失败", "\(failures.count) 个项目未能粘贴到“\(directoryURL.lastPathComponent)”。")
+            showError("粘贴失败".localized, L10n.fmt("%@ 个项目未能粘贴到“%@”。", String(failures.count), String(directoryURL.lastPathComponent)))
         }
     }
 
@@ -1253,12 +1253,12 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         let fm = FileManager.default
         let zipURL = uniqueURL(for: urls.count == 1
             ? urls[0].appendingPathExtension("zip")
-            : directoryURL.appendingPathComponent("归档.zip"))
+            : directoryURL.appendingPathComponent("归档.zip".localized))
 
         if urls.count == 1 {
             let (ok, msg) = runTool("/usr/bin/ditto",
                                     ["-c", "-k", "--sequesterRsrc", "--keepParent", urls[0].path, zipURL.path])
-            if !ok { showError("压缩失败", msg); return }
+            if !ok { showError("压缩失败".localized, msg); return }
         } else {
             let tmp = fm.temporaryDirectory.appendingPathComponent("zhige-archive-" + UUID().uuidString, isDirectory: true)
             do {
@@ -1271,7 +1271,7 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
                                         workingDirectory: tmp)
                 if !ok { throw NSError(domain: "Archive", code: 1, userInfo: [NSLocalizedDescriptionKey: msg]) }
             } catch {
-                showError("压缩失败", error.localizedDescription)
+                showError("压缩失败".localized, error.localizedDescription)
                 try? fm.removeItem(at: tmp)
                 return
             }
@@ -1300,11 +1300,11 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
                     try? fm.removeItem(at: dest)
                     NSWorkspace.shared.open(archive)
                     OperationLog.shared.record(.extract, sources: [archive], destination: dest, succeeded: false)
-                    showError("无法解压缩", "\(archive.lastPathComponent)：\(result.1)\n已交给系统默认应用尝试打开。")
+                    showError("无法解压缩".localized, L10n.fmt("%@：%@\n已交给系统默认应用尝试打开。", String(archive.lastPathComponent), String(result.1)))
                 }
             } catch {
                 OperationLog.shared.record(.extract, sources: [archive], succeeded: false)
-                showError("解压缩失败", error.localizedDescription)
+                showError("解压缩失败".localized, error.localizedDescription)
                 break
             }
         }
@@ -1314,14 +1314,14 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     @objc private func openTerminalHere() {
         let dir = terminalDirectory()
         let (ok, msg) = runTool("/usr/bin/open", ["-a", "Terminal", dir.path])
-        if !ok { showError("无法打开终端", msg) }
+        if !ok { showError("无法打开终端".localized, msg) }
     }
 
     private func showError(_ title: String, _ message: String) {
         let alert = NSAlert()
         alert.messageText = title
-        alert.informativeText = message.isEmpty ? "请检查文件权限或格式。" : message
-        alert.addButton(withTitle: "确定")
+        alert.informativeText = message.isEmpty ? "请检查文件权限或格式。".localized : message
+        alert.addButton(withTitle: "确定".localized)
         alert.runModal()
     }
 }

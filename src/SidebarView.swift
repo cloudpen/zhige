@@ -177,11 +177,11 @@ final class SidebarView: NSView {
         if idx >= 0, idx < rows.count,
            case .workspace(let wsIdx, _, _) = rows[idx], wsIdx >= 0 {
             let menu = NSMenu()
-            let rename = NSMenuItem(title: "重命名工作区…", action: #selector(contextRenameWorkspace(_:)), keyEquivalent: "")
+            let rename = NSMenuItem(title: "重命名工作区…".localized, action: #selector(contextRenameWorkspace(_:)), keyEquivalent: "")
             rename.target = self
             rename.representedObject = wsIdx
             menu.addItem(rename)
-            let close = NSMenuItem(title: "关闭工作区", action: #selector(contextCloseWorkspace(_:)), keyEquivalent: "")
+            let close = NSMenuItem(title: "关闭工作区".localized, action: #selector(contextCloseWorkspace(_:)), keyEquivalent: "")
             close.target = self
             close.representedObject = wsIdx
             menu.addItem(close)

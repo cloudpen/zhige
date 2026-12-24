@@ -106,26 +106,26 @@ final class OperationLog {
         switch kind {
         case .move:
             return sources.count > 1
-                ? "移动 \(sources.count) 个项目：\(src)\(arrow(to: dst))"
-                : "移动“\(firstName)”：\(src)\(arrow(to: dst))"
+                ? L10n.fmt("移动 %@ 个项目：%@%@", String(sources.count), String(src), String(arrow(to: dst)))
+                : L10n.fmt("移动“%@”：%@%@", String(firstName), String(src), String(arrow(to: dst)))
         case .copy:
             return sources.count > 1
-                ? "复制 \(sources.count) 个项目：\(src)\(arrow(to: dst))"
-                : "复制“\(firstName)”：\(src)\(arrow(to: dst))"
+                ? L10n.fmt("复制 %@ 个项目：%@%@", String(sources.count), String(src), String(arrow(to: dst)))
+                : L10n.fmt("复制“%@”：%@%@", String(firstName), String(src), String(arrow(to: dst)))
         case .createFolder:
-            return "新建文件夹“\(dstName)”：\(dst)"
+            return L10n.fmt("新建文件夹“%@”：%@", String(dstName), String(dst))
         case .rename:
-            return "重命名“\(firstName)”：\(src)\(arrow(to: dst))"
+            return L10n.fmt("重命名“%@”：%@%@", String(firstName), String(src), String(arrow(to: dst)))
         case .trash:
             return sources.count > 1
-                ? "将 \(sources.count) 个项目移到废纸篓：\(src)"
-                : "移到废纸篓“\(firstName)”：\(src)"
+                ? L10n.fmt("将 %@ 个项目移到废纸篓：%@", String(sources.count), String(src))
+                : L10n.fmt("移到废纸篓“%@”：%@", String(firstName), String(src))
         case .compress:
             return sources.count > 1
-                ? "压缩 \(sources.count) 个项目：\(src)\(arrow(to: dst))"
-                : "压缩“\(firstName)”：\(src)\(arrow(to: dst))"
+                ? L10n.fmt("压缩 %@ 个项目：%@%@", String(sources.count), String(src), String(arrow(to: dst)))
+                : L10n.fmt("压缩“%@”：%@%@", String(firstName), String(src), String(arrow(to: dst)))
         case .extract:
-            return "解压缩“\(firstName)”：\(src)\(arrow(to: dst))"
+            return L10n.fmt("解压缩“%@”：%@%@", String(firstName), String(src), String(arrow(to: dst)))
         }
     }
 }

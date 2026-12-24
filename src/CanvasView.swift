@@ -68,7 +68,8 @@ final class MinimizedCardIconView: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     func updateToolTip() {
-        toolTip = "\(isSearchCard ? "搜索：\(title)" : title) · \(count) 项（单击恢复卡片）"
+        let label = isSearchCard ? L10n.fmt("搜索：%@", String(title)) : title
+        toolTip = L10n.fmt("%@ · %@ 项（单击恢复卡片）", String(label), String(count))
     }
 
     override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
@@ -101,9 +102,9 @@ final class MinimizedCardIconView: NSView {
 
     override func rightMouseDown(with event: NSEvent) {
         let menu = NSMenu()
-        let restore = NSMenuItem(title: "恢复卡片", action: #selector(restoreTapped), keyEquivalent: "")
+        let restore = NSMenuItem(title: "恢复卡片".localized, action: #selector(restoreTapped), keyEquivalent: "")
         restore.target = self
-        let close = NSMenuItem(title: "关闭", action: #selector(closeTapped), keyEquivalent: "")
+        let close = NSMenuItem(title: "关闭".localized, action: #selector(closeTapped), keyEquivalent: "")
         close.target = self
         menu.addItem(restore)
         menu.addItem(NSMenuItem.separator())
@@ -382,12 +383,22 @@ final class CanvasView: NSView, NodeViewDelegate {
         cachedPositions[node.id] ?? NSPoint(x: CGFloat(node.x), y: CGFloat(node.y))
     }
 
-    /// 导线绘制使用的实时卡片帧：开合动画期间跟随卡片实际位置，避免线与卡片脱节
+    /// 导线绘制使用的实时卡片帧：最小化图标、开合动画期间都跟随实际位置，避免线与卡片脱节
     private func visualFrame(for node: CanvasNode) -> NSRect {
+        if node.minimized {
+            return minimizedIcons[node.id]?.frame ?? nodeFrame(for: node)
+        }
         if let view = nodeViews[node.id], let anim = cardAnimations[node.id] {
             return anim.inStage ? screenFrame(fromLogical: view.frame) : view.frame
         }
         return nodeFrame(for: node)
+    }
+
+    /// 卡片（含最小化图标）当前是否显示在画布上，供导线端点判断
+    private func connectionEndpointVisible(for node: CanvasNode) -> Bool {
+        if node.minimized { return minimizedIcons[node.id] != nil }
+        guard let view = nodeViews[node.id] else { return false }
+        return !view.isHidden && view.alphaValue > 0.01
     }
 
     // MARK: - 树状递归布局（保证父子并排、兄弟不重叠）
@@ -656,7 +667,7 @@ final class CanvasView: NSView, NodeViewDelegate {
     private func syncMinimizedIcons() {
         for node in workspace.nodes where node.minimized {
             let count = nodeViews[node.id]?.itemCount ?? 0
-            let accent = Palette.color(node.colorIndex)
+            let accent = branchColor(for: node)
             let title = node.isSearchCard ? (node.searchQuery ?? "") : ((node.path as NSString).lastPathComponent.isEmpty ? node.path : (node.path as NSString).lastPathComponent)
             let icon: MinimizedCardIconView
             if let existing = minimizedIcons[node.id] {
@@ -879,7 +890,9 @@ final class CanvasView: NSView, NodeViewDelegate {
                             sortField: view.fileList.sortField, ascending: view.fileList.sortAscending)
             view.fileList.reload()
         }
+        syncMinimizedIcons()
         syncOpenBranchColors()
+        updateConnections()
         needsDisplay = true
     }
 
@@ -1444,31 +1457,31 @@ final class CanvasView: NSView, NodeViewDelegate {
         }
         let count = selectedNodeIDs.count
         let menu = NSMenu()
-        let minimize = NSMenuItem(title: count > 1 ? "最小化所选 \(count) 张卡片" : "最小化此卡片",
+        let minimize = NSMenuItem(title: count > 1 ? L10n.fmt("最小化所选 %@ 张卡片", String(count)) : "最小化此卡片".localized,
                                   action: #selector(minimizeSelectedFromMenu), keyEquivalent: "")
         minimize.target = self
         menu.addItem(minimize)
-        let close = NSMenuItem(title: count > 1 ? "关闭所选 \(count) 张卡片" : "关闭此卡片",
+        let close = NSMenuItem(title: count > 1 ? L10n.fmt("关闭所选 %@ 张卡片", String(count)) : "关闭此卡片".localized,
                                action: #selector(closeSelectedFromMenu), keyEquivalent: "")
         close.target = self
         menu.addItem(close)
 
-        let colorMenu = NSMenu(title: "分支颜色")
+        let colorMenu = NSMenu(title: "分支颜色".localized)
         for (idx, pair) in Palette.colors.enumerated() {
-            let item = NSMenuItem(title: pair.0, action: #selector(applyBranchColorFromMenu(_:)), keyEquivalent: "")
+            let item = NSMenuItem(title: pair.0.localized, action: #selector(applyBranchColorFromMenu(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = idx
             colorMenu.addItem(item)
         }
         let colorItem = NSMenuItem()
-        colorItem.title = count > 1 ? "设置所选分支颜色" : "设置分支颜色"
+        colorItem.title = count > 1 ? "设置所选分支颜色".localized : "设置分支颜色".localized
         colorItem.submenu = colorMenu
         menu.addItem(colorItem)
         menu.addItem(NSMenuItem.separator())
-        let tidy = NSMenuItem(title: "一键整理画布", action: #selector(tidyFromMenu), keyEquivalent: "")
+        let tidy = NSMenuItem(title: "一键整理画布".localized, action: #selector(tidyFromMenu), keyEquivalent: "")
         tidy.target = self
         menu.addItem(tidy)
-        let selectAll = NSMenuItem(title: "全选卡片", action: #selector(selectAllFromMenu), keyEquivalent: "a")
+        let selectAll = NSMenuItem(title: "全选卡片".localized, action: #selector(selectAllFromMenu), keyEquivalent: "a")
         selectAll.keyEquivalentModifierMask = .command
         selectAll.target = self
         menu.addItem(selectAll)
@@ -1631,9 +1644,8 @@ final class CanvasView: NSView, NodeViewDelegate {
         for node in workspace.nodes {
             guard let pid = node.parentID,
                   let parent = workspace.nodes.first(where: { $0.id == pid }),
-                  let parentView = nodeViews[pid],
-                  let childView = nodeViews[node.id],
-                  !childView.isHidden, childView.alphaValue > 0.01 else { continue }
+                  connectionEndpointVisible(for: parent),
+                  connectionEndpointVisible(for: node) else { continue }
             let parentFrame = visualFrame(for: parent)
             let childFrame = visualFrame(for: node)
             let p1 = parentFrame.origin
@@ -1655,7 +1667,9 @@ final class CanvasView: NSView, NodeViewDelegate {
                 c1 = NSPoint(x: mx, y: start.y)
                 c2 = NSPoint(x: mx, y: end.y)
             default:
-                if !parent.minimized, let rowY = parentView.fileList.rowCenterY(for: node.path) {
+                if !parent.minimized,
+                   let parentView = nodeViews[pid], !parentView.isHidden,
+                   let rowY = parentView.fileList.rowCenterY(for: node.path) {
                     // rowCenterY 为卡片逻辑坐标，需按当前画布缩放换算到屏幕坐标
                     let scale = ps.height / max(1, parentView.bounds.height)
                     let tableTop = p1.y + (36 + 32) * scale
@@ -1677,7 +1691,10 @@ final class CanvasView: NSView, NodeViewDelegate {
             path.move(to: start)
             path.curve(to: end, controlPoint1: c1, controlPoint2: c2)
             path.lineCapStyle = .round
-            childView.branchColor.withAlphaComponent(0.9).setStroke()
+            let color = nodeViews[node.id]?.branchColor
+                ?? minimizedIcons[node.id]?.accent
+                ?? branchColor(for: node)
+            color.withAlphaComponent(0.9).setStroke()
             path.lineWidth = max(1.8, min(3.2, 2.4 * zoom))
             path.stroke()
         }
@@ -1845,8 +1862,9 @@ final class CanvasView: NSView, NodeViewDelegate {
             self.relayout()
             if !failures.isEmpty {
                 let alert = NSAlert()
-                alert.messageText = "部分文件操作失败"
-                alert.informativeText = "\(failures.count) 个项目未能\(copy ? "复制" : "移动")到“\(dest.lastPathComponent)”。"
+                alert.messageText = "部分文件操作失败".localized
+                let verb = L10n.isChinese ? (copy ? "复制" : "移动") : (copy ? "copied" : "moved")
+                alert.informativeText = L10n.fmt("%@ 个项目未能%@到“%@”。", String(failures.count), verb, String(dest.lastPathComponent))
                 alert.runModal()
             }
             self.delegate?.canvasViewDidChange(self)
@@ -1862,11 +1880,11 @@ final class CanvasView: NSView, NodeViewDelegate {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = moving.count == 1
-            ? "确定将“\(moving[0].lastPathComponent)”移动到“\(dest.lastPathComponent)”吗？"
-            : "确定将 \(moving.count) 个项目移动到“\(dest.lastPathComponent)”吗？"
-        alert.informativeText = "移动后原位置不再保留这些项目。"
-        alert.addButton(withTitle: "取消")
-        alert.addButton(withTitle: "移动")
+            ? L10n.fmt("确定将“%@”移动到“%@”吗？", String(moving[0].lastPathComponent), String(dest.lastPathComponent))
+            : L10n.fmt("确定将 %@ 个项目移动到“%@”吗？", String(moving.count), String(dest.lastPathComponent))
+        alert.informativeText = "移动后原位置不再保留这些项目。".localized
+        alert.addButton(withTitle: "取消".localized)
+        alert.addButton(withTitle: "移动".localized)
         // 延迟到下一次事件循环弹出，避免与拖拽会话冲突
         DispatchQueue.main.async {
             guard alert.runModal() == .alertSecondButtonReturn else { return }

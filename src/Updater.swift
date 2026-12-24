@@ -53,10 +53,10 @@ enum UpdateError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .invalidResponse: return "无法解析 GitHub 发布信息"
-        case .noInstaller: return "最新版本中没有找到 DMG 安装包"
-        case .mountFailed(let msg): return "挂载升级包失败：\(msg)"
-        case .scriptFailed(let msg): return "准备升级失败：\(msg)"
+        case .invalidResponse: return "无法解析 GitHub 发布信息".localized
+        case .noInstaller: return "最新版本中没有找到 DMG 安装包".localized
+        case .mountFailed(let msg): return L10n.fmt("挂载升级包失败：%@", String(msg))
+        case .scriptFailed(let msg): return L10n.fmt("准备升级失败：%@", String(msg))
         }
     }
 }
@@ -163,7 +163,7 @@ final class UpdateChecker {
             }
             let info = UpdateInfo(
                 version: release.tagName,
-                title: release.name ?? "枝格 \(release.tagName)",
+                title: release.name ?? L10n.fmt("枝格 %@", String(release.tagName)),
                 notes: release.body ?? "",
                 pageURL: pageURL,
                 downloadURL: downloadURL,
@@ -240,7 +240,7 @@ final class UpdateChecker {
             try? FileManager.default.defaultManagerDetach(volume)
             guard ditto.terminationStatus == 0 else {
                 try? FileManager.default.removeItem(at: stagedApp)
-                DispatchQueue.main.async { completion(.failure(UpdateError.scriptFailed("ditto 退出码 \(ditto.terminationStatus)"))) }
+                DispatchQueue.main.async { completion(.failure(UpdateError.scriptFailed(L10n.fmt("ditto 退出码 %@", String(ditto.terminationStatus))))) }
                 return
             }
             let script = Self.makeReplaceScript(currentApp: currentApp, stagedApp: stagedApp,
@@ -363,15 +363,15 @@ final class UpdateWindowController: NSWindowController, NSTextViewDelegate {
     private let notesView = NSTextView()
     private let progress = NSProgressIndicator()
     private let statusLabel = NSTextField(labelWithString: "")
-    private let installBtn = NSButton(title: "下载并更新", target: nil, action: nil)
-    private let skipBtn = NSButton(title: "跳过此版本", target: nil, action: nil)
-    private let laterBtn = NSButton(title: "稍后", target: nil, action: nil)
+    private let installBtn = NSButton(title: "下载并更新".localized, target: nil, action: nil)
+    private let skipBtn = NSButton(title: "跳过此版本".localized, target: nil, action: nil)
+    private let laterBtn = NSButton(title: "稍后".localized, target: nil, action: nil)
     private var busy = false
 
     private init() {
         let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 420),
                            styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        win.title = "检查更新"
+        win.title = "检查更新".localized
         win.isReleasedWhenClosed = false
         win.center()
         super.init(window: win)
@@ -478,14 +478,14 @@ final class UpdateWindowController: NSWindowController, NSTextViewDelegate {
         self.info = info
         self.checker = checker
         busy = false
-        titleLabel.stringValue = "发现新版本：\(info.title)"
-        versionLabel.stringValue = "当前版本 \(checker.currentVersion)  →  最新版本 \(info.version)"
-        notesView.string = info.notes.isEmpty ? "暂无版本说明。" : info.notes
+        titleLabel.stringValue = L10n.fmt("发现新版本：%@", String(info.title))
+        versionLabel.stringValue = L10n.fmt("当前版本 %@  →  最新版本 %@", String(checker.currentVersion), String(info.version))
+        notesView.string = info.notes.isEmpty ? "暂无版本说明。".localized : info.notes
         notesView.setSelectedRange(NSRange(location: 0, length: 0))
         progress.isHidden = true
         progress.doubleValue = 0
-        statusLabel.stringValue = "升级包来自 GitHub：\(info.assetName)"
-        installBtn.title = "下载并更新"
+        statusLabel.stringValue = L10n.fmt("升级包来自 GitHub：%@", String(info.assetName))
+        installBtn.title = "下载并更新".localized
         installBtn.isEnabled = true
         skipBtn.isHidden = false
         window?.makeKeyAndOrderFront(nil)
@@ -506,10 +506,10 @@ final class UpdateWindowController: NSWindowController, NSTextViewDelegate {
         skipBtn.isHidden = true
         progress.isHidden = false
         progress.doubleValue = 0
-        statusLabel.stringValue = "正在从 GitHub 下载 \(info.assetName)…"
+        statusLabel.stringValue = L10n.fmt("正在从 GitHub 下载 %@…", String(info.assetName))
         checker.download(info, progress: { [weak self] p in
             self?.progress.doubleValue = p
-            if p >= 1 { self?.statusLabel.stringValue = "正在准备安装，应用即将重启…" }
+            if p >= 1 { self?.statusLabel.stringValue = "正在准备安装，应用即将重启…".localized }
         }) { [weak self] result in
             guard let self = self else { return }
             switch result {
@@ -518,9 +518,9 @@ final class UpdateWindowController: NSWindowController, NSTextViewDelegate {
                 self.installBtn.isEnabled = true
                 self.skipBtn.isHidden = false
                 self.progress.isHidden = true
-                self.statusLabel.stringValue = "下载失败：\(err.localizedDescription)"
+                self.statusLabel.stringValue = L10n.fmt("下载失败：%@", String(err.localizedDescription))
             case .success(let dmg):
-                self.statusLabel.stringValue = "正在安装新版本，应用即将重启…"
+                self.statusLabel.stringValue = "正在安装新版本，应用即将重启…".localized
                 checker.install(dmg) { installResult in
                     switch installResult {
                     case .failure(let err):
@@ -528,7 +528,7 @@ final class UpdateWindowController: NSWindowController, NSTextViewDelegate {
                         self.installBtn.isEnabled = true
                         self.skipBtn.isHidden = false
                         self.progress.isHidden = true
-                        self.statusLabel.stringValue = "安装失败：\(err.localizedDescription)"
+                        self.statusLabel.stringValue = L10n.fmt("安装失败：%@", String(err.localizedDescription))
                     case .success:
                         self.window?.close()
                         NSApp.terminate(nil)
