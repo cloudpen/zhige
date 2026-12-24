@@ -844,7 +844,7 @@ final class MainWindowController: NSWindowController, CanvasViewDelegate, Sideba
     }
 
     @objc private func revealSelectedInFinder() {
-        let selected = canvas.subviews.compactMap { $0 as? NodeView }.flatMap { $0.fileList.selectedURLs() }
+        let selected = canvas.visibleNodeViews.flatMap { $0.fileList.selectedURLs() }
         NSWorkspace.shared.activateFileViewerSelecting(selected.isEmpty ? [URL(fileURLWithPath: NSHomeDirectory())] : selected)
     }
 

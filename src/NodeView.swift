@@ -349,9 +349,8 @@ final class NodeView: NSView, FileListViewDelegate {
     var includeContent: Bool = false
     var isPinned: Bool = false
     var isSearchCard: Bool { searchQuery != nil }
-    var logicalSize: NSSize {
-        NSSize(width: bounds.width / max(0.1, zoomScale), height: bounds.height / max(0.1, zoomScale))
-    }
+    /// 卡片逻辑尺寸（bounds 即逻辑坐标系，frame 为缩放后的屏幕尺寸）
+    var logicalSize: NSSize { bounds.size }
     weak var delegate: NodeViewDelegate?
 
     static let cardWidth: CGFloat = 456
@@ -423,10 +422,18 @@ final class NodeView: NSView, FileListViewDelegate {
         if isSearchCard { refresh() }
     }
 
-    /// size 为逻辑尺寸（未乘画布缩放），此处换算为屏幕帧尺寸
+    /// 卡片位于逻辑坐标画布容器中，frame 与 bounds 保持 1:1，内部 AutoLayout 不受缩放干扰
+    func setLogicalFrame(_ f: NSRect) {
+        bounds = NSRect(origin: .zero, size: f.size)
+        frame = f
+        resizeHandle.needsDisplay = true
+    }
+
+    /// size 为逻辑尺寸
     func setCardSize(_ size: NSSize) {
+        bounds = NSRect(origin: .zero, size: size)
         var f = frame
-        f.size = NSSize(width: size.width * zoomScale, height: size.height * zoomScale)
+        f.size = size
         frame = f
         resizeHandle.needsDisplay = true
     }
