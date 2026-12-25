@@ -13,6 +13,7 @@ enum AppearanceStyle: String, Codable, CaseIterable {
     case classic = "经典"
     case floating = "悬浮"
     case sunken = "嵌合"
+    case crisp = "清爽"
 }
 
 enum CanvasTheme: String, Codable, CaseIterable {
@@ -82,9 +83,9 @@ func hexFromColor(_ color: NSColor) -> String {
                   Int((c.blueComponent * 255).rounded()))
 }
 
-/// 卡片配色方案（在明暗主题基础上叠加色调，宣纸原色为默认）
+/// 卡片配色方案（在明暗主题基础上叠加色调，雅白为默认）
 enum CardPalette: String, Codable, CaseIterable {
-    case paper = "宣纸原色"
+    case paper = "雅白"
     case mist = "雾蓝"
     case celadon = "青瓷"
     case mauve = "藕荷"
@@ -330,7 +331,9 @@ struct Workspace: Codable {
         layoutMode = try c.decodeIfPresent(LayoutMode.self, forKey: .layoutMode) ?? .treeRight
         appearance = try c.decodeIfPresent(AppearanceStyle.self, forKey: .appearance) ?? .classic
         theme = try c.decodeIfPresent(CanvasTheme.self, forKey: .theme) ?? .dark
-        cardPalette = try c.decodeIfPresent(CardPalette.self, forKey: .cardPalette) ?? .paper
+        // 兼容旧配置中的「宣纸原色」，统一迁移为默认「雅白」
+        let paletteRaw = try c.decodeIfPresent(String.self, forKey: .cardPalette)
+        cardPalette = paletteRaw.flatMap(CardPalette.init(rawValue:)) ?? .paper
         pattern = try c.decodeIfPresent(BackgroundPattern.self, forKey: .pattern) ?? .dots
         canvasBackground = try c.decodeIfPresent(CanvasBackground.self, forKey: .canvasBackground) ?? .theme
         customCanvasColor = try c.decodeIfPresent(String.self, forKey: .customCanvasColor) ?? ""
@@ -491,10 +494,12 @@ enum Formatters {
                        alpha: 1)
     }
 
-    static func colorForTheme(_ theme: CanvasTheme, palette: CardPalette = .paper) -> ThemeColors {
+    static func colorForTheme(_ theme: CanvasTheme, palette: CardPalette = .paper,
+                              style: AppearanceStyle = .classic) -> ThemeColors {
         // 墨玉在浅色主题下也使用深色卡片，需按深色基调取文字与分隔色
         let baseTheme: CanvasTheme = (palette == .ink && !theme.resolvedIsDark) ? .dark : theme
-        let base = baseColors(for: baseTheme)
+        let isDark = baseTheme.resolvedIsDark
+        let base = (style == .crisp) ? crispColors(isDark: isDark) : baseColors(for: baseTheme)
         guard palette != .paper else { return base }
 
         let t = palette.tints
@@ -518,7 +523,49 @@ enum Formatters {
             rowStripe: base.rowStripe,
             rowHover: base.rowHover,
             sidebarSelected: base.sidebarSelected,
-            sidebarTint: base.sidebarTint
+            sidebarTint: base.sidebarTint,
+            branchRowAlpha: base.branchRowAlpha,
+            connectionAlpha: base.connectionAlpha
+        )
+    }
+
+    /// 清爽主题：纯白卡片与标题栏、冷灰交替行、柔和分支高亮与细导线
+    private static func crispColors(isDark: Bool) -> ThemeColors {
+        if isDark {
+            return ThemeColors(
+                canvas: NSColor(srgbRed: 0.095, green: 0.105, blue: 0.120, alpha: 1),
+                sidebar: NSColor(srgbRed: 0.112, green: 0.122, blue: 0.140, alpha: 1),
+                card: NSColor(srgbRed: 0.125, green: 0.135, blue: 0.152, alpha: 1),
+                cardHeader: NSColor(srgbRed: 0.125, green: 0.135, blue: 0.152, alpha: 1),
+                separator: NSColor(white: 1, alpha: 0.08),
+                primary: NSColor(srgbRed: 0.93, green: 0.94, blue: 0.96, alpha: 1),
+                secondary: NSColor(srgbRed: 0.58, green: 0.61, blue: 0.66, alpha: 1),
+                dot: NSColor(white: 1, alpha: 0.08),
+                rowSelected: NSColor(srgbRed: 0.25, green: 0.45, blue: 0.70, alpha: 0.36),
+                rowStripe: NSColor(white: 1, alpha: 0.035),
+                rowHover: NSColor(white: 1, alpha: 0.05),
+                sidebarSelected: NSColor(srgbRed: 0.25, green: 0.45, blue: 0.70, alpha: 0.32),
+                sidebarTint: NSColor(srgbRed: 0.45, green: 0.28, blue: 0.18, alpha: 1),
+                branchRowAlpha: 0.22,
+                connectionAlpha: 0.78
+            )
+        }
+        return ThemeColors(
+            canvas: .white,
+            sidebar: NSColor(srgbRed: 0.958, green: 0.964, blue: 0.974, alpha: 1),
+            card: .white,
+            cardHeader: .white,
+            separator: NSColor(white: 0, alpha: 0.07),
+            primary: NSColor(srgbRed: 0.14, green: 0.16, blue: 0.19, alpha: 1),
+            secondary: NSColor(srgbRed: 0.44, green: 0.47, blue: 0.52, alpha: 1),
+            dot: NSColor(white: 0, alpha: 0.07),
+            rowSelected: NSColor(srgbRed: 0.30, green: 0.55, blue: 0.88, alpha: 0.18),
+            rowStripe: NSColor(srgbRed: 0.960, green: 0.968, blue: 0.980, alpha: 1),
+            rowHover: NSColor(white: 0, alpha: 0.03),
+            sidebarSelected: NSColor(srgbRed: 0.30, green: 0.55, blue: 0.88, alpha: 0.16),
+            sidebarTint: NSColor(srgbRed: 0.55, green: 0.65, blue: 0.78, alpha: 0.25),
+            branchRowAlpha: 0.16,
+            connectionAlpha: 0.78
         )
     }
 
@@ -538,23 +585,28 @@ enum Formatters {
                 rowStripe: NSColor(white: 1, alpha: 0.045),
                 rowHover: NSColor(white: 1, alpha: 0.05),
                 sidebarSelected: NSColor(srgbRed: 0.16, green: 0.29, blue: 0.44, alpha: 1),
-                sidebarTint: NSColor(srgbRed: 0.45, green: 0.28, blue: 0.18, alpha: 1)
+                sidebarTint: NSColor(srgbRed: 0.45, green: 0.28, blue: 0.18, alpha: 1),
+                branchRowAlpha: 0.28,
+                connectionAlpha: 0.90
             )
         case false:
+            // 默认浅色主题：纯雅白基调，不含宣纸暖黄，仅以极淡冷灰区分层次
             return ThemeColors(
                 canvas: .white,
-                sidebar: NSColor(srgbRed: 0.925, green: 0.915, blue: 0.892, alpha: 1),
-                card: NSColor(srgbRed: 0.985, green: 0.980, blue: 0.965, alpha: 1),
-                cardHeader: NSColor(srgbRed: 0.960, green: 0.950, blue: 0.930, alpha: 1),
-                separator: NSColor(white: 0, alpha: 0.10),
-                primary: NSColor(srgbRed: 0.18, green: 0.18, blue: 0.17, alpha: 1),
-                secondary: NSColor(srgbRed: 0.46, green: 0.45, blue: 0.43, alpha: 1),
-                dot: NSColor(white: 0, alpha: 0.12),
-                rowSelected: NSColor(srgbRed: 0.30, green: 0.48, blue: 0.66, alpha: 0.32),
-                rowStripe: NSColor(srgbRed: 0.935, green: 0.932, blue: 0.922, alpha: 1),
-                rowHover: NSColor(white: 0, alpha: 0.04),
-                sidebarSelected: NSColor(srgbRed: 0.30, green: 0.48, blue: 0.66, alpha: 0.28),
-                sidebarTint: NSColor(srgbRed: 0.78, green: 0.50, blue: 0.32, alpha: 0.35)
+                sidebar: NSColor(srgbRed: 0.973, green: 0.976, blue: 0.980, alpha: 1),
+                card: .white,
+                cardHeader: .white,
+                separator: NSColor(white: 0, alpha: 0.08),
+                primary: NSColor(srgbRed: 0.13, green: 0.14, blue: 0.16, alpha: 1),
+                secondary: NSColor(srgbRed: 0.43, green: 0.45, blue: 0.49, alpha: 1),
+                dot: NSColor(white: 0, alpha: 0.09),
+                rowSelected: NSColor(srgbRed: 0.30, green: 0.55, blue: 0.88, alpha: 0.18),
+                rowStripe: NSColor(srgbRed: 0.964, green: 0.970, blue: 0.978, alpha: 1),
+                rowHover: NSColor(white: 0, alpha: 0.03),
+                sidebarSelected: NSColor(srgbRed: 0.30, green: 0.55, blue: 0.88, alpha: 0.16),
+                sidebarTint: NSColor(srgbRed: 0.55, green: 0.65, blue: 0.78, alpha: 0.25),
+                branchRowAlpha: 0.20,
+                connectionAlpha: 0.90
             )
         }
     }
@@ -574,6 +626,10 @@ struct ThemeColors {
     let rowHover: NSColor
     let sidebarSelected: NSColor
     let sidebarTint: NSColor
+    /// 已展开目录行的分支色铺底透明度
+    let branchRowAlpha: CGFloat
+    /// 分支导线透明度
+    let connectionAlpha: CGFloat
 }
 
 let internalDragType = NSPasteboard.PasteboardType("local.branchcanvas.nodefile")

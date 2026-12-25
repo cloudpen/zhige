@@ -15,6 +15,7 @@ protocol SidebarDelegate: AnyObject {
     func sidebarDidOpenTrash()
     func sidebarDidRequestItemSettings()
     func sidebarDidEjectVolume(_ path: String)
+    func sidebarDidDeleteFavorite(_ path: String)
 }
 
 enum SidebarTrailingAction {
@@ -30,7 +31,7 @@ enum SidebarRow {
     case newFolderView
     case folderView(CanvasNode, Bool)
     case shared
-    case favorite(String, String, UUID?, String) // title, path, openedNodeID, symbol
+    case favorite(String, String, UUID?, String, Bool) // title, path, openedNodeID, symbol, isCustom
     case locations(String, String, String)       // title, path, symbol
     case ejectableVolume(String, String, String) // title, path, symbol
     case trash
@@ -49,6 +50,7 @@ enum SidebarRow {
         switch self {
         case .workspace(let idx, _, _): return idx >= 0 ? .close : .none
         case .folderView: return .close
+        case .favorite(_, _, _, _, true): return .close
         case .ejectableVolume: return .eject
         default: return .none
         }
@@ -124,7 +126,10 @@ final class SidebarView: NSView {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         for t in trackingAreas { removeTrackingArea(t) }
-        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow], owner: self, userInfo: nil))
+        // 使用 .inVisibleRect，避免视图初始 bounds 为零时跟踪区域失效、悬停删除按钮不出现
+        addTrackingArea(NSTrackingArea(rect: .zero,
+                                       options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
+                                       owner: self, userInfo: nil))
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -188,7 +193,42 @@ final class SidebarView: NSView {
             menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
             return
         }
+        if idx >= 0, idx < rows.count, case .favorite(_, let path, _, _, let isCustom) = rows[idx] {
+            let menu = NSMenu()
+            let open = NSMenuItem(title: "在 Finder 中显示".localized, action: #selector(contextRevealFavorite(_:)), keyEquivalent: "")
+            open.target = self
+            open.representedObject = path
+            menu.addItem(open)
+            let reveal = NSMenuItem(title: "打开文件夹到画布".localized, action: #selector(contextOpenFavorite(_:)), keyEquivalent: "")
+            reveal.target = self
+            reveal.representedObject = path
+            menu.addItem(reveal)
+            if isCustom {
+                menu.addItem(NSMenuItem.separator())
+                let remove = NSMenuItem(title: "删除收藏".localized, action: #selector(contextDeleteFavorite(_:)), keyEquivalent: "")
+                remove.target = self
+                remove.representedObject = path
+                menu.addItem(remove)
+            }
+            menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+            return
+        }
         delegate?.sidebarDidRequestItemSettings()
+    }
+
+    @objc private func contextRevealFavorite(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
+
+    @objc private func contextOpenFavorite(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String else { return }
+        delegate?.sidebarDidOpenFolder(path)
+    }
+
+    @objc private func contextDeleteFavorite(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String else { return }
+        delegate?.sidebarDidDeleteFavorite(path)
     }
 
     @objc private func contextRenameWorkspace(_ sender: NSMenuItem) {
@@ -213,9 +253,14 @@ final class SidebarView: NSView {
         case .folderView(let node, _):
             if closeHit { delegate?.sidebarDidCloseNode(node.id) }
             else { delegate?.sidebarDidFocusNode(node.id) }
-        case .favorite(_, let path, let nodeID, _):
-            if let nodeID = nodeID { delegate?.sidebarDidFocusNode(nodeID) }
-            else { delegate?.sidebarDidOpenFolder(path) }
+        case .favorite(_, let path, let nodeID, _, let isCustom):
+            if closeHit {
+                if isCustom { delegate?.sidebarDidDeleteFavorite(path) }
+            } else if let nodeID = nodeID {
+                delegate?.sidebarDidFocusNode(nodeID)
+            } else {
+                delegate?.sidebarDidOpenFolder(path)
+            }
         case .locations(_, let path, _), .ejectableVolume(_, let path, _):
             delegate?.sidebarDidOpenFolder(path)
         case .trash:
@@ -286,12 +331,25 @@ final class SidebarView: NSView {
                               respectFlipped: true, hints: nil)
                     NSGraphicsContext.restoreGraphicsState()
                 }
-            } else if row.hasCloseButton && (selected || hoverRow == idx) {
-                let closeAttrs: [NSAttributedString.Key: Any] = [
-                    .font: AppFonts.font(12),
-                    .foregroundColor: colors.secondary
-                ]
-                ("✕" as NSString).draw(in: NSRect(x: r.maxX - 20, y: r.minY + 6, width: 16, height: 16), withAttributes: closeAttrs)
+            } else if row.hasCloseButton {
+                // 自定义收藏的删除按钮常显，其余行在选中或悬停时显示
+                let customFavorite: Bool = {
+                    if case .favorite(_, _, _, _, true) = row { return true }
+                    return false
+                }()
+                let emphasized = selected || hoverRow == idx
+                if (customFavorite || emphasized),
+                   let img = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil) {
+                    let tint = colors.secondary.withAlphaComponent(emphasized ? 1 : 0.72)
+                    let cfg = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+                        .applying(NSImage.SymbolConfiguration(paletteColors: [tint]))
+                    let icon = img.withSymbolConfiguration(cfg) ?? img
+                    let xr = NSRect(x: r.maxX - 22, y: r.minY + 7, width: 14, height: 14)
+                    NSGraphicsContext.saveGraphicsState()
+                    icon.draw(in: xr, from: .zero, operation: .sourceOver, fraction: 1,
+                              respectFlipped: true, hints: nil)
+                    NSGraphicsContext.restoreGraphicsState()
+                }
             }
         }
     }
@@ -339,7 +397,7 @@ final class SidebarView: NSView {
         case .newFolderView: return ("New Folder View", "plus", nil)
         case .folderView(let node, _): return (node.name, "folder", nil)
         case .shared: return ("Shared", "person.2", nil)
-        case .favorite(let title, _, _, let symbol): return (title, symbol, nil)
+        case .favorite(let title, _, _, let symbol, _): return (title, symbol, nil)
         case .locations(let title, _, let symbol): return (title, symbol, nil)
         case .ejectableVolume(let title, _, let symbol): return (title, symbol, nil)
         case .trash: return ("Trash", "trash", nil)

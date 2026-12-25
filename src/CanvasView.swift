@@ -247,7 +247,9 @@ final class CanvasView: NSView, NodeViewDelegate {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    var colors: ThemeColors { Formatters.colorForTheme(workspace.theme, palette: workspace.cardPalette) }
+    var colors: ThemeColors {
+        Formatters.colorForTheme(workspace.theme, palette: workspace.cardPalette, style: workspace.appearance)
+    }
     var zoom: CGFloat { CGFloat(workspace.zoom) }
     var pan: NSPoint { NSPoint(x: CGFloat(workspace.panX), y: CGFloat(workspace.panY)) }
 
@@ -264,9 +266,10 @@ final class CanvasView: NSView, NodeViewDelegate {
     private var canvasDotColor: NSColor {
         let bg = canvasBackgroundColor.usingColorSpace(.sRGB) ?? canvasBackgroundColor
         let lum = 0.2126 * bg.redComponent + 0.7152 * bg.greenComponent + 0.0722 * bg.blueComponent
+        let crisp = workspace.appearance == .crisp
         return lum < 0.42
-            ? NSColor(white: 1, alpha: 0.11)
-            : NSColor(white: 0, alpha: 0.09)
+            ? NSColor(white: 1, alpha: crisp ? 0.08 : 0.11)
+            : NSColor(white: 0, alpha: crisp ? 0.06 : 0.09)
     }
 
     func replaceWorkspace(_ ws: Workspace) {
@@ -427,43 +430,46 @@ final class CanvasView: NSView, NodeViewDelegate {
 
     private func recomputePositions() {
         var result: [UUID: NSPoint] = [:]
-        let metrics = depthMetrics()
         switch workspace.layoutMode {
         case .manual:
             for node in workspace.nodes {
                 result[node.id] = NSPoint(x: CGFloat(node.x), y: CGFloat(node.y))
             }
-        case .treeRight:
-            let gapX: CGFloat = 72
-            let gapY: CGFloat = 28
-            let x0: CGFloat = 40
-            var cursor: CGFloat = 40
-            for root in children(of: nil) {
-                if root.pinned {
-                    result[root.id] = NSPoint(x: root.x, y: root.y)
-                    continue
-                }
-                cursor = placeTreeRight(node: root, depth: 0, x0: x0, gapX: gapX, gapY: gapY,
-                                        startY: cursor, depthWidths: metrics.widths, into: &result)
-                cursor += gapY
+        case .treeRight, .treeDown:
+            let metrics = depthMetrics()
+            let right = workspace.layoutMode == .treeRight
+            let gapX: CGFloat = right ? 72 : 28
+            let gapY: CGFloat = right ? 28 : 72
+            let origin: CGFloat = 40
+            // 已钉住的卡片先占位，作为其子卡的参照
+            for p in workspace.nodes.filter({ $0.pinned }) {
+                result[p.id] = NSPoint(x: CGFloat(p.x), y: CGFloat(p.y))
             }
-        case .treeDown:
-            let gapX: CGFloat = 28
-            let gapY: CGFloat = 72
-            let y0: CGFloat = 40
-            var cursor: CGFloat = 40
-            for root in children(of: nil) {
-                if root.pinned {
-                    result[root.id] = NSPoint(x: root.x, y: root.y)
-                    continue
+            let ordered = orderedNodesByTree()
+            let maxDepth = ordered.map { depth(of: $0) }.max() ?? 0
+            // 逐层独立排布：某一层的位置只取决于更浅层（父卡）与同层已排卡片，
+            // 绝不受更深层子卡的数量、高度或跨度影响，因此打开子卡不会让父级卡片漂移
+            for d in 0...maxDepth {
+                var cursor: CGFloat = origin
+                for node in ordered where !node.pinned && depth(of: node) == d {
+                    let parentPos = node.parentID.flatMap { result[$0] }
+                    if right {
+                        let x = origin + (0..<d).reduce(0) { $0 + (metrics.widths[$1] ?? NodeView.cardWidth) + gapX }
+                        let y = max(cursor, parentPos?.y ?? origin)
+                        result[node.id] = NSPoint(x: x, y: y)
+                        cursor = y + CGFloat(node.height) + gapY
+                    } else {
+                        let y = origin + (0..<d).reduce(0) { $0 + (metrics.heights[$1] ?? NodeView.cardHeight) + gapY }
+                        let x = max(cursor, parentPos?.x ?? origin)
+                        result[node.id] = NSPoint(x: x, y: y)
+                        cursor = x + CGFloat(node.width) + gapX
+                    }
                 }
-                cursor = placeTreeDown(node: root, depth: 0, y0: y0, gapX: gapX, gapY: gapY,
-                                       startX: cursor, depthHeights: metrics.heights, into: &result)
-                cursor += gapX
             }
         case .radial:
-            let pinnedNodes = workspace.nodes.filter { $0.pinned }
-            for p in pinnedNodes { result[p.id] = NSPoint(x: p.x, y: p.y) }
+            for p in workspace.nodes.filter({ $0.pinned }) {
+                result[p.id] = NSPoint(x: CGFloat(p.x), y: CGFloat(p.y))
+            }
             guard let first = workspace.nodes.first(where: { !$0.pinned }) else { break }
             result[first.id] = NSPoint(x: 320, y: 220)
             let others = workspace.nodes.filter { $0.id != first.id && !$0.pinned }
@@ -479,16 +485,32 @@ final class CanvasView: NSView, NodeViewDelegate {
         cachedPositions = result
     }
 
-    private func depthMetrics() -> (widths: [Int: CGFloat], heights: [Int: CGFloat]) {
-        func depth(of node: CanvasNode) -> Int {
-            var d = 0
-            var cur = node
-            while let pid = cur.parentID, let parent = workspace.nodes.first(where: { $0.id == pid }), d < 32 {
-                d += 1
-                cur = parent
-            }
-            return d
+    private func depth(of node: CanvasNode) -> Int {
+        var d = 0
+        var cur = node
+        while let pid = cur.parentID, let parent = workspace.nodes.first(where: { $0.id == pid }), d < 32 {
+            d += 1
+            cur = parent
         }
+        return d
+    }
+
+    /// 按父卡目录顺序得到的树序遍历，供逐层排布使用
+    private func orderedNodesByTree() -> [CanvasNode] {
+        var ordered: [CanvasNode] = []
+        func visit(_ parentID: UUID?) {
+            for node in children(of: parentID) {
+                ordered.append(node)
+                visit(node.id)
+            }
+        }
+        visit(nil)
+        let seen = Set(ordered.map(\.id))
+        for node in workspace.nodes where !seen.contains(node.id) { ordered.append(node) }
+        return ordered
+    }
+
+    private func depthMetrics() -> (widths: [Int: CGFloat], heights: [Int: CGFloat]) {
         var widths: [Int: CGFloat] = [:]
         var heights: [Int: CGFloat] = [:]
         for node in workspace.nodes {
@@ -499,52 +521,24 @@ final class CanvasView: NSView, NodeViewDelegate {
         return (widths, heights)
     }
 
-    @discardableResult
-    private func placeTreeRight(node: CanvasNode, depth: Int, x0: CGFloat, gapX: CGFloat,
-                                gapY: CGFloat, startY: CGFloat, depthWidths: [Int: CGFloat],
-                                into result: inout [UUID: NSPoint]) -> CGFloat {
-        let x = x0 + (0..<depth).reduce(0) { $0 + (depthWidths[$1] ?? NodeView.cardWidth) + gapX }
-        let h = CGFloat(node.height)
-        let kids = children(of: node.id)
-        if kids.isEmpty {
-            result[node.id] = NSPoint(x: x, y: startY)
-            return startY + h
-        }
-        var cursor = startY
-        for kid in kids {
-            cursor = placeTreeRight(node: kid, depth: depth + 1, x0: x0, gapX: gapX,
-                                    gapY: gapY, startY: cursor, depthWidths: depthWidths, into: &result)
-            cursor += gapY
-        }
-        let span = cursor - gapY - startY
-        result[node.id] = NSPoint(x: x, y: startY + (span - h) / 2)
-        return cursor
-    }
-
-    @discardableResult
-    private func placeTreeDown(node: CanvasNode, depth: Int, y0: CGFloat, gapX: CGFloat,
-                               gapY: CGFloat, startX: CGFloat, depthHeights: [Int: CGFloat],
-                               into result: inout [UUID: NSPoint]) -> CGFloat {
-        let y = y0 + (0..<depth).reduce(0) { $0 + (depthHeights[$1] ?? NodeView.cardHeight) + gapY }
-        let w = CGFloat(node.width)
-        let kids = children(of: node.id)
-        if kids.isEmpty {
-            result[node.id] = NSPoint(x: startX, y: y)
-            return startX + w
-        }
-        var cursor = startX
-        for kid in kids {
-            cursor = placeTreeDown(node: kid, depth: depth + 1, y0: y0, gapX: gapX,
-                                   gapY: gapY, startX: cursor, depthHeights: depthHeights, into: &result)
-            cursor += gapX
-        }
-        let span = cursor - gapX - startX
-        result[node.id] = NSPoint(x: startX + (span - w) / 2, y: y)
-        return cursor
-    }
-
+    /// 默认按父卡片当前目录顺序排列已打开子卡，保证分支导线不交叉；手动摆放与搜索卡不受影响
     private func children(of parentID: UUID?) -> [CanvasNode] {
-        workspace.nodes.filter { $0.parentID == parentID }
+        let kids = workspace.nodes.filter { $0.parentID == parentID }
+        guard let pid = parentID,
+              let parentView = nodeViews[pid], !parentView.isSearchCard,
+              !parentView.fileList.entries.isEmpty else { return kids }
+        var order: [String: Int] = [:]
+        for (idx, entry) in parentView.fileList.entries.enumerated() {
+            order[entry.url.path] = idx
+        }
+        return kids.sorted { a, b in
+            switch (order[a.path], order[b.path]) {
+            case let (ia?, ib?): return ia < ib
+            case (_?, nil): return true
+            case (nil, _?): return false
+            default: return a.path.localizedCaseInsensitiveCompare(b.path) == .orderedAscending
+            }
+        }
     }
 
     // MARK: - 卡片高度自适应
@@ -1166,8 +1160,13 @@ final class CanvasView: NSView, NodeViewDelegate {
         recomputePositions()
         var targets = currentTargetFrames()
         if focusNew, let target = targets[node.id] {
-            adjustPanToReveal(target)
-            targets = currentTargetFrames()
+            // 仅当新卡完全落在可视区之外时才平移画布；
+            // 只要新卡有部分可见就保持视口不动，避免已打开的父级卡片整体漂移
+            let visible = NSRect(x: 0, y: 0, width: bounds.width, height: bounds.height)
+            if !visible.intersects(target) {
+                adjustPanToReveal(target)
+                targets = currentTargetFrames()
+            }
         }
         if let target = targets[node.id], let view = nodeViews[node.id] {
             let origin: NSRect
@@ -1755,8 +1754,10 @@ final class CanvasView: NSView, NodeViewDelegate {
             let color = nodeViews[node.id]?.branchColor
                 ?? minimizedIcons[node.id]?.accent
                 ?? branchColor(for: node)
-            color.withAlphaComponent(0.9).setStroke()
-            path.lineWidth = max(1.8, min(3.2, 2.4 * zoom))
+            color.withAlphaComponent(colors.connectionAlpha).setStroke()
+            let baseWidth: CGFloat = workspace.appearance == .crisp ? 2.0 : 2.4
+            path.lineWidth = max(workspace.appearance == .crisp ? 1.5 : 1.8,
+                                 min(3.2, baseWidth * zoom))
             path.stroke()
         }
     }
@@ -1990,6 +1991,7 @@ final class CanvasView: NSView, NodeViewDelegate {
             workspace.sortAscending = (field == .name)
         }
         applySort()
+        relayout()
         onDirty?()
     }
 

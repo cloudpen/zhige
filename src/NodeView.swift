@@ -377,9 +377,13 @@ final class NodeView: NSView, FileListViewDelegate {
         didSet { syncLayerBorder() }
     }
     private func syncLayerBorder() {
+        let crisp = style == .crisp
+        let active = highlighted || isCanvasSelected
         let color = highlighted ? branchColor : (isCanvasSelected ? NSColor.controlAccentColor : branchColor)
-        layer?.borderColor = color.withAlphaComponent(highlighted || isCanvasSelected ? 1 : 0.92).cgColor
-        layer?.borderWidth = highlighted ? 3.5 : (isCanvasSelected ? 3 : 2)
+        let alpha: CGFloat = crisp ? (active ? 0.95 : 0.62) : (active ? 1 : 0.92)
+        layer?.borderColor = color.withAlphaComponent(alpha).cgColor
+        layer?.borderWidth = highlighted ? (crisp ? 2.6 : 3.5)
+            : (isCanvasSelected ? (crisp ? 2.2 : 3) : (crisp ? 1.5 : 2))
     }
     var isMaximized: Bool = false {
         didSet {
@@ -518,15 +522,15 @@ final class NodeView: NSView, FileListViewDelegate {
         self.compact = compact
         fileList.applyTheme(colors, accent: branchColor, sortField: sortField, ascending: ascending)
         fileList.compact = compact
-        layer?.cornerRadius = style == .floating ? 14 : (style == .sunken ? 8 : 10)
+        layer?.cornerRadius = style == .crisp ? 11 : (style == .floating ? 14 : (style == .sunken ? 8 : 10))
         syncLayerBorder()
         resizeHandle.isHidden = compact || isMaximized
         layer?.backgroundColor = (style == .floating ? colors.card.withAlphaComponent(0.9) : colors.card).cgColor
         layer?.masksToBounds = false
         layer?.shadowColor = NSColor.black.cgColor
-        layer?.shadowOpacity = style == .floating ? 0.28 : 0.12
-        layer?.shadowRadius = style == .floating ? 18 : 6
-        layer?.shadowOffset = NSSize(width: 0, height: -3)
+        layer?.shadowOpacity = style == .crisp ? 0.08 : (style == .floating ? 0.28 : 0.12)
+        layer?.shadowRadius = style == .crisp ? 10 : (style == .floating ? 18 : 6)
+        layer?.shadowOffset = NSSize(width: 0, height: style == .crisp ? -2 : -3)
         header.updateButtonColors(colors.secondary)
         header.updateSearchCardState(isSearchCard, pinned: isPinned)
         header.needsDisplay = true

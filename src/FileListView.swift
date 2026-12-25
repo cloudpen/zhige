@@ -57,7 +57,8 @@ final class FileListRowView: NSTableRowView {
         guard let c = rowColors else { return }
         if let bc = branchColor {
             // 已打开分支行被选中时，仅在同一色系内略微加深，保持整行高亮色一致
-            bc.withAlphaComponent(isDarkTheme ? 0.40 : 0.32).setFill()
+            let alpha = isDarkTheme ? min(0.45, c.branchRowAlpha + 0.12) : c.branchRowAlpha + 0.08
+            bc.withAlphaComponent(alpha).setFill()
             bounds.fill()
             bc.withAlphaComponent(0.95).setFill()
             NSRect(x: 0, y: 0, width: 3, height: bounds.height).fill()
@@ -77,7 +78,8 @@ final class FileListRowView: NSTableRowView {
         }
         // 已打开的目录整行以分支色高亮，与导线、子卡片边框同色
         if let bc = branchColor {
-            bc.withAlphaComponent(isDarkTheme ? 0.28 : 0.24).setFill()
+            let alpha = isDarkTheme ? min(0.36, c.branchRowAlpha + 0.06) : c.branchRowAlpha
+            bc.withAlphaComponent(alpha).setFill()
             bounds.fill()
         }
         // 拖放指向此目录行时给出明确落点提示
@@ -274,7 +276,9 @@ final class FileListHeaderView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         colors.cardHeader.setFill()
         bounds.fill()
-        colors.separator.withAlphaComponent(0.55).setFill()
+        // 保持主题分隔线原有透明度，略提亮为柔和灰线，避免覆盖成深黑线
+        let lineAlpha = min(1.0, colors.separator.alphaComponent * 1.8)
+        colors.separator.withAlphaComponent(lineAlpha).setFill()
         NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
 
         let base: [NSAttributedString.Key: Any] = [

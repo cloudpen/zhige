@@ -44,14 +44,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     private let toolbar = NSView()
     private var layoutBtn = NSButton()
     private var selectionModeBtn = NSButton()
+    private var snapshotBtn = NSButton()
+    private var openFolderBtn = NSButton()
+    private var tidyBtn = NSButton()
+    private var undoBtn = NSButton()
+    private var redoBtn = NSButton()
+    private var settingsBtn = NSButton()
+    private var searchBtn = NSButton()
     private let searchField = NSSearchField()
     private let zoomLabel = NSTextField(labelWithString: "100%")
     private let sidebarBtn = NSButton()
-    private var sidebarItemsBtn = NSButton()
     private var zoomOutBtn = NSButton()
     private var zoomInBtn = NSButton()
     private var fitBtn = NSButton()
-    private var appearanceBtn = NSButton()
     private var helpBtn = NSButton()
     private var sideWidthConstraint: NSLayoutConstraint?
     private var sidebarMenuItem: NSMenuItem?
@@ -62,7 +67,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     private var autoCardHeightMenuItem: NSMenuItem?
     private var autoCheckMenuItem: NSMenuItem?
     private let searchResults = FlippedContainerView()
-    private let searchHeader = NSView()
+    private let searchHeader = FlippedContainerView()
     private let searchScopeControl = NSSegmentedControl(
         labels: FileSearchScope.allCases.map { $0.rawValue.localized },
         trackingMode: .selectOne, target: nil, action: nil
@@ -122,6 +127,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         canvas.repairNodeRelations()
         setupUI()
         setupMenus()
+        SettingsWindowController.shared.host = self
         rebuildSnapshotMenu()
         UndoStack.shared.onChange = { [weak self] in self?.syncUndoMenu() }
         syncUndoMenu()
@@ -246,14 +252,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
 
     /// 统一图标按钮：无边框，使用 SF Symbols 渲染
     private func makeIconButton(_ symbol: String, action: Selector, toolTip: String,
-                                isToggle: Bool = false, width: CGFloat = 28) -> NSButton {
+                                isToggle: Bool = false, width: CGFloat = 26) -> NSButton {
         let btn = NSButton()
         btn.title = ""
         btn.setButtonType(isToggle ? .toggle : .momentaryPushIn)
         btn.bezelStyle = .inline
         btn.isBordered = false
         if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
-            btn.image = img.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 15, weight: .regular))
+            btn.image = img.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 14.5, weight: .regular))
             btn.imageScaling = .scaleProportionallyDown
         }
         btn.contentTintColor = .secondaryLabelColor
@@ -262,7 +268,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         btn.action = action
         btn.translatesAutoresizingMaskIntoConstraints = false
         btn.widthAnchor.constraint(equalToConstant: width).isActive = true
-        btn.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        btn.heightAnchor.constraint(equalToConstant: 26).isActive = true
         return btn
     }
 
@@ -282,21 +288,30 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         sidebarBtn.target = self
         sidebarBtn.action = #selector(toggleSidebar)
         sidebarBtn.translatesAutoresizingMaskIntoConstraints = false
-        sidebarBtn.widthAnchor.constraint(equalToConstant: 28).isActive = true
-        sidebarBtn.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        sidebarBtn.widthAnchor.constraint(equalToConstant: 26).isActive = true
+        sidebarBtn.heightAnchor.constraint(equalToConstant: 26).isActive = true
         sidebarBtn.toolTip = "显示或隐藏左侧面板（⌘\\）".localized
 
-        sidebarItemsBtn = makeIconButton("sidebar.right", action: #selector(showSidebarItemsMenu),
-                                         toolTip: "设置左侧边栏显示的项目".localized)
-
+        openFolderBtn = makeIconButton("folder.badge.plus", action: #selector(openFolders),
+                                       toolTip: "打开文件夹…（⌘O）".localized)
         layoutBtn = makeIconButton("arrow.triangle.branch", action: #selector(showLayoutMenu),
-                                   toolTip: "排布方式、打开文件夹".localized)
+                                   toolTip: "排布方式".localized)
+        tidyBtn = makeIconButton("square.grid.2x2", action: #selector(tidyCards),
+                                 toolTip: "一键整理画布".localized)
         selectionModeBtn = makeIconButton("rectangle.dashed", action: #selector(toggleSelectionMode),
                                           toolTip: "框选多张卡片（或按住 Shift 在空白处拖动）".localized, isToggle: true)
+        snapshotBtn = makeIconButton("camera", action: #selector(showSnapshotMenu),
+                                     toolTip: "画布快照：保存或恢复".localized)
+        undoBtn = makeIconButton("arrow.uturn.backward", action: #selector(undoFileOperation),
+                                 toolTip: "撤销（⌘Z）".localized)
+        redoBtn = makeIconButton("arrow.uturn.forward", action: #selector(redoFileOperation),
+                                 toolTip: "重做（⇧⌘Z）".localized)
 
+        searchBtn = makeIconButton("magnifyingglass", action: #selector(focusSearch),
+                                   toolTip: "搜索文件…（⇧⌘F）".localized)
         searchField.placeholderString = "搜索文件…（回车检索，⇧⌘F）".localized
+        searchField.font = AppFonts.font(12)
         searchField.translatesAutoresizingMaskIntoConstraints = false
-        searchField.widthAnchor.constraint(equalToConstant: 220).isActive = true
         searchField.delegate = self
         searchField.target = self
         searchField.action = #selector(runSearchFromField)
@@ -308,19 +323,20 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         zoomLabel.textColor = .secondaryLabelColor
         zoomInBtn = makeIconButton("plus.magnifyingglass", action: #selector(zoomIn), toolTip: "放大画布（⌘＋）".localized)
         fitBtn = makeIconButton("arrow.up.left.and.arrow.down.right", action: #selector(fitCanvas), toolTip: "适配全部节点（⌘0）".localized)
-        appearanceBtn = makeIconButton("paintbrush", action: #selector(showAppearanceMenu),
-                                       toolTip: "外观与字号".localized)
+        settingsBtn = makeIconButton("gearshape", action: #selector(showSettings),
+                                     toolTip: "设置…（⌘,）".localized)
         helpBtn = makeIconButton("questionmark.circle", action: #selector(toggleShortcuts),
                                  toolTip: "快捷键一览（按住 Control）".localized)
 
         let stack = NSStackView(views: [
-            brand, sidebarBtn, sidebarItemsBtn, layoutBtn, selectionModeBtn, searchField,
-            NSView(), zoomOutBtn, zoomLabel, zoomInBtn, fitBtn, appearanceBtn, helpBtn
+            brand, sidebarBtn, openFolderBtn, layoutBtn, tidyBtn, selectionModeBtn, snapshotBtn,
+            undoBtn, redoBtn, searchBtn,
+            NSView(), zoomOutBtn, zoomLabel, zoomInBtn, fitBtn, settingsBtn, helpBtn
         ])
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .horizontal
         stack.alignment = .centerY
-        stack.spacing = 8
+        stack.spacing = 6
         toolbar.addSubview(stack)
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 14),
@@ -342,6 +358,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
 
         searchHeader.wantsLayer = true
         searchResults.addSubview(searchHeader)
+        searchHeader.addSubview(searchField)
 
         searchScopeControl.font = AppFonts.font(11.5)
         searchScopeControl.selectedSegment = FileSearchScope.allCases.firstIndex(of: searchScope) ?? 0
@@ -451,12 +468,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             ("拖动文件到节点".localized, "移动文件；按住 ⌥ 复制".localized),
             ("双击文件夹 / 文件".localized, "展开为新分支 / 系统默认打开".localized),
             ("空格（选中文件）".localized, "Quick Look 快速查看，再按空格或 Esc 关闭".localized),
-            ("工具栏「外观与字号」".localized, "主题、卡片样式、配色、底纹、画布背景色；「字号」子菜单设为 9–16 pt 或自定义".localized),
+            ("⌘ , 或工具栏「设置」".localized, "主题、卡片样式、配色、底纹、画布背景色、字号与侧栏项目".localized),
             ("卡片右上角筛选按钮".localized, "按扩展名、文件夹或类别筛选，支持按名称筛选".localized),
             ("拖动表头列分隔线".localized, "调整 Name / Size / Date Modified 列宽".localized),
             ("文件右键菜单".localized, "打开方式、压缩 / 解压缩、在此处打开终端".localized),
             ("⌘ \\", "显示或隐藏左侧面板".localized),
-            ("工具栏「侧栏项目」/ 侧栏右键".localized, "设置左侧边栏显示的项目".localized),
+            ("设置 → 侧栏 / 侧栏右键".localized, "编辑侧栏项目、添加或删除自定义收藏（也可悬停收藏行点 ✕）".localized),
             ("侧栏「⏏」按钮".localized, "退出已挂载的 U 盘或 DMG 安装包".localized),
             ("按住 Control".localized, "显示或隐藏本表".localized)
         ]
@@ -553,10 +570,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         zoomLabel.font = AppFonts.font(11.5)
         let theme = canvas.workspace.theme
         let isDark = theme.resolvedIsDark
-        let c = Formatters.colorForTheme(theme)
+        let c = Formatters.colorForTheme(theme, style: canvas.workspace.appearance)
         sidebarBtn.state = collection.sidebarVisible ? .on : .off
         sidebarBtn.contentTintColor = collection.sidebarVisible ? Palette.color(0) : c.primary
-        for btn in [sidebarItemsBtn, layoutBtn, selectionModeBtn, zoomOutBtn, zoomInBtn, fitBtn, appearanceBtn, helpBtn] {
+        for btn in [openFolderBtn, layoutBtn, tidyBtn, selectionModeBtn, snapshotBtn,
+                    undoBtn, redoBtn, searchBtn, zoomOutBtn, zoomInBtn, fitBtn, settingsBtn, helpBtn] {
             btn.contentTintColor = c.primary
         }
         syncSelectionModeControl()
@@ -580,7 +598,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     // MARK: - 侧边栏数据
 
     private func refreshSidebar() {
-        let c = Formatters.colorForTheme(canvas.workspace.theme)
+        let c = Formatters.colorForTheme(canvas.workspace.theme, style: canvas.workspace.appearance)
         sidebar.colors = c
         let home = NSHomeDirectory()
         let show = collection.sidebarItems
@@ -612,7 +630,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         if show["favorites"] {
             var group: [SidebarRow] = []
             if show["recents"] {
-                group.append(.favorite("Recents", canvas.workspace.recents.first ?? home, nil, "clock"))
+                group.append(.favorite("Recents", canvas.workspace.recents.first ?? home, nil, "clock", false))
             }
             let common: [(String, String, String, String)] = [
                 ("zz", home, "house", "favHome"),
@@ -627,12 +645,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             for (title, path, sym, key) in common
                 where show[key] && FileManager.default.fileExists(atPath: path) {
                 let opened = canvas.workspace.nodes.first(where: { $0.path == path })?.id
-                group.append(.favorite(title, path, opened, sym))
+                group.append(.favorite(title, path, opened, sym, false))
             }
             if show["customFavorites"] {
                 for path in canvas.workspace.favorites {
                     let opened = canvas.workspace.nodes.first(where: { $0.path == path })?.id
-                    group.append(.favorite((path as NSString).lastPathComponent, path, opened, "folder.fill"))
+                    group.append(.favorite((path as NSString).lastPathComponent, path, opened, "folder.fill", true))
                 }
             }
             if !group.isEmpty {
@@ -851,7 +869,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     }
 
     func sidebarDidRequestItemSettings() {
-        makeSidebarItemsMenu().popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+        SettingsWindowController.shared.show(tab: .sidebar)
+    }
+
+    func sidebarDidDeleteFavorite(_ path: String) {
+        removeFavorite(path)
+    }
+
+    /// 从收藏列表移除（不触碰磁盘上的文件）
+    func removeFavorite(_ path: String) {
+        guard canvas.workspace.favorites.contains(path) else { return }
+        canvas.workspace.favorites.removeAll { $0 == path }
+        persist()
+        SettingsWindowController.shared.refreshIfVisible()
     }
 
     private func recordRecent(_ path: String) {
@@ -863,20 +893,25 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
 
     // MARK: - 菜单
 
+    private func menuItem(_ title: String, _ action: Selector, _ key: String = "",
+                          modifiers: NSEvent.ModifierFlags = .command) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.keyEquivalentModifierMask = modifiers
+        item.target = self
+        return item
+    }
+
     private func setupMenus() {
         let main = NSMenu()
+
+        // 应用
         let appMenuItem = NSMenuItem()
-        main.addItem(appMenuItem)
         let appMenu = NSMenu()
-        let aboutItem = NSMenuItem(title: "关于枝格".localized, action: #selector(showAbout), keyEquivalent: "")
-        aboutItem.target = self
-        appMenu.addItem(aboutItem)
+        appMenu.addItem(menuItem("关于枝格".localized, #selector(showAbout)))
+        appMenu.addItem(menuItem("设置…".localized, #selector(showSettings), ","))
         appMenu.addItem(NSMenuItem.separator())
-        let checkItem = NSMenuItem(title: "检查更新…".localized, action: #selector(checkForUpdates), keyEquivalent: "")
-        checkItem.target = self
-        appMenu.addItem(checkItem)
-        let autoItem = NSMenuItem(title: "启动时自动检查更新".localized, action: #selector(toggleAutoCheckUpdates), keyEquivalent: "")
-        autoItem.target = self
+        appMenu.addItem(menuItem("检查更新…".localized, #selector(checkForUpdates)))
+        let autoItem = menuItem("启动时自动检查更新".localized, #selector(toggleAutoCheckUpdates))
         autoItem.state = UpdateChecker.shared.autoCheckEnabled ? .on : .off
         autoCheckMenuItem = autoItem
         appMenu.addItem(autoItem)
@@ -885,122 +920,104 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "退出枝格".localized, action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
+        main.addItem(appMenuItem)
 
+        // 文件
         let fileMenu = NSMenu(title: "文件".localized)
-        fileMenu.addItem(withTitle: "打开文件夹…".localized, action: #selector(openFolders), keyEquivalent: "o")
-        let searchItem = NSMenuItem(title: "搜索文件…".localized, action: #selector(focusSearch), keyEquivalent: "F")
-        searchItem.keyEquivalentModifierMask = [.command, .shift]
-        searchItem.target = self
-        fileMenu.addItem(searchItem)
-        fileMenu.addItem(withTitle: "添加收藏…".localized, action: #selector(addFavorite), keyEquivalent: "")
-        fileMenu.addItem(withTitle: "在 Finder 中显示所选".localized, action: #selector(revealSelectedInFinder), keyEquivalent: "r")
-        let renameWsItem = NSMenuItem(title: "重命名工作区…".localized, action: #selector(renameWorkspace), keyEquivalent: "R")
-        renameWsItem.keyEquivalentModifierMask = [.command, .shift]
-        renameWsItem.target = self
-        fileMenu.addItem(renameWsItem)
+        fileMenu.addItem(menuItem("打开文件夹…".localized, #selector(openFolders), "o"))
+        fileMenu.addItem(menuItem("搜索文件…".localized, #selector(focusSearch), "F", modifiers: [.command, .shift]))
+        fileMenu.addItem(menuItem("添加收藏…".localized, #selector(addFavorite)))
+        fileMenu.addItem(menuItem("在 Finder 中显示所选".localized, #selector(revealSelectedInFinder), "r"))
         fileMenu.addItem(NSMenuItem.separator())
-        let logItem = NSMenuItem(title: "记录文件操作".localized, action: #selector(toggleOperationLog), keyEquivalent: "")
-        logItem.target = self
-        logItem.state = collection.logFileOperations ? .on : .off
-        fileMenu.addItem(logItem)
-        operationLogMenuItem = logItem
-        let logViewItem = NSMenuItem(title: "操作记录…".localized, action: #selector(showOperationLog), keyEquivalent: "L")
-        logViewItem.keyEquivalentModifierMask = [.command, .shift]
-        logViewItem.target = self
-        fileMenu.addItem(logViewItem)
+        fileMenu.addItem(menuItem("重命名工作区…".localized, #selector(renameWorkspace), "R", modifiers: [.command, .shift]))
+        fileMenu.addItem(menuItem("清空画布（不删除文件）".localized, #selector(clearCanvas)))
         fileMenu.addItem(NSMenuItem.separator())
-        fileMenu.addItem(withTitle: "清空画布（不删除文件）".localized, action: #selector(clearCanvas), keyEquivalent: "")
+        fileMenu.addItem(menuItem("操作记录…".localized, #selector(showOperationLog), "L", modifiers: [.command, .shift]))
         let fileItem = NSMenuItem()
         fileItem.submenu = fileMenu
         main.addItem(fileItem)
 
+        // 编辑
         let editMenu = NSMenu(title: "编辑".localized)
-        let undoItem = NSMenuItem(title: "撤销".localized, action: #selector(undoFileOperation), keyEquivalent: "z")
-        undoItem.target = self
+        let undoItem = menuItem("撤销".localized, #selector(undoFileOperation), "z")
         editMenu.addItem(undoItem)
         undoMenuItem = undoItem
-        let redoItem = NSMenuItem(title: "重做".localized, action: #selector(redoFileOperation), keyEquivalent: "Z")
-        redoItem.keyEquivalentModifierMask = [.command, .shift]
-        redoItem.target = self
+        let redoItem = menuItem("重做".localized, #selector(redoFileOperation), "Z", modifiers: [.command, .shift])
         editMenu.addItem(redoItem)
         redoMenuItem = redoItem
         editMenu.addItem(NSMenuItem.separator())
-        let selectAllCardsItem = NSMenuItem(title: "全选卡片".localized, action: #selector(selectAllCards), keyEquivalent: "a")
-        selectAllCardsItem.target = self
-        editMenu.addItem(selectAllCardsItem)
-        let batchRenameItem = NSMenuItem(title: "批量重命名所选…".localized, action: #selector(batchRenameSelectedFiles), keyEquivalent: "")
-        batchRenameItem.target = self
-        editMenu.addItem(batchRenameItem)
-        for (title, sel) in [
-            ("框选模式".localized, #selector(toggleSelectionMode)),
-            ("最小化所选卡片".localized, #selector(minimizeSelectedCards)),
-            ("关闭所选卡片".localized, #selector(closeSelectedCards)),
-            ("一键整理画布".localized, #selector(tidyCards))
-        ] {
-            let item = NSMenuItem(title: title, action: sel, keyEquivalent: "")
-            item.target = self
-            editMenu.addItem(item)
-        }
+        editMenu.addItem(menuItem("全选卡片".localized, #selector(selectAllCards), "a"))
+        editMenu.addItem(menuItem("框选模式".localized, #selector(toggleSelectionMode)))
+        editMenu.addItem(menuItem("批量重命名所选…".localized, #selector(batchRenameSelectedFiles)))
+        editMenu.addItem(NSMenuItem.separator())
+        editMenu.addItem(menuItem("最小化所选卡片".localized, #selector(minimizeSelectedCards)))
+        editMenu.addItem(menuItem("关闭所选卡片".localized, #selector(closeSelectedCards)))
+        editMenu.addItem(NSMenuItem.separator())
+        editMenu.addItem(menuItem("一键整理画布".localized, #selector(tidyCards)))
         let editItem = NSMenuItem()
         editItem.submenu = editMenu
         main.addItem(editItem)
 
+        // 显示
         let viewMenu = NSMenu(title: "显示".localized)
-        viewMenu.addItem(withTitle: "向右展开".localized, action: #selector(setModeRight), keyEquivalent: "1")
-        viewMenu.addItem(withTitle: "向下展开".localized, action: #selector(setModeDown), keyEquivalent: "2")
-        viewMenu.addItem(withTitle: "星形放射".localized, action: #selector(setModeRadial), keyEquivalent: "3")
-        viewMenu.addItem(withTitle: "手动摆放".localized, action: #selector(setModeManual), keyEquivalent: "4")
+        let layoutSub = NSMenu(title: "排布方式".localized)
+        for (title, key, sel) in [
+            ("向右展开".localized, "1", #selector(setModeRight)),
+            ("向下展开".localized, "2", #selector(setModeDown)),
+            ("星形放射".localized, "3", #selector(setModeRadial)),
+            ("手动摆放".localized, "4", #selector(setModeManual))
+        ] {
+            layoutSub.addItem(menuItem(title, sel, key))
+        }
+        let layoutSubItem = NSMenuItem(title: "排布方式".localized, action: nil, keyEquivalent: "")
+        layoutSubItem.submenu = layoutSub
+        viewMenu.addItem(layoutSubItem)
         viewMenu.addItem(NSMenuItem.separator())
-        viewMenu.addItem(withTitle: "放大".localized, action: #selector(zoomIn), keyEquivalent: "+")
-        viewMenu.addItem(withTitle: "缩小".localized, action: #selector(zoomOut), keyEquivalent: "-")
-        viewMenu.addItem(withTitle: "适配全部".localized, action: #selector(fitCanvas), keyEquivalent: "0")
-        let autoHeightItem = NSMenuItem(title: "自动调整卡片高度".localized, action: #selector(toggleAutoCardHeight), keyEquivalent: "")
-        autoHeightItem.target = self
+        viewMenu.addItem(menuItem("放大".localized, #selector(zoomIn), "+"))
+        viewMenu.addItem(menuItem("缩小".localized, #selector(zoomOut), "-"))
+        viewMenu.addItem(menuItem("适配全部".localized, #selector(fitCanvas), "0"))
+        let autoHeightItem = menuItem("自动调整卡片高度".localized, #selector(toggleAutoCardHeight))
         autoHeightItem.state = collection.autoCardHeight ? .on : .off
         viewMenu.addItem(autoHeightItem)
         autoCardHeightMenuItem = autoHeightItem
         viewMenu.addItem(NSMenuItem.separator())
-        let sideItem = NSMenuItem(title: "隐藏左侧面板".localized, action: #selector(toggleSidebar), keyEquivalent: "\\")
-        sideItem.keyEquivalentModifierMask = .command
-        sideItem.target = self
+        let sideItem = menuItem("隐藏左侧面板".localized, #selector(toggleSidebar), "\\")
         viewMenu.addItem(sideItem)
         sidebarMenuItem = sideItem
-        viewMenu.addItem(withTitle: "侧栏项目…".localized, action: #selector(showSidebarItemsMenu), keyEquivalent: "")
-        viewMenu.addItem(withTitle: "外观设置…".localized, action: #selector(showAppearanceMenu), keyEquivalent: "")
+        viewMenu.addItem(NSMenuItem.separator())
         let snapshotSub = NSMenu(title: "画布快照".localized)
         snapshotSubmenu = snapshotSub
-        let snapshotItem = NSMenuItem()
-        snapshotItem.title = "画布快照".localized
+        let snapshotItem = NSMenuItem(title: "画布快照".localized, action: nil, keyEquivalent: "")
         snapshotItem.submenu = snapshotSub
         viewMenu.addItem(snapshotItem)
-        viewMenu.addItem(withTitle: "快捷键一览".localized, action: #selector(toggleShortcuts), keyEquivalent: "/")
-        let paletteItem = NSMenuItem(title: "命令面板…".localized, action: #selector(showCommandPalette), keyEquivalent: "P")
-        paletteItem.keyEquivalentModifierMask = [.command, .shift]
-        paletteItem.target = self
-        viewMenu.addItem(paletteItem)
+        viewMenu.addItem(NSMenuItem.separator())
+        viewMenu.addItem(menuItem("设置…".localized, #selector(showSettings), ","))
+        viewMenu.addItem(menuItem("命令面板…".localized, #selector(showCommandPalette), "P", modifiers: [.command, .shift]))
         let viewItem = NSMenuItem()
         viewItem.submenu = viewMenu
         main.addItem(viewItem)
 
-        let favMenu = NSMenu(title: "收藏".localized)
-        favMenu.addItem(withTitle: "添加当前文件夹…".localized, action: #selector(addFavorite), keyEquivalent: "")
-        favMenu.addItem(NSMenuItem.separator())
-        let favItem = NSMenuItem()
-        favItem.submenu = favMenu
-        main.addItem(favItem)
-        rebuildFavoritesMenu(favMenu)
+        // 窗口
+        let windowMenu = NSMenu(title: "窗口".localized)
+        windowMenu.addItem(withTitle: "最小化".localized, action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "缩放".localized, action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        windowMenu.addItem(NSMenuItem.separator())
+        windowMenu.addItem(withTitle: "前置全部窗口".localized, action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
+        let windowItem = NSMenuItem()
+        windowItem.submenu = windowMenu
+        main.addItem(windowItem)
+
+        // 帮助：仅保留本应用独有项；「检查更新…」「关于枝格」已在「应用」菜单中
+        let helpMenu = NSMenu(title: "帮助".localized)
+        helpMenu.addItem(menuItem("快捷键一览".localized, #selector(toggleShortcuts), "/", modifiers: []))
+        let helpItem = NSMenuItem()
+        helpItem.submenu = helpMenu
+        main.addItem(helpItem)
 
         NSApp.mainMenu = main
-    }
-
-    private func rebuildFavoritesMenu(_ menu: NSMenu) {
-        menu.items.filter { $0.action == #selector(openFavorite(_:)) }.forEach { menu.removeItem($0) }
-        for path in canvas.workspace.favorites {
-            let item = NSMenuItem(title: (path as NSString).lastPathComponent, action: #selector(openFavorite(_:)), keyEquivalent: "")
-            item.representedObject = path
-            item.toolTip = path
-            menu.addItem(item)
-        }
+        NSApp.windowsMenu = windowMenu
+        // 将系统自动追加的「搜索」与「发送反馈」项引导至不显示在菜单栏的菜单
+        NSApp.helpMenu = NSMenu(title: "UnusedHelpMenu")
     }
 
     private func rebuildSnapshotMenu() {
@@ -1024,14 +1041,23 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         menu.addItem(delete)
     }
 
+    @objc private func showSnapshotMenu() {
+        rebuildSnapshotMenu()
+        snapshotSubmenu?.popUp(positioning: nil,
+                               at: NSPoint(x: 0, y: snapshotBtn.bounds.height - 4),
+                               in: snapshotBtn)
+    }
+
     // MARK: - 动作
 
     private func syncUndoMenu() {
         let stack = UndoStack.shared
         undoMenuItem?.title = stack.undoLabel.map { L10n.fmt("撤销：%@", String($0)) } ?? "撤销".localized
         undoMenuItem?.isEnabled = stack.canUndo
+        undoBtn.isEnabled = stack.canUndo
         redoMenuItem?.title = stack.redoLabel.map { L10n.fmt("重做：%@", String($0)) } ?? "重做".localized
         redoMenuItem?.isEnabled = stack.canRedo
+        redoBtn.isEnabled = stack.canRedo
     }
 
     private var isTextEditingActive: Bool {
@@ -1090,8 +1116,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     }
 
     @objc private func restoreSnapshot(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? UUID,
-              let snap = collection.snapshots.first(where: { $0.id == id }) else { return }
+        guard let id = sender.representedObject as? UUID else { return }
+        restoreSnapshot(id: id)
+    }
+
+    private func restoreSnapshot(id: UUID) {
+        guard let snap = collection.snapshots.first(where: { $0.id == id }) else { return }
         let alert = NSAlert()
         alert.messageText = "恢复画布快照".localized
         alert.informativeText = L10n.fmt("将当前画布替换为“%@”（%@ 张卡片），不会删除或修改任何实际文件。", String(snap.name), String(snap.nodes.count))
@@ -1131,6 +1161,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         alert.accessoryView = popup
         guard alert.runModal() == .alertSecondButtonReturn,
               let id = popup.selectedItem?.representedObject as? UUID else { return }
+        removeSnapshot(id: id)
+    }
+
+    private func removeSnapshot(id: UUID) {
         collection.snapshots.removeAll { $0.id == id }
         persist()
     }
@@ -1159,6 +1193,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
 
     @objc private func showAbout() {
         AboutWindowController.shared.show()
+    }
+
+    @objc private func showSettings() {
+        SettingsWindowController.shared.show(tab: .general)
+    }
+
+    @objc private func showAppearanceSettings() {
+        SettingsWindowController.shared.show(tab: .appearance)
+    }
+
+    @objc private func showSidebarSettings() {
+        SettingsWindowController.shared.show(tab: .sidebar)
     }
 
     @objc private func checkForUpdates() {
@@ -1219,8 +1265,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         add("缩小画布".localized, "视图".localized, "⌘－", zoomOut)
         add("适配全部节点".localized, "视图".localized, "⌘0", fitCanvas)
         add("显示或隐藏左侧面板".localized, "视图".localized, "⌘\\", toggleSidebar)
-        add("外观设置…".localized, "视图".localized, "", showAppearanceMenu)
-        add("侧栏项目…".localized, "视图".localized, "", showSidebarItemsMenu)
+        add("外观设置…".localized, "设置".localized, "", showAppearanceSettings)
+        add("侧栏项目…".localized, "设置".localized, "", showSidebarSettings)
         add("快捷键一览".localized, "视图".localized, "按住 Control".localized, toggleShortcuts)
         add("重命名工作区…".localized, "工作区".localized, "⇧⌘R", renameWorkspace)
         add("检查更新…".localized, "应用".localized, "", checkForUpdates)
@@ -1289,14 +1335,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             if !canvas.workspace.favorites.contains(url.path) {
                 canvas.workspace.favorites.append(url.path)
                 persist()
-                if let favMenu = NSApp.mainMenu?.items.last?.submenu { rebuildFavoritesMenu(favMenu) }
+                SettingsWindowController.shared.refreshIfVisible()
             }
         }
-    }
-
-    @objc private func openFavorite(_ sender: NSMenuItem) {
-        guard let path = sender.representedObject as? String else { return }
-        sidebarDidOpenFolder(path)
     }
 
     @objc private func batchRenameSelectedFiles() {
@@ -1427,174 +1468,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         Store.shared.saveCollection(collection)
     }
 
-    private func makeSidebarItemsMenu() -> NSMenu {
-        let menu = NSMenu(title: "侧栏项目".localized)
-        let show = collection.sidebarItems
-        func add(_ title: String, _ key: String, to target: NSMenu = menu) {
-            let item = NSMenuItem(title: title, action: #selector(toggleSidebarItem(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = key
-            item.state = show[key] ? .on : .off
-            target.addItem(item)
-        }
-        add("工作区".localized, "workspaces")
-        add("文件夹视图".localized, "folderViews")
-        add("共享".localized, "shared")
-        add("收藏".localized, "favorites")
-        add("位置".localized, "locations")
-        add("标签".localized, "tags")
-        menu.addItem(NSMenuItem.separator())
-
-        let fav = NSMenuItem(title: "收藏项目".localized, action: nil, keyEquivalent: "")
-        let favSub = NSMenu()
-        add("最近使用".localized, "recents", to: favSub)
-        add("家目录".localized, "favHome", to: favSub)
-        add("桌面".localized, "favDesktop", to: favSub)
-        add("文稿".localized, "favDocuments", to: favSub)
-        add("下载".localized, "favDownloads", to: favSub)
-        add("图片".localized, "favPictures", to: favSub)
-        add("影片".localized, "favMovies", to: favSub)
-        add("音乐".localized, "favMusic", to: favSub)
-        add("应用程序".localized, "favApplications", to: favSub)
-        add("自定义收藏".localized, "customFavorites", to: favSub)
-        fav.submenu = favSub
-        menu.addItem(fav)
-
-        let loc = NSMenuItem(title: "位置项目".localized, action: nil, keyEquivalent: "")
-        let locSub = NSMenu()
-        add("iCloud Drive", "locICloud", to: locSub)
-        add("家目录".localized, "locHome", to: locSub)
-        add("磁盘与卷".localized, "locDisks", to: locSub)
-        add("废纸篓".localized, "locTrash", to: locSub)
-        loc.submenu = locSub
-        menu.addItem(loc)
-
-        menu.addItem(NSMenuItem.separator())
-        menu.addItem(withTitle: "恢复默认显示".localized, action: #selector(resetSidebarItems), keyEquivalent: "")
-        return menu
-    }
-
-    @objc private func showSidebarItemsMenu() {
-        makeSidebarItemsMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: sidebarItemsBtn.bounds.height - 4),
-                                     in: sidebarItemsBtn)
-    }
-
-    @objc private func toggleSidebarItem(_ sender: NSMenuItem) {
-        guard let key = sender.representedObject as? String else { return }
-        collection.sidebarItems[key] = !collection.sidebarItems[key]
-        Store.shared.saveCollection(collection)
-        refreshSidebar()
-    }
-
-    @objc private func resetSidebarItems() {
-        collection.sidebarItems.reset()
-        Store.shared.saveCollection(collection)
-        refreshSidebar()
-    }
-
-    @objc private func showAppearanceMenu() {
-        let menu = NSMenu()
-        let theme = NSMenuItem(title: "主题".localized, action: nil, keyEquivalent: "")
-        let themeSub = NSMenu()
-        for t in CanvasTheme.allCases {
-            let item = NSMenuItem(title: t.rawValue.localized, action: #selector(setTheme(_:)), keyEquivalent: "")
-            item.representedObject = t.rawValue
-            item.state = canvas.workspace.theme == t ? .on : .off
-            themeSub.addItem(item)
-        }
-        theme.submenu = themeSub
-        menu.addItem(theme)
-
-        let style = NSMenuItem(title: "卡片样式".localized, action: nil, keyEquivalent: "")
-        let styleSub = NSMenu()
-        for s in AppearanceStyle.allCases {
-            let item = NSMenuItem(title: s.rawValue.localized, action: #selector(setStyle(_:)), keyEquivalent: "")
-            item.representedObject = s.rawValue
-            item.state = canvas.workspace.appearance == s ? .on : .off
-            styleSub.addItem(item)
-        }
-        style.submenu = styleSub
-        menu.addItem(style)
-
-        let palette = NSMenuItem(title: "卡片配色".localized, action: nil, keyEquivalent: "")
-        let paletteSub = NSMenu()
-        for p in CardPalette.allCases {
-            let item = NSMenuItem(title: p.rawValue.localized, action: #selector(setCardPalette(_:)), keyEquivalent: "")
-            item.representedObject = p.rawValue
-            item.state = canvas.workspace.cardPalette == p ? .on : .off
-            paletteSub.addItem(item)
-        }
-        palette.submenu = paletteSub
-        menu.addItem(palette)
-
-        let pat = NSMenuItem(title: "画布底纹".localized, action: nil, keyEquivalent: "")
-        let patSub = NSMenu()
-        for p in BackgroundPattern.allCases {
-            let item = NSMenuItem(title: p.rawValue.localized, action: #selector(setPattern(_:)), keyEquivalent: "")
-            item.representedObject = p.rawValue
-            item.state = canvas.workspace.pattern == p ? .on : .off
-            patSub.addItem(item)
-        }
-        pat.submenu = patSub
-        menu.addItem(pat)
-
-        let bg = NSMenuItem(title: "画布背景色".localized, action: nil, keyEquivalent: "")
-        let bgSub = NSMenu()
-        for b in CanvasBackground.allCases {
-            let item = NSMenuItem(title: b.rawValue.localized, action: #selector(setCanvasBackground(_:)), keyEquivalent: "")
-            item.representedObject = b.rawValue
-            item.state = canvas.workspace.canvasBackground == b ? .on : .off
-            item.target = self
-            bgSub.addItem(item)
-        }
-        bg.submenu = bgSub
-        menu.addItem(bg)
-
-        let tint = NSMenuItem(title: "子分支继承配色".localized, action: #selector(toggleTint(_:)), keyEquivalent: "")
-        tint.state = canvas.workspace.tintSubfolders ? .on : .off
-        tint.target = self
-        menu.addItem(tint)
-
-        menu.addItem(NSMenuItem.separator())
-        let fontItem = NSMenuItem(title: L10n.fmt("字号（当前 %@ pt）", String(Int(collection.fontSize.rounded()))), action: nil, keyEquivalent: "")
-        let fontSub = NSMenu()
-        for size in [9, 10, 11, 12, 13, 14, 15, 16] {
-            let item = NSMenuItem(title: L10n.fmt("%@ pt%@", String(size), String(size == 11 ? "（默认）".localized : "")),
-                                  action: #selector(selectFontSize(_:)), keyEquivalent: "")
-            item.representedObject = size
-            item.state = Int(collection.fontSize.rounded()) == size ? .on : .off
-            item.target = self
-            fontSub.addItem(item)
-        }
-        fontSub.addItem(NSMenuItem.separator())
-        let custom = NSMenuItem(title: "自定义字号…".localized, action: #selector(customFontSize), keyEquivalent: "")
-        custom.target = self
-        fontSub.addItem(custom)
-        fontItem.submenu = fontSub
-        menu.addItem(fontItem)
-
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: appearanceBtn.bounds.height - 4), in: appearanceBtn)
-    }
-
-    @objc private func selectFontSize(_ sender: NSMenuItem) {
-        guard let size = sender.representedObject as? Int else { return }
-        applyFontSize(Double(size))
-    }
-
-    @objc private func customFontSize() {
-        let alert = NSAlert()
-        alert.messageText = "自定义字号".localized
-        alert.informativeText = "输入 8 至 20 之间的字号（pt）。".localized
-        alert.addButton(withTitle: "确定".localized)
-        alert.addButton(withTitle: "取消".localized)
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 100, height: 24))
-        field.stringValue = "\(Int(collection.fontSize.rounded()))"
-        alert.accessoryView = field
-        guard alert.runModal() == .alertFirstButtonReturn,
-              let size = Double(field.stringValue), size >= 8, size <= 20 else { return }
-        applyFontSize(size)
-    }
-
     private func applyFontSize(_ size: Double) {
         collection.fontSize = size
         AppFonts.set(size)
@@ -1603,47 +1476,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         sidebar.needsDisplay = true
         searchTableView.reloadData()
         syncControls()
-        persist()
-    }
-
-    @objc private func setTheme(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String, let t = CanvasTheme(rawValue: raw) else { return }
-        canvas.workspace.theme = t
-        canvas.applyAppearance()
-        syncControls()
-        persist()
-    }
-
-    @objc private func setStyle(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String, let s = AppearanceStyle(rawValue: raw) else { return }
-        canvas.workspace.appearance = s
-        canvas.applyAppearance()
-        persist()
-    }
-
-    @objc private func setCardPalette(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String, let p = CardPalette(rawValue: raw) else { return }
-        canvas.workspace.cardPalette = p
-        canvas.applyAppearance()
-        persist()
-    }
-
-    @objc private func setPattern(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String, let p = BackgroundPattern(rawValue: raw) else { return }
-        canvas.workspace.pattern = p
-        canvas.needsDisplay = true
-        persist()
-    }
-
-    @objc private func setCanvasBackground(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let b = CanvasBackground(rawValue: raw) else { return }
-        if b == .custom {
-            chooseCanvasBackgroundColor()
-            return
-        }
-        canvas.workspace.canvasBackground = b
-        canvas.needsDisplay = true
         persist()
     }
 
@@ -1664,28 +1496,30 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         canvas.onDirty?()
     }
 
-    @objc private func toggleTint(_ sender: NSMenuItem) {
-        canvas.workspace.tintSubfolders.toggle()
-        persist()
-    }
-
     // MARK: - 搜索
 
 
     @objc func focusSearch() {
         window?.makeKeyAndOrderFront(nil)
+        searchResults.isHidden = false
+        if searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            searchStatusLabel.stringValue = "输入关键词后按回车检索".localized
+        }
+        layoutSearchPanel(rows: searchHits.count)
+        canvas.bringSearchPanelToFront()
         searchField.becomeFirstResponder()
         searchField.selectText(nil)
     }
 
     func controlTextDidChange(_ obj: Notification) {
-        // 仅在按下回车后检索：输入过程中取消旧检索、清空旧结果
+        // 仅在按下回车后检索：输入过程中取消旧检索、清空旧结果，但保持搜索界面打开
         searchDebounce?.invalidate()
         FileSearchEngine.shared.cancel()
         searchTableView.deselectAll(nil)
         searchHits = []
         searchTableView.reloadData()
-        searchResults.isHidden = true
+        searchStatusLabel.stringValue = "输入关键词后按回车检索".localized
+        if !searchResults.isHidden { layoutSearchPanel(rows: 0) }
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -1770,18 +1604,24 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     }
 
     private func layoutSearchPanel(rows: Int) {
-        let width = min(780, max(480, canvas.bounds.width - 40))
-        let height = min(460, 40 + CGFloat(max(1, rows)) * 34 + 4)
+        let headerH: CGFloat = 78
+        let width = min(880, max(520, canvas.bounds.width - 40))
+        let height = min(520, headerH + 40 + CGFloat(max(1, rows)) * 34 + 4)
         searchResults.frame = NSRect(x: 20, y: 12, width: width, height: height)
-        searchHeader.frame = NSRect(x: 0, y: 0, width: width, height: 40)
-        let scopeW = searchScopeControl.frame.width > 10 ? searchScopeControl.frame.width : 312
-        searchScopeControl.frame = NSRect(x: 10, y: 9, width: scopeW, height: 22)
-        searchContentBtn.frame = NSRect(x: searchScopeControl.frame.maxX + 8, y: 8, width: 24, height: 24)
-        searchPinBtn.frame = NSRect(x: searchContentBtn.frame.maxX + 6, y: 8, width: 24, height: 24)
-        searchCloseBtn.frame = NSRect(x: width - 30, y: 9, width: 24, height: 22)
-        searchStatusLabel.frame = NSRect(x: searchPinBtn.frame.maxX + 10, y: 9,
-                                         width: max(60, searchCloseBtn.frame.minX - 8 - (searchPinBtn.frame.maxX + 10)), height: 22)
-        searchScroll.frame = NSRect(x: 0, y: 40, width: width, height: height - 40)
+        searchHeader.frame = NSRect(x: 0, y: 0, width: width, height: headerH)
+        // 第一行：搜索输入框与关闭按钮
+        searchField.frame = NSRect(x: 10, y: 8, width: width - 52, height: 26)
+        searchCloseBtn.frame = NSRect(x: width - 34, y: 9, width: 24, height: 24)
+        // 第二行：检索范围、含内容、固定卡片与状态
+        // 与 buildSearchResults 中的分段宽度保持一致，并为分段控件的圆角阴影留出间距
+        let scopeW: CGFloat = 84 + 104 + 124
+        searchScopeControl.frame = NSRect(x: 10, y: 44, width: scopeW, height: 22)
+        searchContentBtn.frame = NSRect(x: searchScopeControl.frame.maxX + 18, y: 43, width: 24, height: 24)
+        searchPinBtn.frame = NSRect(x: searchContentBtn.frame.maxX + 10, y: 43, width: 24, height: 24)
+        let statusX = searchPinBtn.frame.maxX + 12
+        searchStatusLabel.frame = NSRect(x: statusX, y: 44,
+                                         width: max(60, width - statusX - 10), height: 22)
+        searchScroll.frame = NSRect(x: 0, y: headerH, width: width, height: height - headerH)
         if let col = searchTableView.tableColumns.first { col.width = width }
     }
 
@@ -1799,7 +1639,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
 
     @objc private func closeSearchPanel() {
         searchDebounce?.invalidate()
+        FileSearchEngine.shared.cancel()
         searchResults.isHidden = true
+        searchHits = []
+        searchTableView.reloadData()
         if window?.firstResponder === searchField { window?.makeFirstResponder(nil) }
     }
 
@@ -1858,6 +1701,115 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     }
 
     func canvasViewDidSelect(_ urls: [URL]) {}
+}
+
+// MARK: - 设置窗口桥接
+
+extension MainWindowController: SettingsHost {
+    var settingsCollection: WorkspaceCollection { collection }
+    var settingsWorkspace: Workspace { canvas.workspace }
+    var settingsAutoCheckUpdates: Bool { UpdateChecker.shared.autoCheckEnabled }
+
+    func settingsSetAutoCheckUpdates(_ on: Bool) {
+        UpdateChecker.shared.autoCheckEnabled = on
+        autoCheckMenuItem?.state = on ? .on : .off
+    }
+
+    func settingsApplyFontSize(_ size: Double) { applyFontSize(size) }
+
+    func settingsSetTheme(_ raw: String) {
+        guard let t = CanvasTheme(rawValue: raw) else { return }
+        canvas.workspace.theme = t
+        canvas.applyAppearance()
+        syncControls()
+        persist()
+    }
+
+    func settingsSetAppearance(_ raw: String) {
+        guard let s = AppearanceStyle(rawValue: raw) else { return }
+        canvas.workspace.appearance = s
+        canvas.applyAppearance()
+        syncControls()
+        persist()
+    }
+
+    func settingsSetCardPalette(_ raw: String) {
+        guard let p = CardPalette(rawValue: raw) else { return }
+        canvas.workspace.cardPalette = p
+        canvas.applyAppearance()
+        persist()
+    }
+
+    func settingsSetPattern(_ raw: String) {
+        guard let p = BackgroundPattern(rawValue: raw) else { return }
+        canvas.workspace.pattern = p
+        canvas.needsDisplay = true
+        persist()
+    }
+
+    func settingsSetCanvasBackground(_ raw: String) {
+        guard let b = CanvasBackground(rawValue: raw), b != .custom else { return }
+        canvas.workspace.canvasBackground = b
+        canvas.needsDisplay = true
+        persist()
+    }
+
+    func settingsChooseCanvasBackgroundColor() { chooseCanvasBackgroundColor() }
+
+    func settingsSetTintSubfolders(_ on: Bool) {
+        canvas.workspace.tintSubfolders = on
+        persist()
+    }
+
+    func settingsSetAutoCardHeight(_ on: Bool) {
+        collection.autoCardHeight = on
+        canvas.autoCardHeightEnabled = on
+        if on {
+            for idx in canvas.workspace.nodes.indices { canvas.workspace.nodes[idx].autoHeight = true }
+        }
+        canvas.refitCardHeights()
+        syncControls()
+        persist()
+    }
+
+    func settingsSetSidebarVisible(_ on: Bool) {
+        collection.sidebarVisible = on
+        applySidebarVisibility()
+        Store.shared.saveCollection(collection)
+    }
+
+    func settingsSetLayoutMode(_ raw: String) {
+        guard let m = LayoutMode(rawValue: raw) else { return }
+        setMode(m)
+    }
+
+    func settingsSetLogFileOperations(_ on: Bool) {
+        collection.logFileOperations = on
+        OperationLog.shared.enabled = on
+        operationLogMenuItem?.state = on ? .on : .off
+        OperationLogWindowController.shared.syncEnabled(on)
+        persist()
+    }
+
+    func settingsSetSidebarItem(_ key: String, _ on: Bool) {
+        collection.sidebarItems[key] = on
+        Store.shared.saveCollection(collection)
+        refreshSidebar()
+    }
+
+    func settingsResetSidebarItems() {
+        collection.sidebarItems.reset()
+        Store.shared.saveCollection(collection)
+        refreshSidebar()
+    }
+
+    func settingsAddFavorite() { addFavorite() }
+    func settingsRemoveFavorite(_ path: String) { removeFavorite(path) }
+    func settingsSaveSnapshot() { saveSnapshot() }
+    func settingsRestoreSnapshot(_ id: UUID) { restoreSnapshot(id: id) }
+    func settingsDeleteSnapshot(_ id: UUID) { removeSnapshot(id: id) }
+    func settingsShowOperationLog() { showOperationLog() }
+    func settingsCheckForUpdates() { checkForUpdates() }
 }
 
 extension Array {

@@ -1,39 +1,24 @@
 #!/usr/bin/env python3
-"""生成枝格的莫兰迪风格应用图标。"""
-import math
+"""生成枝格的应用图标：深墨底板上一株向右上生长的枝格。
+
+构图取「枝生枝，格连格」之意：左下雅白根格稳住重心，
+主枝斜向右上托起晴蓝格，再分出一枝落到陶土格，
+三枚方格构成稳固的三角，简约而有生长动势。
+"""
+
 import os
 import subprocess
 from PIL import Image, ImageDraw, ImageFilter
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-S = 2048  # 超采样
-out = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+S = 2048  # 超采样画布
 
-# 圆角底板
-mask = Image.new("L", (S, S), 0)
-ImageDraw.Draw(mask).rounded_rectangle([0, 0, S - 1, S - 1], radius=int(S * 0.225), fill=255)
-bg = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-d = ImageDraw.Draw(bg)
-for y in range(S):
-    t = y / S
-    r = int(40 - 14 * t)
-    g = int(43 - 14 * t)
-    b = int(48 - 14 * t)
-    d.line([(0, y), (S, y)], fill=(r, g, b, 255))
-out.paste(bg, (0, 0), mask)
 
-# 画布点阵
-dot_layer = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-dd = ImageDraw.Draw(dot_layer)
-step = int(S * 0.062)
-for x in range(step, S - step // 2, step):
-    for y in range(step, S - step // 2, step):
-        rr = S * 0.0026
-        dd.ellipse([x - rr, y - rr, x + rr, y + rr], fill=(255, 255, 255, 22))
-out = Image.alpha_composite(out, dot_layer)
+def L(v):
+    return int(S * v)
 
-# 树枝连线（三次贝塞尔）
-def bezier(p0, p1, p2, p3, n=120):
+
+def bezier(p0, p1, p2, p3, n=160):
     pts = []
     for i in range(n + 1):
         t = i / n
@@ -43,53 +28,98 @@ def bezier(p0, p1, p2, p3, n=120):
         pts.append((x, y))
     return pts
 
-def L(v):
-    return int(S * v)
 
-root = (L(0.22), L(0.52))
-branches = [
-    ((L(0.44), L(0.28)), (L(0.60), L(0.28)), (L(0.62), L(0.28)), (126, 158, 178, 235), (0.62, 0.28), "雾蓝"),
-    ((L(0.44), L(0.52)), (L(0.60), L(0.52)), (L(0.62), L(0.52)), (128, 158, 136, 235), (0.62, 0.52), "苔绿"),
-    ((L(0.44), L(0.76)), (L(0.60), L(0.76)), (L(0.62), L(0.76)), (186, 130, 114, 235), (0.62, 0.76), "陶土"),
+def at(pts, t):
+    return pts[min(len(pts) - 1, max(0, int(round(t * (len(pts) - 1)))))]
+
+
+# 配色：深墨蓝底板 + 雅白与低饱和晴蓝 / 陶土
+SKY = (91, 155, 213)
+CLAY = (224, 142, 98)
+IVORY = (242, 245, 249)
+
+# 1. 圆角底板：上浅下深的墨蓝渐变，稳重且不抢枝格
+mask = Image.new("L", (S, S), 0)
+ImageDraw.Draw(mask).rounded_rectangle([0, 0, S - 1, S - 1], radius=L(0.225), fill=255)
+bg = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+bd = ImageDraw.Draw(bg)
+for y in range(S):
+    t = y / S
+    bd.line([(0, y), (S, y)], fill=(
+        int(31 - 13 * t),
+        int(40 - 17 * t),
+        int(53 - 21 * t),
+        255,
+    ))
+out = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+out.paste(bg, (0, 0), mask)
+
+# 极轻的顶缘高光，保留通透感
+sheen = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+ImageDraw.Draw(sheen).rounded_rectangle(
+    [L(0.012), L(0.012), L(0.988), L(0.988)],
+    radius=L(0.214), outline=(255, 255, 255, 16), width=L(0.004)
+)
+out = Image.alpha_composite(out, sheen)
+
+# 2. 枝干：两枚底格托底，主枝上扬至顶端晴蓝格，分枝顺势落到右侧陶土格
+root_center = (L(0.22), L(0.72))
+sky_center = (L(0.50), L(0.26))
+clay_center = (L(0.78), L(0.72))
+
+main = bezier(root_center, (L(0.40), L(0.72)), (L(0.36), L(0.28)), sky_center)
+split = at(main, 0.46)
+sub = bezier(split, (L(0.53), L(0.48)), (L(0.60), L(0.72)), clay_center)
+
+branch_layer = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+ld = ImageDraw.Draw(branch_layer)
+
+
+def draw_branch(pts, color, width):
+    """沿曲线连续压印实心圆，得到完全平滑、圆头的枝条"""
+    r = width / 2
+    for p in pts:
+        ld.ellipse([p[0] - r, p[1] - r, p[0] + r, p[1] + r], fill=color + (255,))
+
+
+draw_branch(main, SKY, L(0.028))
+draw_branch(sub, CLAY, L(0.020))
+# 分叉节点上的小圆点，强调「枝生枝」
+ld.ellipse([split[0] - L(0.011), split[1] - L(0.011),
+            split[0] + L(0.011), split[1] + L(0.011)], fill=SKY + (255,))
+out = Image.alpha_composite(out, branch_layer)
+
+# 3. 方格：柔和投影 + 纯色圆角格 + 内缘微光；三格构成稳固三角
+cards = [
+    (0.22, 0.72, 0.160, IVORY),
+    (0.50, 0.26, 0.190, SKY),
+    (0.78, 0.72, 0.160, CLAY),
 ]
 
-line_layer = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-ld = ImageDraw.Draw(line_layer)
-for c1, c2, end, color, pos, _ in branches:
-    pts = bezier(root, c1, c2, end)
-    ld.line(pts, fill=color, width=int(S * 0.011), joint="curve")
-    r = S * 0.011
-    ld.ellipse([root[0] - r, root[1] - r, root[0] + r, root[1] + r], fill=(220, 210, 198, 240))
-# 主干左侧圆角根卡片
-ld.rounded_rectangle([L(0.13), L(0.44), L(0.24), L(0.60)], radius=int(S * 0.022),
-                     fill=(52, 56, 62, 245), outline=(220, 210, 198, 150), width=int(S * 0.004))
-out = Image.alpha_composite(out, line_layer)
+shadow = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+sd = ImageDraw.Draw(shadow)
+for cx, cy, size, _ in cards:
+    half = size / 2
+    r = [L(cx - half + 0.010), L(cy - half + 0.018),
+         L(cx + half + 0.010), L(cy + half + 0.018)]
+    sd.rounded_rectangle(r, radius=L(size * 0.20), fill=(0, 0, 0, 105))
+shadow = shadow.filter(ImageFilter.GaussianBlur(L(0.016)))
+out = Image.alpha_composite(out, shadow)
 
-# 三个节点卡片
 card_layer = Image.new("RGBA", (S, S), (0, 0, 0, 0))
 cd = ImageDraw.Draw(card_layer)
-for c1, c2, end, color, (px, py), _ in branches:
-    x0, y0 = L(px), L(py - 0.085)
-    x1, y1 = L(px + 0.24), L(py + 0.085)
-    # 阴影
-    cd.rounded_rectangle([x0 + 8, y0 + 18, x1 + 8, y1 + 18], radius=int(S * 0.024), fill=(0, 0, 0, 70))
-    cd.rounded_rectangle([x0, y0, x1, y1], radius=int(S * 0.024),
-                         fill=(56, 59, 65, 255), outline=(color[0], color[1], color[2], 180), width=int(S * 0.004))
-    # 色条与圆点
-    cd.rounded_rectangle([x0, y0, x0 + L(0.010), y1], radius=int(S * 0.004), fill=color)
-    r = L(0.011)
-    cd.ellipse([x0 + L(0.028) - r, y0 + L(0.032) - r, x0 + L(0.028) + r, y0 + L(0.032) + r], fill=color)
-    # 两行内容条
-    cd.rounded_rectangle([x0 + L(0.032), y0 + L(0.062), x0 + L(0.18), y0 + L(0.076)],
-                         radius=int(S * 0.004), fill=(224, 218, 210, 175))
-    cd.rounded_rectangle([x0 + L(0.032), y0 + L(0.104), x0 + L(0.14), y0 + L(0.116)],
-                         radius=int(S * 0.004), fill=(224, 218, 210, 95))
-# 根卡片内容条
-cd.rounded_rectangle([L(0.156), L(0.49), L(0.216), L(0.504)], radius=int(S * 0.004), fill=(224, 218, 210, 175))
-cd.rounded_rectangle([L(0.156), L(0.532), L(0.202), L(0.544)], radius=int(S * 0.004), fill=(224, 218, 210, 95))
+for cx, cy, size, color in cards:
+    half = size / 2
+    r = [L(cx - half), L(cy - half), L(cx + half), L(cy + half)]
+    radius = L(size * 0.20)
+    cd.rounded_rectangle(r, radius=radius, fill=color + (255,))
+    edge = tuple(min(255, int(c * 0.72 + 70)) for c in color) + (110,)
+    cd.rounded_rectangle(r, radius=radius, outline=edge, width=L(0.0035))
 out = Image.alpha_composite(out, card_layer)
 
 final = out.resize((1024, 1024), Image.Resampling.LANCZOS)
+preview = os.path.join("/tmp", "zhige_icon_preview.png")
+final.resize((256, 256), Image.Resampling.LANCZOS).save(preview)
 
 iconset = os.path.join(ROOT, "AppIcon.iconset")
 os.makedirs(iconset, exist_ok=True)

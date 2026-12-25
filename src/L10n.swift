@@ -23,8 +23,8 @@ enum L10n {
         isChinese ? chinesePoem : englishPoem
     }
 
-    private static let chinesePoem = "从层层抽屉里，把文件请出来，\n摊开在画布上，让目录自己长成树。\n\n一格是一间小屋，\n一缕细线是来处——\n从家到书桌，从书桌到音乐，\n颜色替每条枝记得姓名。\n\n把一页文稿拖过留白，\n像隔着院子递一封信；\n走错了可以折返，\n排得妥帖的一刻，也能收进快照。\n\n迷路时，搜索是一盏提灯；\n抬手一按，整座格子都听你调度。\n\n没有多余的边框，\n只有原生的轻，和半透明的风。\n枝生枝，格连格——\n文件终于有了看得见的亲缘。"
-    private static let englishPoem = "From layered drawers, invite the files out,\nspread them on a canvas, let folders grow into a tree.\n\nEach cell a little room,\neach thread a way back home —\nfrom Home to Desktop, from Desktop to Music,\ncolors remember the name of every branch.\n\nDrag a page across the whitespace,\nlike passing a letter through the yard;\nmistakes can be undone,\nand a tidy moment can be kept as a snapshot.\n\nWhen lost, Search is a handheld lamp;\none keystroke, and the whole lattice answers.\n\nNo extra chrome,\nonly native light, and a translucent breeze.\nBranch begets branch, cell joins cell —\nfiles finally have kin you can see."
+    private static let chinesePoem = "从层层抽屉里，把文件取出来，\n摊在画布上。\n看目录一点点分枝，\n长成一棵树。\n\n一格是一间小屋，\n一缕细线，牵着来处：\n从家到书桌，从书桌到音乐。\n颜色替它们记着名字，\n也替我们认出彼此。\n\n把一页文稿拖过留白，\n像穿过院子，递一封信。\n放错了，就退回原处；\n摆妥了，就留一张快照，\n把这一刻的整齐收好。\n\n找不到时，搜索是一盏灯。\n一个词，一次按键，\n散落的格子，\n便重新有了方向。\n\n没有多余的边框。\n窗口轻而通透，\n像有风从里面经过。\n枝生枝，格连格——\n那些散落的文件，\n终于有了看得见的亲缘。"
+    private static let englishPoem = "From layered drawers, take the files out,\nlay them on the canvas.\nWatch the folders branch, bit by bit,\ninto a tree.\n\nEach cell a little room,\na fine thread tracing where it came from:\nfrom Home to Desktop, from Desktop to Music.\nColors keep their names,\nand help us recognize one another.\n\nDrag a page across the whitespace,\nlike crossing the yard to hand over a letter.\nSet it down wrong, and it returns;\nset it right, and leave a snapshot,\nto keep this moment of order.\n\nWhen something is lost, Search is a lamp.\nOne word, one keystroke,\nand the scattered cells\nfind their direction again.\n\nNo extra borders.\nThe window is light and clear,\nas if a breeze passed through.\nBranch begets branch, cell joins cell —\nthose scattered files\nfinally have kin you can see."
 
     private static let english: [String: String] = [
         " 副本": " copy",
@@ -135,7 +135,7 @@ enum L10n {
         "字号（当前 %@ pt）": "Font Size (currently %@ pt)",
         "安装失败：%@": "Installation failed: %@",
         "宣纸": "Paper",
-        "宣纸原色": "Paper Tint",
+        "雅白": "Pure White",
         "家目录": "Home",
         "将 %@ 个项目移到废纸篓：%@": "Moved %@ items to Trash: %@",
         "将当前检索结果固定为画布上的独立卡片": "Pin current search results as a standalone card",
@@ -274,6 +274,7 @@ enum L10n {
         "检查更新…": "Check for Updates…",
         "检查更新失败": "Update Check Failed",
         "检索中…": "Searching…",
+        "输入关键词后按回车检索": "Type a keyword, then press Return",
         "橄榄": "Olive",
         "正在从 GitHub 下载 %@…": "Downloading %@ from GitHub…",
         "正在准备安装，应用即将重启…": "Preparing to install; the app will restart shortly…",
@@ -299,6 +300,7 @@ enum L10n {
         "画布底纹": "Canvas Pattern",
         "画布式树状文件管理器": "Canvas-Based Tree File Manager",
         "画布快照": "Canvas Snapshots",
+        "画布快照：保存或恢复": "Canvas Snapshots: Save or Restore",
         "画布背景色": "Canvas Background",
         "目标路径：%@": "Destination: %@",
         "石青": "Azurite",
@@ -327,6 +329,7 @@ enum L10n {
         "粘贴失败": "Paste Failed",
         "系统将卸载该卷，请先保存其中的文件。": "The volume will be unmounted. Please save any files on it first.",
         "经典": "Classic",
+        "清爽": "Crisp",
         "结果": "Result",
         "绛红": "Crimson",
         "编辑": "Edit",
@@ -351,6 +354,29 @@ enum L10n {
         "解压缩失败": "Extraction Failed",
         "记录当前打开的卡片、位置、缩放与排布，不会改动实际文件。": "Records the open cards, positions, zoom, and layout; no actual files will be changed.",
         "记录文件操作": "Log File Operations",
+        "设置": "Settings",
+        "设置…": "Settings…",
+        "设置…（⌘,）": "Settings… (⌘,)",
+        "通用": "General",
+        "外观": "Appearance",
+        "侧栏": "Sidebar",
+        "画布与快照": "Canvas & Snapshots",
+        "默认排布": "Default Layout",
+        "字号": "Font Size",
+        "窗口": "Window",
+        "帮助": "Help",
+        "缩放": "Zoom",
+        "前置全部窗口": "Bring All to Front",
+        "删除收藏": "Remove Favorite",
+        "暂无自定义收藏，可点击下方按钮添加。": "No custom favorites yet. Use the button below to add one.",
+        "暂无快照。": "No snapshots yet.",
+        "打开文件夹…（⌘O）": "Open Folder… (⌘O)",
+        "撤销（⌘Z）": "Undo (⌘Z)",
+        "重做（⇧⌘Z）": "Redo (⇧⌘Z)",
+        "⌘ , 或工具栏「设置」": "⌘ , or Toolbar › Settings",
+        "主题、卡片样式、配色、底纹、画布背景色、字号与侧栏项目": "Theme, card style, palette, pattern, canvas background, font size, and sidebar items",
+        "设置 → 侧栏 / 侧栏右键": "Settings › Sidebar / Sidebar right-click",
+        "编辑侧栏项目、添加或删除自定义收藏（也可悬停收藏行点 ✕）": "Edit sidebar items and add or remove custom favorites (or hover a favorite and click ✕)",
         "设置分支颜色": "Set Branch Color",
         "设置左侧边栏显示的项目": "Choose sidebar items",
         "设置所选分支颜色": "Set Color for Selected Branches",
