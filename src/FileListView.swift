@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 
 protocol FileListViewDelegate: AnyObject {
     func fileListView(_ view: FileListView, didOpenFolder url: URL, from nodeID: UUID)
+    func fileListView(_ view: FileListView, didOpenArchive url: URL, from nodeID: UUID)
     func fileListViewDidChange(_ view: FileListView)
     func fileListViewDidScroll(_ view: FileListView)
     func fileListView(_ view: FileListView, didSelect urls: [URL])
@@ -113,6 +114,9 @@ final class FileListCellView: NSTableCellView {
         super.init(frame: frameRect)
         iconView.imageScaling = .scaleProportionallyDown
         nameLabel.lineBreakMode = .byTruncatingMiddle
+        nameLabel.isSelectable = false
+        sizeLabel.isSelectable = false
+        dateLabel.isSelectable = false
         sizeLabel.alignment = .right
         dateLabel.alignment = .left
         tagDot.wantsLayer = true
@@ -158,6 +162,24 @@ final class FileListCellView: NSTableCellView {
         dateLabel.stringValue = entry.modified.map { Formatters.absoluteDate($0) } ?? ""
         dateLabel.font = AppFonts.font(11.5)
         dateLabel.textColor = colors.secondary
+    }
+}
+
+/// 就地重命名输入框：回车提交、Esc 取消，与 Finder 行内重命名一致
+final class InlineRenameField: NSTextField {
+    var onCommit: (() -> Void)?
+    var onCancel: (() -> Void)?
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 36 { // Return
+            onCommit?()
+            return
+        }
+        if event.keyCode == 53 { // Esc
+            onCancel?()
+            return
+        }
+        super.keyDown(with: event)
     }
 }
 
@@ -310,6 +332,7 @@ final class FileListTableView: NSTableView {
     var onQuickLook: (() -> Void)?
     var onCopy: (() -> Void)?
     var onPaste: (() -> Void)?
+    var onRename: (() -> Void)?
     var onDragEnd: (() -> Void)?
     var dragHoverHandler: ((Bool) -> Void)?
     var resolveDropRow: ((NSPoint) -> Int)?
@@ -377,6 +400,10 @@ final class FileListTableView: NSTableView {
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 49 { // 空格键
             onQuickLook?()
+            return
+        }
+        if event.keyCode == 36 || event.keyCode == 120 { // Return / F2：行内重命名
+            if selectedRow >= 0 { onRename?() }
             return
         }
         if event.modifierFlags.contains(.command) {
@@ -447,7 +474,7 @@ final class FileListTableView: NSTableView {
 
 // MARK: - 文件列表
 
-final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
+final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate, NSTextFieldDelegate {
     let nodeID: UUID
     weak var delegate: FileListViewDelegate?
     var zoomScale: CGFloat = 1
@@ -593,6 +620,11 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         }
         tableView.onCopy = { [weak self] in self?.copySelected() }
         tableView.onPaste = { [weak self] in self?.pasteHere() }
+        tableView.onRename = { [weak self] in
+            guard let self else { return }
+            let row = self.tableView.selectedRow
+            if row >= 0 { self.startInlineRename(row: row) }
+        }
         tableView.onDragEnd = { [weak self] in
             self?.setDropTargetRow(-1)
             self?.onDragHover?(false)
@@ -864,8 +896,12 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         let row = tableView.clickedRow
         guard row >= 0, row < entries.count else { return }
         let entry = entries[row]
-        if entry.isDirectory {
+        if ArchiveBrowser.isApplicationBundle(entry.url) {
+            NSWorkspace.shared.open(entry.url)
+        } else if entry.isDirectory {
             delegate?.fileListView(self, didOpenFolder: entry.url, from: nodeID)
+        } else if ArchiveBrowser.isArchive(entry.url) {
+            delegate?.fileListView(self, didOpenArchive: entry.url, from: nodeID)
         } else {
             NSWorkspace.shared.open(entry.url)
         }
@@ -989,14 +1025,6 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
     // MARK: - 右键菜单
 
-    private static let archiveExtensions: Set<String> = [
-        "zip", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "7z", "rar", "cpio", "iso"
-    ]
-
-    private static func isArchive(_ url: URL) -> Bool {
-        archiveExtensions.contains(url.pathExtension.lowercased())
-    }
-
     private struct OpenWithPayload {
         let app: URL
         let urls: [URL]
@@ -1006,7 +1034,7 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         menu.removeAllItems()
         let urls = targetURLs()
         let hasTarget = !urls.isEmpty
-        let archives = urls.filter { Self.isArchive($0) }
+        let archives = urls.filter { ArchiveBrowser.isArchive($0) }
 
         func add(_ title: String, _ action: Selector, keyEquivalent: String = "", enabled: Bool = true) {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: keyEquivalent)
@@ -1023,7 +1051,7 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         menu.addItem(openWith)
 
         add("在 Finder 中显示".localized, #selector(revealSelected), enabled: hasTarget)
-        if urls.count == 1, let first = urls.first {
+        if urls.count == 1, let first = urls.first, !ArchiveBrowser.isApplicationBundle(first) {
             var isDir: ObjCBool = false
             if FileManager.default.fileExists(atPath: first.path, isDirectory: &isDir), isDir.boolValue {
                 add("在 Finder 中打开此文件夹".localized, #selector(openFolderInFinder), enabled: true)
@@ -1045,8 +1073,9 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         add("新建文件夹".localized, #selector(newFolderHere))
         add(urls.count > 1 ? L10n.fmt("压缩 %@ 项", String(urls.count)) : "压缩".localized,
             #selector(compressSelected), enabled: hasTarget)
+        add("在卡片中展开".localized, #selector(browseArchivesInCard), enabled: !archives.isEmpty)
         add("解压缩到此处".localized, #selector(extractSelected), enabled: !archives.isEmpty)
-        add("重命名…".localized, #selector(renameSelected), enabled: urls.count == 1)
+        add("重命名".localized, #selector(renameSelected), keyEquivalent: "\r", enabled: urls.count == 1)
         add("批量重命名…".localized, #selector(batchRenameSelected), enabled: urls.count > 1)
         add("移到废纸篓".localized, #selector(trashSelected), enabled: hasTarget)
         menu.addItem(NSMenuItem.separator())
@@ -1121,11 +1150,17 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
     @objc private func openSelected() {
         for url in targetURLs() {
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
-                delegate?.fileListView(self, didOpenFolder: url, from: nodeID)
-            } else {
+            if ArchiveBrowser.isApplicationBundle(url) {
                 NSWorkspace.shared.open(url)
+            } else {
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                    delegate?.fileListView(self, didOpenFolder: url, from: nodeID)
+                } else if ArchiveBrowser.isArchive(url) {
+                    delegate?.fileListView(self, didOpenArchive: url, from: nodeID)
+                } else {
+                    NSWorkspace.shared.open(url)
+                }
             }
         }
     }
@@ -1146,12 +1181,23 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         guard let created = Store.shared.createFolder(in: directoryURL) else { return }
         reload()
         _ = selectAndScroll(to: created)
-        rename(created)
+        if let idx = entries.firstIndex(where: { $0.url.path == created.path }) {
+            startInlineRename(row: idx)
+        }
     }
 
     @objc private func renameSelected() {
         guard let url = targetURLs().first else { return }
-        rename(url)
+        guard let idx = entries.firstIndex(where: { $0.url.path == url.path }) else { return }
+        tableView.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+        tableView.scrollRowToVisible(idx)
+        startInlineRename(row: idx)
+    }
+
+    @objc private func browseArchivesInCard() {
+        for archive in targetURLs().filter({ ArchiveBrowser.isArchive($0) }) {
+            delegate?.fileListView(self, didOpenArchive: archive, from: nodeID)
+        }
     }
 
     @objc private func batchRenameSelected() {
@@ -1165,24 +1211,73 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         })
     }
 
-    private func rename(_ url: URL) {
-        let alert = NSAlert()
-        alert.messageText = "重命名".localized
-        alert.informativeText = L10n.fmt("为“%@”输入新名称。", String(url.lastPathComponent))
-        alert.addButton(withTitle: "确定".localized)
-        alert.addButton(withTitle: "取消".localized)
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
-        field.stringValue = url.lastPathComponent
-        alert.accessoryView = field
-        if alert.runModal() == .alertFirstButtonReturn {
-            if !Store.shared.rename(url, to: field.stringValue) {
-                let warn = NSAlert()
-                warn.messageText = "无法重命名".localized
-                warn.informativeText = "名称已存在或路径不可写。".localized
-                warn.runModal()
-            }
-            reload()
+    // MARK: - 行内重命名（Finder 风格，回车提交 / Esc 取消）
+
+    private var renameState: (cell: FileListCellView, field: InlineRenameField, url: URL)?
+
+    func startInlineRename(row: Int) {
+        guard !isExternalMode, row >= 0, row < entries.count else { return }
+        if renameState != nil { commitInlineRename() }
+        let entry = entries[row]
+        guard let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) as? FileListCellView else { return }
+        let field = InlineRenameField(frame: cell.nameLabel.frame.insetBy(dx: -2, dy: -2))
+        field.font = AppFonts.font(13.5, weight: .regular)
+        field.textColor = colors.primary
+        field.isBezeled = true
+        field.bezelStyle = .roundedBezel
+        field.drawsBackground = true
+        field.backgroundColor = colors.card
+        field.stringValue = entry.name
+        field.delegate = self
+        field.onCommit = { [weak self] in self?.commitInlineRename() }
+        field.onCancel = { [weak self] in self?.cancelInlineRename() }
+        cell.addSubview(field)
+        cell.nameLabel.isHidden = true
+        renameState = (cell, field, entry.url)
+        window?.makeFirstResponder(field)
+        // 与 Finder 一致：默认只选中主文件名，不动扩展名
+        let name = entry.name as NSString
+        let ext = entry.url.pathExtension
+        let selLen = ext.isEmpty ? name.length : max(0, name.length - ext.count - 1)
+        field.currentEditor()?.selectedRange = NSRange(location: 0, length: selLen)
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        guard let field = obj.object as? InlineRenameField, field === renameState?.field else { return }
+        commitInlineRename()
+    }
+
+    private func commitInlineRename() {
+        guard let state = renameState else { return }
+        renameState = nil
+        let newName = state.field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        state.field.removeFromSuperview()
+        state.cell.nameLabel.isHidden = false
+        guard !newName.isEmpty, newName != state.url.lastPathComponent, !newName.contains("/") else {
+            tableView.reloadData()
+            return
         }
+        if Store.shared.rename(state.url, to: newName) {
+            let newPath = state.url.deletingLastPathComponent().appendingPathComponent(newName).path
+            reload()
+            delegate?.fileListView(self, didRenamePaths: [(state.url.path, newPath)])
+            if let idx = entries.firstIndex(where: { $0.url.path == newPath }) {
+                tableView.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+                tableView.scrollRowToVisible(idx)
+            }
+        } else {
+            tableView.reloadData()
+            NSSound.beep()
+        }
+    }
+
+    private func cancelInlineRename() {
+        guard let state = renameState else { return }
+        renameState = nil
+        state.field.removeFromSuperview()
+        state.cell.nameLabel.isHidden = false
+        reload()
+        window?.makeFirstResponder(tableView)
     }
 
     @objc func trashSelected() {
@@ -1316,7 +1411,7 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     }
 
     @objc private func extractSelected() {
-        let archives = targetURLs().filter { Self.isArchive($0) }
+        let archives = targetURLs().filter { ArchiveBrowser.isArchive($0) }
         guard !archives.isEmpty else { return }
         let fm = FileManager.default
         for archive in archives {

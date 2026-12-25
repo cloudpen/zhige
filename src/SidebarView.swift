@@ -279,9 +279,21 @@ final class SidebarView: NSView {
     // MARK: - 绘制
 
     override func draw(_ dirtyRect: NSRect) {
-        // 半透明叠加在 NSVisualEffectView 毛玻璃上，透出桌面壁纸的同时保留主题色调
-        colors.sidebar.withAlphaComponent(0.42).setFill()
+        // 半透明叠加在 NSVisualEffectView 毛玻璃上：降低遮挡让桌面与背后窗口的色彩透出来
+        let isDarkSidebar = colors.sidebar.brightnessComponent < 0.5
+        colors.sidebar.withAlphaComponent(isDarkSidebar ? 0.26 : 0.14).setFill()
         bounds.fill()
+
+        // 顶部薄薄一层高光，营造 Trellis 那样通透的玻璃质感
+        let sheen = isDarkSidebar ? 0.06 : 0.24
+        if let gradient = NSGradient(starting: NSColor.white.withAlphaComponent(sheen),
+                                     ending: NSColor.white.withAlphaComponent(0)) {
+            gradient.draw(in: bounds, angle: 270)
+        }
+
+        // 与画布之间的柔和发丝分隔线
+        colors.primary.withAlphaComponent(0.10).setFill()
+        NSRect(x: bounds.width - 1, y: 0, width: 1, height: bounds.height).fill()
 
         for (idx, row) in rows.enumerated() {
             let r = rowRect(idx)

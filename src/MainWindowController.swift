@@ -11,7 +11,7 @@ final class MainWindowContentView: NSView {
     override func mouseDown(with event: NSEvent) {
         if let win = window {
             let p = convert(event.locationInWindow, from: nil)
-            if p.x > 80 && p.y > bounds.height - 36 {
+            if p.x > 80 && p.y > bounds.height - 48 {
                 if event.clickCount == 2 {
                     toggleZoom(win)
                 } else {
@@ -42,6 +42,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     private let sideContainer = NSVisualEffectView()
     private let sideScroll = NSScrollView()
     private let toolbar = NSView()
+    private let toolbarDivider = NSView()
+    private var toolbarLeadingConstraint: NSLayoutConstraint?
     private var layoutBtn = NSButton()
     private var selectionModeBtn = NSButton()
     private var snapshotBtn = NSButton()
@@ -235,7 +237,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             toolbar.topAnchor.constraint(equalTo: content.topAnchor),
             toolbar.leadingAnchor.constraint(equalTo: sideContainer.trailingAnchor),
             toolbar.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            toolbar.heightAnchor.constraint(equalToConstant: 86),
+            // 与 Trellis 一致：按钮栏紧贴窗口顶端，画布紧接其下，不留大片空白
+            toolbar.heightAnchor.constraint(equalToConstant: 48),
 
             canvas.topAnchor.constraint(equalTo: toolbar.bottomAnchor),
             canvas.leadingAnchor.constraint(equalTo: sideContainer.trailingAnchor),
@@ -338,13 +341,25 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         stack.alignment = .centerY
         stack.spacing = 6
         toolbar.addSubview(stack)
+        let stackLeading = stack.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 14)
+        toolbarLeadingConstraint = stackLeading
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 14),
+            stackLeading,
             stack.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -14),
-            stack.topAnchor.constraint(equalTo: toolbar.topAnchor, constant: 36),
-            stack.bottomAnchor.constraint(equalTo: toolbar.bottomAnchor)
+            // 垂直居中于 48pt 顶栏，与左侧红绿灯处于同一水平线
+            stack.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor)
         ])
         toolbar.wantsLayer = true
+
+        toolbarDivider.wantsLayer = true
+        toolbarDivider.translatesAutoresizingMaskIntoConstraints = false
+        toolbar.addSubview(toolbarDivider)
+        NSLayoutConstraint.activate([
+            toolbarDivider.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor),
+            toolbarDivider.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor),
+            toolbarDivider.bottomAnchor.constraint(equalTo: toolbar.bottomAnchor),
+            toolbarDivider.heightAnchor.constraint(equalToConstant: 1)
+        ])
     }
 
     private func buildSearchResults() {
@@ -466,7 +481,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             ("拖动卡片标题栏".localized, "手动移动节点（自动切换手动排布）".localized),
             ("拖动卡片右下角".localized, "自由调节卡片宽高（手动调整后该卡不再自动适配高度，可在「显示 → 自动调整卡片高度」统一恢复）".localized),
             ("拖动文件到节点".localized, "移动文件；按住 ⌥ 复制".localized),
-            ("双击文件夹 / 文件".localized, "展开为新分支 / 系统默认打开".localized),
+            ("双击文件夹 / 文件".localized, "展开为新分支 / 默认打开；压缩包在卡片中浏览".localized),
+            ("回车 / F2（选中文件）".localized, "按回车就地重命名".localized),
             ("空格（选中文件）".localized, "Quick Look 快速查看，再按空格或 Esc 关闭".localized),
             ("⌘ , 或工具栏「设置」".localized, "主题、卡片样式、配色、底纹、画布背景色、字号与侧栏项目".localized),
             ("卡片右上角筛选按钮".localized, "按扩展名、文件夹或类别筛选，支持按名称筛选".localized),
@@ -586,6 +602,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         autoCardHeightMenuItem?.state = collection.autoCardHeight ? .on : .off
         window?.appearance = theme == .system ? nil : NSAppearance(named: isDark ? .darkAqua : .aqua)
         toolbar.layer?.backgroundColor = c.cardHeader.cgColor
+        toolbarDivider.layer?.backgroundColor = c.separator.cgColor
         sideContainer.state = window?.isKeyWindow == true ? .active : .inactive
         sidebar.colors = c
         searchResults.layer?.backgroundColor = c.card.cgColor
@@ -1458,6 +1475,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     private func applySidebarVisibility() {
         sideWidthConstraint?.constant = collection.sidebarVisible ? 218 : 0
         sideContainer.isHidden = !collection.sidebarVisible
+        // 侧栏隐藏时让出左上角红绿灯区域，避免品牌与按钮被系统按钮遮挡
+        toolbarLeadingConstraint?.constant = collection.sidebarVisible ? 14 : 84
         syncControls()
         window?.contentView?.needsLayout = true
     }

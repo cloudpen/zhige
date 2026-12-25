@@ -10,6 +10,7 @@ protocol NodeViewDelegate: AnyObject {
     func nodeViewDidRequestRestore(_ view: NodeView)
     func nodeViewDidRequestMinimize(_ view: NodeView)
     func nodeView(_ view: NodeView, didOpenFolder url: URL)
+    func nodeView(_ view: NodeView, didOpenArchive url: URL)
     func nodeView(_ view: NodeView, didDropFiles urls: [URL], into directory: URL,
                   from sourceNodeID: UUID?, copy: Bool)
     func nodeViewDidChange(_ view: NodeView)
@@ -410,6 +411,9 @@ final class NodeView: NSView, FileListViewDelegate {
     var noteAnchorView: NSView { noteBar.isHidden ? header.noteButton : noteBar }
     var onNoteChanged: (() -> Void)?
     var isSearchCard: Bool { searchQuery != nil }
+    /// 非空表示该卡片展示压缩包内容（nodeURL 指向隐藏缓存目录）
+    var archivePath: String?
+    var isArchiveCard: Bool { archivePath != nil }
     /// 卡片位于逻辑坐标容器中，bounds 与 frame 保持 1:1，内部所有视图按逻辑尺寸布局
     var logicalSize: NSSize { bounds.size }
     weak var delegate: NodeViewDelegate?
@@ -426,11 +430,12 @@ final class NodeView: NSView, FileListViewDelegate {
          sizeWidth: CGFloat? = nil, dateWidth: CGFloat? = nil,
          size: NSSize = NSSize(width: cardWidth, height: cardHeight),
          searchQuery: String? = nil, searchScope: String? = nil, searchRoots: [String] = [],
-         includeContent: Bool = false, pinned: Bool = false) {
+         includeContent: Bool = false, pinned: Bool = false, archivePath: String? = nil) {
         self.nodeID = nodeID
         self.nodeURL = url
         self.branchColor = color
         self.colors = colors
+        self.archivePath = archivePath
         self.searchQuery = searchQuery
         self.searchScope = searchScope
         self.searchRoots = searchRoots
@@ -580,6 +585,10 @@ final class NodeView: NSView, FileListViewDelegate {
         if isSearchCard {
             title = L10n.fmt("搜索：%@", String(searchQuery ?? ""))
             icon = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "搜索".localized) ?? NSImage()
+        } else if let archivePath {
+            let archiveURL = URL(fileURLWithPath: archivePath)
+            title = archiveURL.lastPathComponent.isEmpty ? archivePath : archiveURL.lastPathComponent
+            icon = NSWorkspace.shared.icon(forFile: archivePath)
         } else {
             title = nodeURL.lastPathComponent.isEmpty ? nodeURL.path : nodeURL.lastPathComponent
             icon = NSWorkspace.shared.icon(forFile: nodeURL.path)
@@ -665,6 +674,10 @@ final class NodeView: NSView, FileListViewDelegate {
 
     func fileListView(_ view: FileListView, didOpenFolder url: URL, from nodeID: UUID) {
         delegate?.nodeView(self, didOpenFolder: url)
+    }
+
+    func fileListView(_ view: FileListView, didOpenArchive url: URL, from nodeID: UUID) {
+        delegate?.nodeView(self, didOpenArchive: url)
     }
 
     func fileListViewDidChange(_ view: FileListView) {

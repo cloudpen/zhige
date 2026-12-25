@@ -289,7 +289,19 @@ final class CanvasView: NSView, NodeViewDelegate {
     }
 
     private func setupNodes() {
-        for node in workspace.nodes { makeNodeView(for: node) }
+        for idx in workspace.nodes.indices {
+            var node = workspace.nodes[idx]
+            if node.archivePath == nil {
+                node.archivePath = ArchiveBrowser.archiveURL(forCachedPath: node.path)?.path
+                workspace.nodes[idx].archivePath = node.archivePath
+            }
+            if let archivePath = node.archivePath,
+               let root = ArchiveBrowser.cachedRoot(for: URL(fileURLWithPath: archivePath)).url {
+                node.path = root.path
+                workspace.nodes[idx].path = root.path
+            }
+            makeNodeView(for: node)
+        }
     }
 
     private func makeNodeView(for node: CanvasNode) {
@@ -309,7 +321,8 @@ final class CanvasView: NSView, NodeViewDelegate {
             searchScope: node.searchScope,
             searchRoots: node.searchRoots,
             includeContent: node.includeContent,
-            pinned: node.pinned
+            pinned: node.pinned,
+            archivePath: node.archivePath
         )
         view.delegate = self
         view.zoomScale = zoom
@@ -971,7 +984,8 @@ final class CanvasView: NSView, NodeViewDelegate {
                 }
                 continue
             }
-            let parentPath = (node.path as NSString).deletingLastPathComponent
+            // 压缩包卡片以原压缩包所在目录作为父级，重启后仍与来源卡片保持连线
+            let parentPath = ((node.archivePath ?? node.path) as NSString).deletingLastPathComponent
             let parentID = idByPath[parentPath]
             if parentID == node.id { continue }
             if workspace.nodes[i].parentID != parentID {
@@ -1129,7 +1143,7 @@ final class CanvasView: NSView, NodeViewDelegate {
     // MARK: - 节点增删
 
     @discardableResult
-    func addNode(at path: String, parentID: UUID?, focusNew: Bool = true) -> CanvasNode {
+    func addNode(at path: String, parentID: UUID?, focusNew: Bool = true, archivePath: String? = nil) -> CanvasNode {
         if maximizedNodeID != nil { restoreMaximized(animated: false) }
         if let existing = workspace.nodes.first(where: { $0.path == path && $0.parentID == parentID }) {
             if focusNew { focus(on: existing.id) }
@@ -1145,6 +1159,7 @@ final class CanvasView: NSView, NodeViewDelegate {
             : ((0..<Palette.colors.count).map { (startSlot + $0) % Palette.colors.count }.first { !usedColors.contains($0) }
                 ?? (startSlot % Palette.colors.count))
         var node = CanvasNode(path: path, x: 80, y: 80, colorIndex: colorIndex, parentID: parentID)
+        node.archivePath = archivePath
         if let stored = workspace.cardNotes[path] {
             node.note = stored.text
             node.noteColor = stored.colorHex
@@ -1876,6 +1891,23 @@ final class CanvasView: NSView, NodeViewDelegate {
         addNode(at: url.path, parentID: view.isSearchCard ? nil : view.nodeID)
     }
 
+    func nodeView(_ view: NodeView, didOpenArchive url: URL) {
+        let result = ArchiveBrowser.cachedRoot(for: url)
+        guard let root = result.url else {
+            let alert = NSAlert()
+            alert.messageText = "无法展开压缩包".localized
+            alert.informativeText = result.error ?? "无法展开压缩包".localized
+            alert.addButton(withTitle: "确定".localized)
+            if let win = self.window {
+                alert.beginSheetModal(for: win, completionHandler: nil)
+            } else {
+                alert.runModal()
+            }
+            return
+        }
+        addNode(at: root.path, parentID: view.isSearchCard ? nil : view.nodeID, archivePath: url.path)
+    }
+
     func nodeViewDidTogglePin(_ view: NodeView) {
         guard let idx = workspace.nodes.firstIndex(where: { $0.id == view.nodeID }) else { return }
         workspace.nodes[idx].pinned.toggle()
@@ -2022,6 +2054,12 @@ final class CanvasView: NSView, NodeViewDelegate {
             for (from, to) in changes where path == from || path.hasPrefix(from + "/") {
                 path = to + path.dropFirst(from.count)
                 break
+            }
+            if let archivePath = workspace.nodes[i].archivePath {
+                for (from, to) in changes where archivePath == from || archivePath.hasPrefix(from + "/") {
+                    workspace.nodes[i].archivePath = to + archivePath.dropFirst(from.count)
+                    break
+                }
             }
             guard path != workspace.nodes[i].path else { continue }
             workspace.nodes[i].path = path

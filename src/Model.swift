@@ -86,6 +86,7 @@ func hexFromColor(_ color: NSColor) -> String {
 /// 卡片配色方案（在明暗主题基础上叠加色调，雅白为默认）
 enum CardPalette: String, Codable, CaseIterable {
     case paper = "雅白"
+    case xuanPaper = "宣纸"
     case mist = "雾蓝"
     case celadon = "青瓷"
     case mauve = "藕荷"
@@ -98,6 +99,9 @@ enum CardPalette: String, Codable, CaseIterable {
                 dark: (NSColor, CGFloat, CGFloat, CGFloat)) {
         switch self {
         case .paper:
+            return ((.clear, 0, 0, 0), (.clear, 0, 0, 0))
+        case .xuanPaper:
+            // 完整暖纸配色由 colorForTheme 的 xuanPaperColors 提供
             return ((.clear, 0, 0, 0), (.clear, 0, 0, 0))
         case .mist:
             return ((NSColor(srgbRed: 0.72, green: 0.82, blue: 0.92, alpha: 1), 0.58, 0.72, 0.18),
@@ -216,6 +220,8 @@ struct CanvasNode: Codable, Identifiable {
     var filterExtension: String? = nil
     var sizeColumnWidth: Double? = nil
     var dateColumnWidth: Double? = nil
+    /// 非空表示该卡片展示压缩包内容，path 指向隐藏缓存目录，archivePath 为原始压缩包路径
+    var archivePath: String? = nil
     /// 非空表示该卡片为「搜索结果卡片」，内容为检索命中列表而非目录条目
     var searchQuery: String? = nil
     var searchScope: String? = nil
@@ -232,7 +238,13 @@ struct CanvasNode: Codable, Identifiable {
     var isSearchCard: Bool { searchQuery != nil }
 
     var url: URL { URL(fileURLWithPath: path) }
-    var name: String { url.lastPathComponent.isEmpty ? path : url.lastPathComponent }
+    var name: String {
+        if let archivePath {
+            let u = URL(fileURLWithPath: archivePath)
+            return u.lastPathComponent.isEmpty ? archivePath : u.lastPathComponent
+        }
+        return url.lastPathComponent.isEmpty ? path : url.lastPathComponent
+    }
     var size: NSSize { NSSize(width: CGFloat(width), height: CGFloat(height)) }
 
     init(path: String, x: Double = 80, y: Double = 80, colorIndex: Int = 0, parentID: UUID? = nil) {
@@ -247,7 +259,7 @@ struct CanvasNode: Codable, Identifiable {
         case id, path, x, y, colorIndex, parentID, pinned, width, height
         case filterKind, filterExtension, sizeColumnWidth, dateColumnWidth
         case searchQuery, searchScope, searchRoots, includeContent, minimized, autoHeight
-        case note, noteColor
+        case note, noteColor, archivePath
     }
 
     init(from decoder: Decoder) throws {
@@ -273,6 +285,7 @@ struct CanvasNode: Codable, Identifiable {
         autoHeight = try c.decodeIfPresent(Bool.self, forKey: .autoHeight) ?? true
         note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
         noteColor = try c.decodeIfPresent(String.self, forKey: .noteColor) ?? ""
+        archivePath = try c.decodeIfPresent(String.self, forKey: .archivePath)
     }
 }
 
@@ -331,9 +344,13 @@ struct Workspace: Codable {
         layoutMode = try c.decodeIfPresent(LayoutMode.self, forKey: .layoutMode) ?? .treeRight
         appearance = try c.decodeIfPresent(AppearanceStyle.self, forKey: .appearance) ?? .classic
         theme = try c.decodeIfPresent(CanvasTheme.self, forKey: .theme) ?? .dark
-        // 兼容旧配置中的「宣纸原色」，统一迁移为默认「雅白」
+        // 兼容旧配置中的「宣纸原色」：恢复为「宣纸」配色
         let paletteRaw = try c.decodeIfPresent(String.self, forKey: .cardPalette)
-        cardPalette = paletteRaw.flatMap(CardPalette.init(rawValue:)) ?? .paper
+        if paletteRaw == "宣纸原色" {
+            cardPalette = .xuanPaper
+        } else {
+            cardPalette = paletteRaw.flatMap(CardPalette.init(rawValue:)) ?? .paper
+        }
         pattern = try c.decodeIfPresent(BackgroundPattern.self, forKey: .pattern) ?? .dots
         canvasBackground = try c.decodeIfPresent(CanvasBackground.self, forKey: .canvasBackground) ?? .theme
         customCanvasColor = try c.decodeIfPresent(String.self, forKey: .customCanvasColor) ?? ""
@@ -501,6 +518,9 @@ enum Formatters {
         let isDark = baseTheme.resolvedIsDark
         let base = (style == .crisp) ? crispColors(isDark: isDark) : baseColors(for: baseTheme)
         guard palette != .paper else { return base }
+        if palette == .xuanPaper {
+            return xuanPaperColors(isDark: isDark, base: base, crisp: style == .crisp)
+        }
 
         let t = palette.tints
         let (tint, cardMix, headerMix, canvasMix) = baseTheme.resolvedIsDark ? t.dark : t.light
@@ -521,6 +541,46 @@ enum Formatters {
             dot: base.dot,
             rowSelected: base.rowSelected,
             rowStripe: base.rowStripe,
+            rowHover: base.rowHover,
+            sidebarSelected: base.sidebarSelected,
+            sidebarTint: base.sidebarTint,
+            branchRowAlpha: base.branchRowAlpha,
+            connectionAlpha: base.connectionAlpha
+        )
+    }
+
+    /// 宣纸配色：复刻旧版「宣纸原色」的暖米纸质感——暖白卡片、米色表头、暖灰交替行与宣纸底画布
+    private static func xuanPaperColors(isDark: Bool, base: ThemeColors, crisp: Bool) -> ThemeColors {
+        if isDark {
+            return ThemeColors(
+                canvas: NSColor(srgbRed: 0.118, green: 0.110, blue: 0.100, alpha: 1),
+                sidebar: NSColor(srgbRed: 0.140, green: 0.132, blue: 0.120, alpha: 1),
+                card: NSColor(srgbRed: 0.168, green: 0.157, blue: 0.142, alpha: 1),
+                cardHeader: NSColor(srgbRed: 0.188, green: 0.176, blue: 0.158, alpha: 1),
+                separator: base.separator,
+                primary: NSColor(srgbRed: 0.93, green: 0.91, blue: 0.87, alpha: 1),
+                secondary: NSColor(srgbRed: 0.64, green: 0.61, blue: 0.56, alpha: 1),
+                dot: base.dot,
+                rowSelected: base.rowSelected,
+                rowStripe: NSColor(srgbRed: 1.0, green: 0.96, blue: 0.88, alpha: 0.035),
+                rowHover: base.rowHover,
+                sidebarSelected: base.sidebarSelected,
+                sidebarTint: base.sidebarTint,
+                branchRowAlpha: base.branchRowAlpha,
+                connectionAlpha: base.connectionAlpha
+            )
+        }
+        return ThemeColors(
+            canvas: NSColor(srgbRed: 0.945, green: 0.929, blue: 0.902, alpha: 1),
+            sidebar: NSColor(srgbRed: 0.973, green: 0.965, blue: 0.948, alpha: 1),
+            card: NSColor(srgbRed: 0.985, green: 0.980, blue: 0.965, alpha: 1),
+            cardHeader: NSColor(srgbRed: 0.960, green: 0.950, blue: 0.930, alpha: 1),
+            separator: crisp ? NSColor(white: 0, alpha: 0.08) : NSColor(white: 0, alpha: 0.10),
+            primary: NSColor(srgbRed: 0.18, green: 0.18, blue: 0.17, alpha: 1),
+            secondary: NSColor(srgbRed: 0.46, green: 0.45, blue: 0.43, alpha: 1),
+            dot: crisp ? NSColor(white: 0, alpha: 0.07) : NSColor(white: 0, alpha: 0.11),
+            rowSelected: base.rowSelected,
+            rowStripe: NSColor(srgbRed: 0.935, green: 0.932, blue: 0.922, alpha: 1),
             rowHover: base.rowHover,
             sidebarSelected: base.sidebarSelected,
             sidebarTint: base.sidebarTint,
