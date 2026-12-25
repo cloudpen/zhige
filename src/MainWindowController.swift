@@ -48,6 +48,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     private var selectionModeBtn = NSButton()
     private var snapshotBtn = NSButton()
     private var openFolderBtn = NSButton()
+    private var remoteBtn = NSButton()
+    private var remoteConnectionWC: RemoteConnectionWindowController?
+    private var remoteStatusObserver: NSObjectProtocol?
     private var tidyBtn = NSButton()
     private var undoBtn = NSButton()
     private var redoBtn = NSButton()
@@ -136,8 +139,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         setupShortcutMonitor()
         setupAppearanceMonitor()
         setupVolumeMonitor()
+        setupRemoteMonitor()
         syncControls()
         refreshSidebar()
+        RemoteConnectionManager.shared.autoConnect(connections: collection.remoteConnections)
         if let screen = NSScreen.screens.first(where: { $0.frame.origin.x >= 0 }) ?? NSScreen.main {
             let f = screen.visibleFrame
             let width = min(window.frame.width, f.width - 40)
@@ -167,6 +172,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         if let monitor = keyMonitor { NSEvent.removeMonitor(monitor) }
         if let observer = appearanceObserver { DistributedNotificationCenter.default.removeObserver(observer) }
         for observer in volumeObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        if let observer = remoteStatusObserver { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    private func setupRemoteMonitor() {
+        remoteStatusObserver = NotificationCenter.default.addObserver(
+            forName: .remoteConnectionChanged, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.refreshSidebar()
+        }
     }
 
     func windowDidResize(_ notification: Notification) {
@@ -297,6 +311,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
 
         openFolderBtn = makeIconButton("folder.badge.plus", action: #selector(openFolders),
                                        toolTip: "打开文件夹…（⌘O）".localized)
+        remoteBtn = makeIconButton("server.rack", action: #selector(showRemoteMenu),
+                                   toolTip: "连接远程服务器…".localized)
         layoutBtn = makeIconButton("arrow.triangle.branch", action: #selector(showLayoutMenu),
                                    toolTip: "排布方式".localized)
         tidyBtn = makeIconButton("square.grid.2x2", action: #selector(tidyCards),
@@ -325,14 +341,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         zoomLabel.widthAnchor.constraint(equalToConstant: 40).isActive = true
         zoomLabel.textColor = .secondaryLabelColor
         zoomInBtn = makeIconButton("plus.magnifyingglass", action: #selector(zoomIn), toolTip: "放大画布（⌘＋）".localized)
-        fitBtn = makeIconButton("arrow.up.left.and.arrow.down.right", action: #selector(fitCanvas), toolTip: "适配全部节点（⌘0）".localized)
+        fitBtn = makeIconButton("viewfinder", action: #selector(fitCanvas), toolTip: "适配全部节点（⌘0）".localized)
         settingsBtn = makeIconButton("gearshape", action: #selector(showSettings),
                                      toolTip: "设置…（⌘,）".localized)
         helpBtn = makeIconButton("questionmark.circle", action: #selector(toggleShortcuts),
                                  toolTip: "快捷键一览（按住 Control）".localized)
 
         let stack = NSStackView(views: [
-            brand, sidebarBtn, openFolderBtn, layoutBtn, tidyBtn, selectionModeBtn, snapshotBtn,
+            brand, sidebarBtn, openFolderBtn, remoteBtn, layoutBtn, tidyBtn, selectionModeBtn, snapshotBtn,
             undoBtn, redoBtn, searchBtn,
             NSView(), zoomOutBtn, zoomLabel, zoomInBtn, fitBtn, settingsBtn, helpBtn
         ])
@@ -589,7 +605,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         let c = Formatters.colorForTheme(theme, style: canvas.workspace.appearance)
         sidebarBtn.state = collection.sidebarVisible ? .on : .off
         sidebarBtn.contentTintColor = collection.sidebarVisible ? Palette.color(0) : c.primary
-        for btn in [openFolderBtn, layoutBtn, tidyBtn, selectionModeBtn, snapshotBtn,
+        for btn in [openFolderBtn, remoteBtn, layoutBtn, tidyBtn, selectionModeBtn, snapshotBtn,
                     undoBtn, redoBtn, searchBtn, zoomOutBtn, zoomInBtn, fitBtn, settingsBtn, helpBtn] {
             btn.contentTintColor = c.primary
         }
@@ -617,6 +633,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     private func refreshSidebar() {
         let c = Formatters.colorForTheme(canvas.workspace.theme, style: canvas.workspace.appearance)
         sidebar.colors = c
+        RemoteConnectionManager.shared.updateConfiguredConnections(collection.remoteConnections)
         let home = NSHomeDirectory()
         let show = collection.sidebarItems
         let allowFinder = canvas.workspace.allowFinderColors
@@ -624,7 +641,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         var rows: [SidebarRow] = []
 
         if show["workspaces"] {
-            rows.append(.section("Workspaces"))
+            rows.append(.section("工作区".localized))
             for (idx, ws) in collection.workspaces.enumerated() {
                 rows.append(.workspace(idx, ws.name, idx == collection.activeIndex))
             }
@@ -632,7 +649,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         }
 
         if show["folderViews"] {
-            rows.append(.section("Folder Views"))
+            rows.append(.section("文件夹视图".localized))
             for node in canvas.workspace.nodes {
                 rows.append(.folderView(node, node.id == activeNodeID))
             }
@@ -640,24 +657,24 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         }
 
         if show["shared"] {
-            rows.append(.section("Shared"))
+            rows.append(.section("共享".localized))
             rows.append(.shared)
         }
 
         if show["favorites"] {
             var group: [SidebarRow] = []
             if show["recents"] {
-                group.append(.favorite("Recents", canvas.workspace.recents.first ?? home, nil, "clock", false))
+                group.append(.favorite("最近使用".localized, canvas.workspace.recents.first ?? home, nil, "clock", false))
             }
             let common: [(String, String, String, String)] = [
-                ("zz", home, "house", "favHome"),
-                ("Desktop", home + "/Desktop", "desktopcomputer", "favDesktop"),
-                ("Documents", home + "/Documents", "doc", "favDocuments"),
-                ("Downloads", home + "/Downloads", "arrow.down.circle.fill", "favDownloads"),
-                ("Pictures", home + "/Pictures", "photo.fill", "favPictures"),
-                ("Movies", home + "/Movies", "film", "favMovies"),
-                ("Music", home + "/Music", "music.note", "favMusic"),
-                ("Applications", "/Applications", "square.grid.2x2", "favApplications")
+                ("家目录".localized, home, "house", "favHome"),
+                ("桌面".localized, home + "/Desktop", "desktopcomputer", "favDesktop"),
+                ("文稿".localized, home + "/Documents", "doc", "favDocuments"),
+                ("下载".localized, home + "/Downloads", "arrow.down.circle.fill", "favDownloads"),
+                ("图片".localized, home + "/Pictures", "photo.fill", "favPictures"),
+                ("影片".localized, home + "/Movies", "film", "favMovies"),
+                ("音乐".localized, home + "/Music", "music.note", "favMusic"),
+                ("应用程序".localized, "/Applications", "square.grid.2x2", "favApplications")
             ]
             for (title, path, sym, key) in common
                 where show[key] && FileManager.default.fileExists(atPath: path) {
@@ -671,7 +688,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
                 }
             }
             if !group.isEmpty {
-                rows.append(.section("Favorites"))
+                rows.append(.section("收藏".localized))
                 rows.append(contentsOf: group)
             }
         }
@@ -680,9 +697,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             var group: [SidebarRow] = []
             let cloud = home + "/Library/Mobile Documents/com~apple~CloudDocs"
             if show["locICloud"] && FileManager.default.fileExists(atPath: cloud) {
-                group.append(.locations("iCloud Drive", cloud, "icloud"))
+                group.append(.locations("iCloud 云盘".localized, cloud, "icloud"))
             }
-            if show["locHome"] { group.append(.locations("zz", home, "house")) }
+            if show["locHome"] { group.append(.locations("家目录".localized, home, "house")) }
             if show["locDisks"] {
                 group.append(.locations("Macintosh HD", "/", "internaldrive"))
                 if let volumes = try? FileManager.default.contentsOfDirectory(atPath: "/Volumes") {
@@ -697,13 +714,23 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             }
             if show["locTrash"] { group.append(.trash) }
             if !group.isEmpty {
-                rows.append(.section("Locations"))
+                rows.append(.section("位置".localized))
                 rows.append(contentsOf: group)
             }
         }
 
+        if show["remoteServers"] {
+            rows.append(.section("远程服务器".localized))
+            for conn in collection.remoteConnections {
+                let session = RemoteConnectionManager.shared.session(for: conn.id)
+                    ?? RemoteSession(state: .disconnected, localPath: conn.localPath)
+                rows.append(.remoteConnection(conn, session))
+            }
+            rows.append(.newRemoteConnection)
+        }
+
         if show["tags"] {
-            rows.append(.section("Tags"))
+            rows.append(.section("标签".localized))
             rows.append(.finderColorsToggle(allowFinder))
             if allowFinder {
                 for (name, color) in FinderColors.definedTags {
@@ -908,6 +935,166 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         persist()
     }
 
+    // MARK: - 远程服务器连接
+
+    func sidebarDidRequestRemoteConnection() {
+        showRemoteConnectionWindow(editing: nil)
+    }
+
+    private func showRemoteConnectionWindow(editing: RemoteConnection?) {
+        let wc = RemoteConnectionWindowController(editing: editing)
+        wc.onConnected = { [weak self] conn in
+            guard let self else { return }
+            let idx = self.collection.remoteConnections.firstIndex(where: { $0.id == conn.id })
+            if let idx { self.collection.remoteConnections[idx] = conn }
+            else { self.collection.remoteConnections.append(conn) }
+            self.persist()
+            self.openRemoteRoot(conn)
+        }
+        remoteConnectionWC = wc
+        wc.showWindow(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func openRemoteRoot(_ conn: RemoteConnection) {
+        let path = conn.localPath
+        if let existing = canvas.workspace.nodes.first(where: { $0.path == path }) {
+            sidebarDidFocusNode(existing.id)
+        } else {
+            sidebarDidOpenFolder(path)
+        }
+    }
+
+    func sidebarDidSelectRemoteConnection(_ id: UUID) {
+        guard let conn = collection.remoteConnections.first(where: { $0.id == id }) else { return }
+        if RemoteConnectionManager.shared.isConnected(id) {
+            openRemoteRoot(conn)
+            return
+        }
+        RemoteConnectionManager.shared.connect(conn) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch result {
+                case .success:
+                    self.openRemoteRoot(conn)
+                case .failure(let failure):
+                    let alert = NSAlert()
+                    alert.messageText = L10n.fmt("无法连接“%@”", conn.name)
+                    alert.informativeText = failure.message
+                    alert.addButton(withTitle: "好".localized)
+                    alert.runModal()
+                }
+            }
+        }
+    }
+
+    func sidebarDidDisconnectRemoteConnection(_ id: UUID) {
+        guard let conn = collection.remoteConnections.first(where: { $0.id == id }) else { return }
+        let session = RemoteConnectionManager.shared.session(for: id)
+        if session?.mode == .sftpMirror {
+            let alert = NSAlert()
+            alert.messageText = L10n.fmt("断开“%@”？", conn.name)
+            alert.informativeText = "断开后本地镜像目录会保留；若此前有改动，请先在右键菜单中上传。".localized
+            alert.addButton(withTitle: "断开".localized)
+            alert.addButton(withTitle: "取消".localized)
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        RemoteConnectionManager.shared.disconnect(conn)
+    }
+
+    func sidebarDidEditRemoteConnection(_ id: UUID) {
+        guard let conn = collection.remoteConnections.first(where: { $0.id == id }) else { return }
+        showRemoteConnectionWindow(editing: conn)
+    }
+
+    func sidebarDidDeleteRemoteConnection(_ id: UUID) {
+        guard let conn = collection.remoteConnections.first(where: { $0.id == id }) else { return }
+        let alert = NSAlert()
+        alert.messageText = L10n.fmt("删除连接“%@”？", conn.name)
+        alert.informativeText = "仅移除保存的连接配置，不会删除服务器或本地缓存中的文件。".localized
+        alert.addButton(withTitle: "删除".localized)
+        alert.addButton(withTitle: "取消".localized)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        RemoteConnectionManager.shared.disconnect(conn)
+        RemoteKeychain.deletePassword(for: id)
+        collection.remoteConnections.removeAll { $0.id == id }
+        persist()
+    }
+
+    func sidebarDidSyncRemoteConnection(_ id: UUID) {
+        guard let conn = collection.remoteConnections.first(where: { $0.id == id }) else { return }
+        let alert = NSAlert()
+        alert.messageText = L10n.fmt("上传本地更改到“%@”？", conn.name)
+        alert.informativeText = "服务器目录将与本地镜像保持一致，本地已删除的文件也会在服务器上删除。".localized
+        alert.addButton(withTitle: "上传".localized)
+        alert.addButton(withTitle: "取消".localized)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        RemoteConnectionManager.shared.syncToServer(conn) { [weak self] result in
+            guard let self else { return }
+            self.showRemoteResult(result, success: "已将本地更改上传到服务器".localized)
+        }
+    }
+
+    func sidebarDidPullRemoteConnection(_ id: UUID) {
+        guard let conn = collection.remoteConnections.first(where: { $0.id == id }) else { return }
+        let alert = NSAlert()
+        alert.messageText = L10n.fmt("从“%@”重新拉取？", conn.name)
+        alert.informativeText = "本地镜像将与服务器保持一致，未上传的本地改动会被覆盖。".localized
+        alert.addButton(withTitle: "拉取".localized)
+        alert.addButton(withTitle: "取消".localized)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        RemoteConnectionManager.shared.pullFromServer(conn) { [weak self] result in
+            guard let self else { return }
+            self.showRemoteResult(result, success: "已从服务器拉取最新文件".localized)
+        }
+    }
+
+    private func showRemoteResult(_ result: Result<Void, RemoteFailure>, success: String) {
+        DispatchQueue.main.async {
+        switch result {
+        case .success:
+            let alert = NSAlert()
+            alert.messageText = success
+            alert.addButton(withTitle: "好".localized)
+            alert.runModal()
+        case .failure(let failure):
+            let alert = NSAlert()
+            alert.messageText = "远程操作失败".localized
+            alert.informativeText = failure.message
+            alert.addButton(withTitle: "好".localized)
+            alert.runModal()
+        }
+        }
+    }
+
+    @objc private func openRemoteConnectionDialog() {
+        sidebarDidRequestRemoteConnection()
+    }
+
+    @objc private func showRemoteMenu(_ sender: NSButton) {
+        let menu = NSMenu(title: "远程服务器".localized)
+        for conn in collection.remoteConnections {
+            let item = NSMenuItem(title: conn.name, action: #selector(selectRemoteFromMenu(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = conn.id
+            item.image = NSImage(systemSymbolName:
+                RemoteConnectionManager.shared.isConnected(conn.id) ? "network" : "server.rack",
+                accessibilityDescription: nil)
+            menu.addItem(item)
+        }
+        if !collection.remoteConnections.isEmpty { menu.addItem(NSMenuItem.separator()) }
+        let add = NSMenuItem(title: "连接远程服务器…".localized, action: #selector(openRemoteConnectionDialog), keyEquivalent: "")
+        add.target = self
+        menu.addItem(add)
+        let rect = sender.convert(sender.bounds, to: nil)
+        menu.popUp(positioning: nil, at: NSPoint(x: rect.minX, y: rect.minY - 4), in: sender)
+    }
+
+    @objc private func selectRemoteFromMenu(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        sidebarDidSelectRemoteConnection(id)
+    }
+
     // MARK: - 菜单
 
     private func menuItem(_ title: String, _ action: Selector, _ key: String = "",
@@ -942,6 +1129,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         // 文件
         let fileMenu = NSMenu(title: "文件".localized)
         fileMenu.addItem(menuItem("打开文件夹…".localized, #selector(openFolders), "o"))
+        fileMenu.addItem(menuItem("连接远程服务器…".localized, #selector(openRemoteConnectionDialog)))
         fileMenu.addItem(menuItem("搜索文件…".localized, #selector(focusSearch), "F", modifiers: [.command, .shift]))
         fileMenu.addItem(menuItem("添加收藏…".localized, #selector(addFavorite)))
         fileMenu.addItem(menuItem("在 Finder 中显示所选".localized, #selector(revealSelectedInFinder), "r"))

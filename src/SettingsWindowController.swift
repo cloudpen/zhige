@@ -247,6 +247,7 @@ final class SettingsWindowController: NSWindowController {
             ("共享".localized, "shared"),
             ("收藏".localized, "favorites"),
             ("位置".localized, "locations"),
+            ("远程服务器".localized, "remoteServers"),
             ("标签".localized, "tags")
         ]
         stack.addArrangedSubview(checkGrid(groups, columns: 2, values: show) { key, on in

@@ -12,7 +12,8 @@ protocol NodeViewDelegate: AnyObject {
     func nodeView(_ view: NodeView, didOpenFolder url: URL)
     func nodeView(_ view: NodeView, didOpenArchive url: URL)
     func nodeView(_ view: NodeView, didDropFiles urls: [URL], into directory: URL,
-                  from sourceNodeID: UUID?, copy: Bool)
+                  from sourceNodeID: UUID?, stagedIDs: [UUID], copy: Bool)
+    func nodeView(_ view: NodeView, didStageURLs urls: [URL])
     func nodeViewDidChange(_ view: NodeView)
     func nodeViewDidScroll(_ view: NodeView)
     func nodeView(_ view: NodeView, didSelect urls: [URL])
@@ -52,13 +53,18 @@ final class CardHeaderView: NSView {
         closeButton.translatesAutoresizingMaskIntoConstraints = false
         addSubview(closeButton)
 
-        func makeWindowButton(symbol: String, fallback: String, toolTip: String, action: Selector) -> NSButton {
+        func makeWindowButton(symbol: String, fallback: String, toolTip: String, action: Selector, symbolSize: CGFloat? = nil) -> NSButton {
             let btn = NSButton()
             btn.bezelStyle = .inline
             btn.isBordered = false
             btn.toolTip = toolTip
             if let sym = NSImage(systemSymbolName: symbol, accessibilityDescription: toolTip) {
-                btn.image = sym
+                if let size = symbolSize {
+                    let config = NSImage.SymbolConfiguration(pointSize: size, weight: .regular)
+                    btn.image = sym.withSymbolConfiguration(config) ?? sym
+                } else {
+                    btn.image = sym
+                }
                 btn.imageScaling = .scaleProportionallyDown
             } else {
                 btn.title = fallback
@@ -71,10 +77,10 @@ final class CardHeaderView: NSView {
             return btn
         }
 
-        maximizeButton = makeWindowButton(symbol: "arrow.up.left.and.arrow.down.right",
-                                          fallback: "⤢", toolTip: "最大化此卡片".localized, action: #selector(maximizeTapped))
-        restoreButton = makeWindowButton(symbol: "arrow.down.right.and.arrow.up.left",
-                                         fallback: "⤡", toolTip: "恢复卡片".localized, action: #selector(restoreTapped))
+        maximizeButton = makeWindowButton(symbol: "square",
+                                          fallback: "□", toolTip: "最大化此卡片".localized, action: #selector(maximizeTapped), symbolSize: 11)
+        restoreButton = makeWindowButton(symbol: "square",
+                                         fallback: "□", toolTip: "恢复卡片".localized, action: #selector(restoreTapped), symbolSize: 11)
         restoreButton.isHidden = true
         addSubview(maximizeButton)
         addSubview(restoreButton)
@@ -707,8 +713,13 @@ final class NodeView: NSView, FileListViewDelegate {
     }
 
     func fileListView(_ view: FileListView, didDropURLs urls: [URL], into directory: URL,
-                      from sourceNodeID: UUID?, copy: Bool) {
-        delegate?.nodeView(self, didDropFiles: urls, into: directory, from: sourceNodeID, copy: copy)
+                      from sourceNodeID: UUID?, stagedIDs: [UUID], copy: Bool) {
+        delegate?.nodeView(self, didDropFiles: urls, into: directory,
+                           from: sourceNodeID, stagedIDs: stagedIDs, copy: copy)
+    }
+
+    func fileListView(_ view: FileListView, didStageURLs urls: [URL]) {
+        delegate?.nodeView(self, didStageURLs: urls)
     }
 
     func fileListView(_ view: FileListView, didRenamePaths changes: [(String, String)]) {
@@ -717,7 +728,7 @@ final class NodeView: NSView, FileListViewDelegate {
 
     // MARK: - 拖拽目标
 
-    private func extractDrop(_ info: NSDraggingInfo) -> (urls: [URL], source: UUID?) {
+    private func extractDrop(_ info: NSDraggingInfo) -> (urls: [URL], source: UUID?, staged: [UUID]) {
         let pb = info.draggingPasteboard
         var urls: [URL] = []
         if let items = pb.pasteboardItems {
@@ -730,7 +741,9 @@ final class NodeView: NSView, FileListViewDelegate {
             }
         }
         let source = pb.string(forType: internalDragType).flatMap { UUID(uuidString: $0) }
-        return (urls, source)
+        let staged = pb.string(forType: stagingDragType)?.split(separator: ",")
+            .compactMap { UUID(uuidString: String($0)) } ?? []
+        return (urls, source, staged)
     }
 
     private func dropOperation(_ info: NSDraggingInfo) -> NSDragOperation {
@@ -762,10 +775,11 @@ final class NodeView: NSView, FileListViewDelegate {
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         highlighted = false
-        let (urls, source) = extractDrop(sender)
+        let (urls, source, staged) = extractDrop(sender)
         guard !urls.isEmpty else { return false }
         let copy = dropOperation(sender) == .copy
-        delegate?.nodeView(self, didDropFiles: urls, into: nodeURL, from: source, copy: copy)
+        delegate?.nodeView(self, didDropFiles: urls, into: nodeURL,
+                           from: source, stagedIDs: staged, copy: copy)
         return true
     }
 

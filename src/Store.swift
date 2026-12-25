@@ -165,6 +165,55 @@ final class Store {
         return failures
     }
 
+    /// 批量移动：整批压入一次撤销/重做，供「待放置」卡片一次性放置使用
+    @discardableResult
+    func moveBatch(urls: [URL], into directory: URL,
+                   onUndo: (() -> Void)? = nil, onRedo: (() -> Void)? = nil)
+        -> (failures: [(URL, Error)], relocations: [(from: String, to: String)]) {
+        var failures: [(URL, Error)] = []
+        var pairs: [(from: URL, to: URL)] = []
+        let fm = FileManager.default
+        for url in urls {
+            if url.deletingLastPathComponent().path == directory.path { continue }
+            let dest = uniqueDestination(for: url, in: directory)
+            do {
+                try fm.moveItem(at: url, to: dest)
+                OperationLog.shared.record(.move, sources: [url], destination: dest)
+                pairs.append((url, dest))
+            } catch {
+                failures.append((url, error))
+                OperationLog.shared.record(.move, sources: [url], destination: dest, succeeded: false)
+            }
+        }
+        if !pairs.isEmpty {
+            let label = L10n.fmt("批量放置 %@ 项", String(pairs.count))
+            UndoStack.shared.push(UndoEntry(
+                label: label,
+                undo: {
+                    var result = UndoResult()
+                    for p in pairs.reversed() {
+                        let r = Store.shared.applyMove(from: p.to, to: p.from)
+                        result.errors.append(contentsOf: r.errors)
+                        result.relocations.append(contentsOf: r.relocations)
+                    }
+                    onUndo?()
+                    return result
+                },
+                redo: {
+                    var result = UndoResult()
+                    for p in pairs {
+                        let r = Store.shared.applyMove(from: p.from, to: p.to)
+                        result.errors.append(contentsOf: r.errors)
+                        result.relocations.append(contentsOf: r.relocations)
+                    }
+                    onRedo?()
+                    return result
+                }
+            ))
+        }
+        return (failures, pairs.map { ($0.from.path, $0.to.path) })
+    }
+
     func copy(urls: [URL], into directory: URL) -> [(URL, Error)] {
         var failures: [(URL, Error)] = []
         let fm = FileManager.default

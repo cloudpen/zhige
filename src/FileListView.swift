@@ -13,7 +13,8 @@ protocol FileListViewDelegate: AnyObject {
     func fileListView(_ view: FileListView, didChangeFilter kind: FileFilterKind, ext: String?)
     func fileListView(_ view: FileListView, didResizeColumns sizeWidth: CGFloat?, dateWidth: CGFloat?)
     func fileListView(_ view: FileListView, didDropURLs urls: [URL], into directory: URL,
-                      from sourceNodeID: UUID?, copy: Bool)
+                      from sourceNodeID: UUID?, stagedIDs: [UUID], copy: Bool)
+    func fileListView(_ view: FileListView, didStageURLs urls: [URL])
     func fileListView(_ view: FileListView, didRenamePaths changes: [(String, String)])
 }
 
@@ -969,7 +970,7 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         return bestRow >= 0 ? bestRow : exact
     }
 
-    private func draggedURLs(from info: NSDraggingInfo) -> ([URL], UUID?) {
+    private func draggedURLs(from info: NSDraggingInfo) -> ([URL], UUID?, [UUID]) {
         let pb = info.draggingPasteboard
         var urls: [URL] = []
         for item in pb.pasteboardItems ?? [] {
@@ -978,7 +979,9 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             }
         }
         let source = pb.string(forType: internalDragType).flatMap { UUID(uuidString: $0) }
-        return (urls, source)
+        let staged = pb.string(forType: stagingDragType)?.split(separator: ",")
+            .compactMap { UUID(uuidString: String($0)) } ?? []
+        return (urls, source, staged)
     }
 
     private func setDropTargetRow(_ row: Int) {
@@ -997,7 +1000,7 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
     private func validateDrop(_ info: NSDraggingInfo, row: Int) -> NSDragOperation {
         guard !isExternalMode else { return [] }
-        let (urls, _) = draggedURLs(from: info)
+        let (urls, _, _) = draggedURLs(from: info)
         guard !urls.isEmpty else { setDropTargetRow(-1); return [] }
         let dest = dropDirectory(forRow: row)
         let invalid = urls.contains { url in
@@ -1014,11 +1017,11 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
     private func acceptDrop(_ info: NSDraggingInfo, row: Int) -> Bool {
         guard !isExternalMode else { return false }
-        let (urls, source) = draggedURLs(from: info)
+        let (urls, source, staged) = draggedURLs(from: info)
         guard !urls.isEmpty else { setDropTargetRow(-1); return false }
         let dest = dropDirectory(forRow: row)
         let copy = NSEvent.modifierFlags.contains(.option)
-        delegate?.fileListView(self, didDropURLs: urls, into: dest, from: source, copy: copy)
+        delegate?.fileListView(self, didDropURLs: urls, into: dest, from: source, stagedIDs: staged, copy: copy)
         setDropTargetRow(-1)
         return true
     }
@@ -1068,6 +1071,7 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         }
 
         add("粘贴".localized, #selector(pasteHere), keyEquivalent: "v", enabled: !clipboardFileURLs().isEmpty)
+        add("加入待放置".localized, #selector(stageSelected), enabled: hasTarget)
         menu.addItem(NSMenuItem.separator())
 
         add("新建文件夹".localized, #selector(newFolderHere))
@@ -1163,6 +1167,12 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
                 }
             }
         }
+    }
+
+    @objc private func stageSelected() {
+        let urls = targetURLs()
+        guard !urls.isEmpty else { return }
+        delegate?.fileListView(self, didStageURLs: urls)
     }
 
     @objc private func revealSelected() {

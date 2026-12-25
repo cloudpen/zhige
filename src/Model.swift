@@ -39,9 +39,13 @@ enum BackgroundPattern: String, Codable, CaseIterable {
     case crosses = "十字"
 }
 
-/// 画布背景色方案（默认跟随主题，可自选莫兰迪色或自定义颜色）
+/// 雅白：浅色主题的画布底色，极淡中性冷白，让纯白卡片自然浮起
+let ivoryCanvasColor = NSColor(srgbRed: 0.965, green: 0.969, blue: 0.976, alpha: 1)
+
+/// 画布背景色方案（默认跟随主题，浅色主题下为雅白；可自选莫兰迪色或自定义颜色）
 enum CanvasBackground: String, Codable, CaseIterable {
     case theme = "跟随主题"
+    case ivory = "雅白"
     case paper = "宣纸"
     case mist = "雾蓝"
     case celadon = "青瓷"
@@ -53,6 +57,7 @@ enum CanvasBackground: String, Codable, CaseIterable {
     /// 预设背景色；跟随主题与自定义返回 nil
     var presetColor: NSColor? {
         switch self {
+        case .ivory: return ivoryCanvasColor
         case .paper: return NSColor(srgbRed: 0.945, green: 0.929, blue: 0.902, alpha: 1)
         case .mist: return NSColor(srgbRed: 0.867, green: 0.894, blue: 0.914, alpha: 1)
         case .celadon: return NSColor(srgbRed: 0.867, green: 0.902, blue: 0.878, alpha: 1)
@@ -295,11 +300,32 @@ struct CardNoteData: Codable {
     var colorHex: String = ""
 }
 
+/// 「待放置」中转项：仅保存源路径引用，不创建真实中转目录、不改动磁盘
+struct StagingItem: Codable, Identifiable {
+    var id: UUID = UUID()
+    var sourcePath: String
+    var stagedAt: Date = Date()
+
+    var url: URL { URL(fileURLWithPath: sourcePath) }
+    var name: String {
+        let n = url.lastPathComponent
+        return n.isEmpty ? sourcePath : n
+    }
+    var sourceDirectory: String {
+        let parent = (sourcePath as NSString).deletingLastPathComponent
+        return parent.isEmpty ? "/" : parent
+    }
+    var exists: Bool { FileManager.default.fileExists(atPath: sourcePath) }
+}
+
 struct Workspace: Codable {
     var id: UUID = UUID()
     var name: String = "Workspace 1"
     var nodes: [CanvasNode] = []
     var cardNotes: [String: CardNoteData] = [:]
+    /// 待放置中转项（按工作区隔离，仅记录源路径引用）
+    var stagingItems: [StagingItem] = []
+    var stagingCollapsed: Bool = false
     var panX: Double = 0
     var panY: Double = 0
     var zoom: Double = 1
@@ -321,7 +347,8 @@ struct Workspace: Codable {
     init() {}
 
     enum CodingKeys: String, CodingKey {
-        case id, name, nodes, cardNotes, panX, panY, zoom, layoutMode, appearance, theme, cardPalette, pattern
+        case id, name, nodes, cardNotes, stagingItems, stagingCollapsed
+        case panX, panY, zoom, layoutMode, appearance, theme, cardPalette, pattern
         case canvasBackground, customCanvasColor
         case tintSubfolders, allowFinderColors, favorites, recents, sortField, sortAscending, updatedAt
     }
@@ -332,6 +359,8 @@ struct Workspace: Codable {
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Workspace 1"
         nodes = try c.decodeIfPresent([CanvasNode].self, forKey: .nodes) ?? []
         cardNotes = try c.decodeIfPresent([String: CardNoteData].self, forKey: .cardNotes) ?? [:]
+        stagingItems = try c.decodeIfPresent([StagingItem].self, forKey: .stagingItems) ?? []
+        stagingCollapsed = try c.decodeIfPresent(Bool.self, forKey: .stagingCollapsed) ?? false
         // 兼容旧版：将节点上的便签迁移到按路径保存的侧车表
         for node in nodes where !node.isSearchCard {
             if cardNotes[node.path] == nil, !node.note.isEmpty || !node.noteColor.isEmpty {
@@ -372,7 +401,8 @@ struct SidebarItems: Codable {
         "recents": true, "favHome": true, "favDesktop": true, "favDocuments": true,
         "favDownloads": true, "favPictures": true, "favMovies": true,
         "favMusic": true, "favApplications": true, "customFavorites": true,
-        "locICloud": true, "locHome": true, "locDisks": true, "locTrash": true
+        "locICloud": true, "locHome": true, "locDisks": true, "locTrash": true,
+        "remoteServers": true
     ]
 
     var flags: [String: Bool] = [:]
@@ -413,10 +443,12 @@ struct WorkspaceCollection: Codable {
     var logFileOperations: Bool = false
     var autoCardHeight: Bool = true
     var snapshots: [CanvasSnapshot] = []
+    /// 已保存的 SMB / SSH 远程连接（密码不写入此文件，存于钥匙串）
+    var remoteConnections: [RemoteConnection] = []
 
     enum CodingKeys: String, CodingKey {
         case workspaces, activeIndex, fontSize, sidebarVisible, sidebarItems, logFileOperations
-        case autoCardHeight, snapshots
+        case autoCardHeight, snapshots, remoteConnections
     }
 
     init() {}
@@ -440,6 +472,7 @@ struct WorkspaceCollection: Codable {
         logFileOperations = try c.decodeIfPresent(Bool.self, forKey: .logFileOperations) ?? false
         autoCardHeight = try c.decodeIfPresent(Bool.self, forKey: .autoCardHeight) ?? true
         snapshots = try c.decodeIfPresent([CanvasSnapshot].self, forKey: .snapshots) ?? []
+        remoteConnections = try c.decodeIfPresent([RemoteConnection].self, forKey: .remoteConnections) ?? []
     }
 }
 
@@ -611,7 +644,7 @@ enum Formatters {
             )
         }
         return ThemeColors(
-            canvas: .white,
+            canvas: ivoryCanvasColor,
             sidebar: NSColor(srgbRed: 0.958, green: 0.964, blue: 0.974, alpha: 1),
             card: .white,
             cardHeader: .white,
@@ -650,9 +683,9 @@ enum Formatters {
                 connectionAlpha: 0.90
             )
         case false:
-            // 默认浅色主题：纯雅白基调，不含宣纸暖黄，仅以极淡冷灰区分层次
+            // 默认浅色主题：雅白画布与纯白卡片，不含宣纸暖黄，仅以极淡冷灰区分层次
             return ThemeColors(
-                canvas: .white,
+                canvas: ivoryCanvasColor,
                 sidebar: NSColor(srgbRed: 0.973, green: 0.976, blue: 0.980, alpha: 1),
                 card: .white,
                 cardHeader: .white,

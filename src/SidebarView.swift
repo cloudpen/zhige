@@ -16,6 +16,13 @@ protocol SidebarDelegate: AnyObject {
     func sidebarDidRequestItemSettings()
     func sidebarDidEjectVolume(_ path: String)
     func sidebarDidDeleteFavorite(_ path: String)
+    func sidebarDidRequestRemoteConnection()
+    func sidebarDidSelectRemoteConnection(_ id: UUID)
+    func sidebarDidDisconnectRemoteConnection(_ id: UUID)
+    func sidebarDidEditRemoteConnection(_ id: UUID)
+    func sidebarDidDeleteRemoteConnection(_ id: UUID)
+    func sidebarDidSyncRemoteConnection(_ id: UUID)
+    func sidebarDidPullRemoteConnection(_ id: UUID)
 }
 
 enum SidebarTrailingAction {
@@ -38,6 +45,8 @@ enum SidebarRow {
     case finderColorsToggle(Bool)
     case finderTag(String, NSColor)
     case allTags
+    case remoteConnection(RemoteConnection, RemoteSession)
+    case newRemoteConnection
 
     var isSelectable: Bool {
         switch self {
@@ -52,6 +61,7 @@ enum SidebarRow {
         case .folderView: return .close
         case .favorite(_, _, _, _, true): return .close
         case .ejectableVolume: return .eject
+        case .remoteConnection(_, let session): return session.isConnected ? .eject : .close
         default: return .none
         }
     }
@@ -168,7 +178,7 @@ final class SidebarView: NSView {
                 delegate?.sidebarDidEjectVolume(path)
                 return
             }
-            if row.hasCloseButton {
+            if row.trailingAction != .none {
                 handle(row, closeHit: true)
                 return
             }
@@ -190,6 +200,37 @@ final class SidebarView: NSView {
             close.target = self
             close.representedObject = wsIdx
             menu.addItem(close)
+            menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+            return
+        }
+        if idx >= 0, idx < rows.count, case .remoteConnection(let conn, let session) = rows[idx] {
+            let menu = NSMenu()
+            let toggle = NSMenuItem(title: (session.isConnected ? "断开连接".localized : "连接".localized),
+                                    action: #selector(contextToggleRemote(_:)), keyEquivalent: "")
+            toggle.target = self
+            toggle.representedObject = conn.id
+            menu.addItem(toggle)
+            if session.mode == .sftpMirror {
+                let push = NSMenuItem(title: "上传本地更改到服务器".localized,
+                                      action: #selector(contextSyncRemote(_:)), keyEquivalent: "")
+                push.target = self
+                push.representedObject = conn.id
+                menu.addItem(push)
+                let pull = NSMenuItem(title: "从服务器重新拉取".localized,
+                                      action: #selector(contextPullRemote(_:)), keyEquivalent: "")
+                pull.target = self
+                pull.representedObject = conn.id
+                menu.addItem(pull)
+            }
+            menu.addItem(NSMenuItem.separator())
+            let edit = NSMenuItem(title: "编辑连接…".localized, action: #selector(contextEditRemote(_:)), keyEquivalent: "")
+            edit.target = self
+            edit.representedObject = conn.id
+            menu.addItem(edit)
+            let del = NSMenuItem(title: "删除连接".localized, action: #selector(contextDeleteRemote(_:)), keyEquivalent: "")
+            del.target = self
+            del.representedObject = conn.id
+            menu.addItem(del)
             menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
             return
         }
@@ -241,6 +282,35 @@ final class SidebarView: NSView {
         delegate?.sidebarDidCloseWorkspace(idx)
     }
 
+    @objc private func contextToggleRemote(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        if RemoteConnectionManager.shared.isConnected(id) {
+            delegate?.sidebarDidDisconnectRemoteConnection(id)
+        } else {
+            delegate?.sidebarDidSelectRemoteConnection(id)
+        }
+    }
+
+    @objc private func contextSyncRemote(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        delegate?.sidebarDidSyncRemoteConnection(id)
+    }
+
+    @objc private func contextPullRemote(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        delegate?.sidebarDidPullRemoteConnection(id)
+    }
+
+    @objc private func contextEditRemote(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        delegate?.sidebarDidEditRemoteConnection(id)
+    }
+
+    @objc private func contextDeleteRemote(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        delegate?.sidebarDidDeleteRemoteConnection(id)
+    }
+
     private func handle(_ row: SidebarRow, closeHit: Bool) {
         switch row {
         case .workspace(let idx, _, _):
@@ -263,6 +333,15 @@ final class SidebarView: NSView {
             }
         case .locations(_, let path, _), .ejectableVolume(_, let path, _):
             delegate?.sidebarDidOpenFolder(path)
+        case .remoteConnection(let conn, let session):
+            if closeHit {
+                if session.isConnected { delegate?.sidebarDidDisconnectRemoteConnection(conn.id) }
+                else { delegate?.sidebarDidDeleteRemoteConnection(conn.id) }
+            } else {
+                delegate?.sidebarDidSelectRemoteConnection(conn.id)
+            }
+        case .newRemoteConnection:
+            delegate?.sidebarDidRequestRemoteConnection()
         case .trash:
             delegate?.sidebarDidOpenTrash()
         case .finderColorsToggle:
@@ -405,18 +484,30 @@ final class SidebarView: NSView {
         switch row {
         case .section: return ("", "", nil)
         case .workspace(_, let name, _): return (name, "square.grid.2x2", nil)
-        case .newWorkspace: return ("New Workspace", "plus", nil)
-        case .newFolderView: return ("New Folder View", "plus", nil)
+        case .newWorkspace: return ("新建工作区".localized, "plus", nil)
+        case .newFolderView: return ("新建文件夹视图".localized, "plus", nil)
         case .folderView(let node, _): return (node.name, "folder", nil)
-        case .shared: return ("Shared", "person.2", nil)
+        case .shared: return ("共享".localized, "person.2", nil)
         case .favorite(let title, _, _, let symbol, _): return (title, symbol, nil)
         case .locations(let title, _, let symbol): return (title, symbol, nil)
         case .ejectableVolume(let title, _, let symbol): return (title, symbol, nil)
-        case .trash: return ("Trash", "trash", nil)
+        case .trash: return ("废纸篓".localized, "trash", nil)
         case .finderColorsToggle(let on):
-            return ("Allow Finder Colors…", on ? "checkmark.circle.fill" : "tag", nil)
+            return ("允许 Finder 颜色…".localized, on ? "checkmark.circle.fill" : "tag", nil)
         case .finderTag(let name, let color): return (name, "circle.fill", color)
-        case .allTags: return ("All Tags…", "tag", nil)
+        case .allTags: return ("所有标签…".localized, "tag", nil)
+        case .remoteConnection(let conn, let session):
+            switch session.state {
+            case .connected:
+                return (conn.name, conn.protocolKind == .smb ? "network" : "server.rack", Palette.color(0))
+            case .connecting:
+                return (conn.name, "arrow.triangle.2.circlepath", colors.secondary)
+            case .error:
+                return (conn.name, "exclamationmark.triangle", .systemRed)
+            case .disconnected:
+                return (conn.name, "server.rack", colors.secondary)
+            }
+        case .newRemoteConnection: return ("连接服务器…".localized, "plus", nil)
         }
     }
 }

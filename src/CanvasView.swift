@@ -220,6 +220,8 @@ final class CanvasView: NSView, NodeViewDelegate {
     }
     private let cardStage = CardStageView()
     private let connectionOverlay = ConnectionOverlayView()
+    /// 画布上常驻的「待放置」中转卡片（独立于节点树与导线）
+    private let stagingCard = StagingCardView()
     private var cardAnimations: [UUID: CardAnimation] = [:]
     private var animationTimer: Timer?
     private var maximizedNodeID: UUID?
@@ -238,6 +240,10 @@ final class CanvasView: NSView, NodeViewDelegate {
         addSubview(cardStage)
         connectionOverlay.onDraw = { [weak self] in self?.drawConnections() }
         addSubview(connectionOverlay, positioned: .below, relativeTo: cardStage)
+        stagingCard.delegate = self
+        stagingCard.items = workspace.stagingItems
+        stagingCard.collapsed = workspace.stagingCollapsed
+        addSubview(stagingCard)
         setupNodes()
         if workspace.nodes.isEmpty {
             addNode(at: NSHomeDirectory(), parentID: nil)
@@ -282,6 +288,8 @@ final class CanvasView: NSView, NodeViewDelegate {
         minimizedIcons.removeAll()
         workspace = ws
         FinderColors.enabled = ws.allowFinderColors
+        stagingCard.items = ws.stagingItems
+        stagingCard.collapsed = ws.stagingCollapsed
         setupNodes()
         syncNodeRelations()
         relayout()
@@ -680,8 +688,20 @@ final class CanvasView: NSView, NodeViewDelegate {
             mv.alphaValue = 1
         }
         syncSelectionVisuals()
+        syncStagingCardFrame()
         updateConnections()
         needsDisplay = true
+    }
+
+    /// 待放置卡片固定在画布右上角（不随平移缩放移动），可折叠为一条标题栏
+    private func syncStagingCardFrame() {
+        let w = stagingCard.desiredWidth
+        let h = stagingCard.desiredHeight
+        let x = bounds.width >= 560 ? bounds.width - w - 18 : 16
+        let f = NSRect(x: x, y: 16, width: w, height: h)
+        if stagingCard.frame != f { stagingCard.frame = f }
+        stagingCard.colors = colors
+        stagingCard.accent = Palette.color(0)
     }
 
     /// 平移与缩放：只更新逻辑容器 bounds 与最小化图标位置，卡片内部零重排
@@ -796,6 +816,7 @@ final class CanvasView: NSView, NodeViewDelegate {
         }
         syncCardStage()
         updateConnections()
+        syncStagingCardFrame()
         if !dimOverlay.isDescendant(of: self) { return }
         dimOverlay.frame = bounds
         if let mid = maximizedNodeID, let mv = nodeViews[mid], !cardAnimations.keys.contains(mid) {
@@ -1587,6 +1608,7 @@ final class CanvasView: NSView, NodeViewDelegate {
         } || minimizedIcons.values.contains { $0.frame.contains(p) }
         let onOverlay = (!(searchResultsOverlay?.isHidden ?? true) && (searchResultsOverlay?.frame.contains(p) ?? false))
             || (!(shortcutOverlayView?.isHidden ?? true) && (shortcutOverlayView?.frame.contains(p) ?? false))
+            || stagingCard.frame.contains(p)
         if !onCard && !onOverlay {
             if selectionMode || event.modifierFlags.contains(.shift) {
                 selectionStart = p
@@ -1923,8 +1945,16 @@ final class CanvasView: NSView, NodeViewDelegate {
         }
     }
 
+    func nodeView(_ view: NodeView, didStageURLs urls: [URL]) {
+        addStagingItems(urls)
+    }
+
     func nodeView(_ view: NodeView, didDropFiles urls: [URL], into dest: URL,
-                  from sourceNodeID: UUID?, copy: Bool) {
+                  from sourceNodeID: UUID?, stagedIDs: [UUID], copy: Bool) {
+        if !stagedIDs.isEmpty {
+            placeStaging(ids: stagedIDs, into: dest)
+            return
+        }
         let perform: ([URL]) -> Void = { [weak self] items in
             guard let self = self else { return }
             // 目录被移动时同步改写已打开卡片及其子卡片的路径，避免卡片指向失效位置
@@ -2070,6 +2100,196 @@ final class CanvasView: NSView, NodeViewDelegate {
         relayout()
         delegate?.canvasViewDidChange(self)
         onDirty?()
+    }
+}
+
+// MARK: - 待放置中转
+
+extension CanvasView: StagingCardDelegate {
+    func stagingCardDidChange(_ view: StagingCardView) {
+        workspace.stagingItems = view.items
+        workspace.stagingCollapsed = view.collapsed
+        syncStagingCardFrame()
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+    }
+
+    func stagingCardDidDropURLs(_ view: StagingCardView, urls: [URL]) {
+        addStagingItems(urls)
+    }
+
+    func stagingCard(_ view: StagingCardView, populatePlaceAllMenu menu: NSMenu) {
+        populatePlacementMenu(menu, ids: workspace.stagingItems.map(\.id))
+    }
+
+    func stagingCard(_ view: StagingCardView, chooseTargetForIDs ids: [UUID]) {
+        choosePlacementTarget(ids: ids)
+    }
+
+    /// 登记待放置项：只记源路径，不创建中转目录、不改动磁盘
+    func addStagingItems(_ urls: [URL]) {
+        var added = 0
+        var skippedCache = false
+        for url in urls {
+            guard FileManager.default.fileExists(atPath: url.path) else { continue }
+            if ArchiveBrowser.archiveURL(forCachedPath: url.path) != nil {
+                skippedCache = true
+                continue
+            }
+            let path = url.path
+            guard !workspace.stagingItems.contains(where: { $0.sourcePath == path }) else { continue }
+            workspace.stagingItems.append(StagingItem(sourcePath: path))
+            added += 1
+        }
+        guard added > 0 else {
+            if skippedCache {
+                let alert = NSAlert()
+                alert.messageText = "无法加入待放置".localized
+                alert.informativeText = "压缩包内容位于只读缓存中，请先将文件解压到磁盘。".localized
+                alert.addButton(withTitle: "确定".localized)
+                alert.runModal()
+            }
+            return
+        }
+        stagingCard.items = workspace.stagingItems
+        stagingCard.collapsed = false
+        workspace.stagingCollapsed = false
+        syncStagingCardFrame()
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+    }
+
+    /// 填充放置目标菜单：列出已打开的目录卡片与「选择其他文件夹…」
+    private func populatePlacementMenu(_ menu: NSMenu, ids: [UUID]) {
+        menu.title = "选择放置目标".localized
+        for node in workspace.nodes where !node.isSearchCard && node.archivePath == nil {
+            let item = NSMenuItem(title: node.name, action: #selector(placeStagedIntoCard(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = (ids, node.url)
+            menu.addItem(item)
+        }
+        if !menu.items.isEmpty { menu.addItem(NSMenuItem.separator()) }
+        let other = NSMenuItem(title: "选择其他文件夹…".localized,
+                               action: #selector(chooseFolderForStaged(_:)), keyEquivalent: "")
+        other.target = self
+        other.representedObject = ids
+        menu.addItem(other)
+    }
+
+    private func choosePlacementTarget(ids: [UUID]) {
+        let menu = NSMenu(title: "选择放置目标".localized)
+        populatePlacementMenu(menu, ids: ids)
+        guard let event = NSApp.currentEvent else { return }
+        NSMenu.popUpContextMenu(menu, with: event, for: stagingCard)
+    }
+
+    @objc private func placeStagedIntoCard(_ sender: NSMenuItem) {
+        guard let payload = sender.representedObject as? ([UUID], URL) else { return }
+        placeStaging(ids: payload.0, into: payload.1)
+    }
+
+    @objc private func chooseFolderForStaged(_ sender: NSMenuItem) {
+        guard let ids = sender.representedObject as? [UUID] else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "放置到这里".localized
+        panel.title = "选择放置目标".localized
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        placeStaging(ids: ids, into: dest)
+    }
+
+    /// 将选中的待放置项移动到目标目录（整批只压入一条撤销记录）
+    private func placeStaging(ids: [UUID], into dest: URL) {
+        let chosen = workspace.stagingItems.filter { ids.contains($0.id) }
+        guard !chosen.isEmpty else { return }
+        let valid = chosen.filter { item in
+            guard item.exists else { return false }
+            let prefix = item.sourcePath.hasSuffix("/") ? item.sourcePath : item.sourcePath + "/"
+            return !(dest.path == item.sourcePath || dest.path.hasPrefix(prefix))
+        }
+        guard !valid.isEmpty else {
+            let alert = NSAlert()
+            alert.messageText = "没有可放置的项目".localized
+            alert.informativeText = "待放置项的源位置已失效，或目标位于源目录内部。".localized
+            alert.addButton(withTitle: "确定".localized)
+            alert.runModal()
+            return
+        }
+        let conflicts = valid.filter {
+            Store.shared.uniqueDestination(for: $0.url, in: dest).lastPathComponent != $0.name
+        }
+        let commit = { [weak self] in
+            guard let self else { return }
+            // 撤销/重做回调在用户触发时才执行，届时下面的变量已按实际成功项更新
+            var placedItems = valid
+            var placedIDs = Set(valid.map(\.id))
+            let result = Store.shared.moveBatch(
+                urls: valid.map(\.url), into: dest,
+                onUndo: { [weak self] in
+                    guard let self else { return }
+                    for item in placedItems where !self.workspace.stagingItems.contains(where: { $0.id == item.id }) {
+                        self.workspace.stagingItems.append(item)
+                    }
+                    self.stagingCard.items = self.workspace.stagingItems
+                    self.stagingCard.collapsed = false
+                    self.workspace.stagingCollapsed = false
+                    self.syncStagingCardFrame()
+                    self.delegate?.canvasViewDidChange(self)
+                    self.onDirty?()
+                },
+                onRedo: { [weak self] in
+                    guard let self else { return }
+                    self.workspace.stagingItems.removeAll { placedIDs.contains($0.id) }
+                    self.stagingCard.items = self.workspace.stagingItems
+                    self.syncStagingCardFrame()
+                    self.delegate?.canvasViewDidChange(self)
+                    self.onDirty?()
+                })
+            let failedPaths = Set(result.failures.map { $0.0.path })
+            placedItems = valid.filter { !failedPaths.contains($0.sourcePath) }
+            placedIDs = Set(placedItems.map(\.id))
+            guard !placedItems.isEmpty else {
+                self.showStagingFailure(result.failures, dest: dest)
+                return
+            }
+            self.workspace.stagingItems.removeAll { placedIDs.contains($0.id) }
+            self.stagingCard.items = self.workspace.stagingItems
+            if !result.relocations.isEmpty {
+                self.applyPathRelocations(result.relocations)
+            } else {
+                self.refreshAll()
+                self.relayout()
+                self.delegate?.canvasViewDidChange(self)
+                self.onDirty?()
+            }
+            self.showStagingFailure(result.failures, dest: dest)
+        }
+        if !conflicts.isEmpty {
+            let alert = NSAlert()
+            alert.messageText = "目标文件夹已有同名项目".localized
+            alert.informativeText = L10n.fmt("%@ 个项目将自动改名后放入“%@”。", String(conflicts.count), String(dest.lastPathComponent))
+            alert.addButton(withTitle: "取消".localized)
+            alert.addButton(withTitle: "仍然放置".localized)
+            // 延迟到下一事件循环弹出，避免与拖拽会话冲突
+            DispatchQueue.main.async {
+                guard alert.runModal() == .alertSecondButtonReturn else { return }
+                commit()
+            }
+        } else {
+            commit()
+        }
+    }
+
+    private func showStagingFailure(_ failures: [(URL, Error)], dest: URL) {
+        guard !failures.isEmpty else { return }
+        let alert = NSAlert()
+        alert.messageText = "部分项目未能放置".localized
+        alert.informativeText = L10n.fmt("%@ 个项目未能移动到“%@”，已保留在待放置列表中。",
+                                         String(failures.count), String(dest.lastPathComponent))
+        alert.addButton(withTitle: "确定".localized)
+        alert.runModal()
     }
 }
 
