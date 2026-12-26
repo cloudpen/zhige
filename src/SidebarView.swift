@@ -15,6 +15,7 @@ protocol SidebarDelegate: AnyObject {
     func sidebarDidOpenTrash()
     func sidebarDidRequestItemSettings()
     func sidebarDidEjectVolume(_ path: String)
+    func sidebarDidHideRecoveryVolume()
     func sidebarDidDeleteFavorite(_ path: String)
     func sidebarDidRequestRemoteConnection()
     func sidebarDidSelectRemoteConnection(_ id: UUID)
@@ -60,7 +61,7 @@ enum SidebarRow {
         case .workspace(let idx, _, _): return idx >= 0 ? .close : .none
         case .folderView: return .close
         case .favorite(_, _, _, _, true): return .close
-        case .ejectableVolume: return .eject
+        case .ejectableVolume(_, let path, _): return path == "/Volumes/Recovery" ? .none : .eject
         case .remoteConnection(_, let session): return session.isConnected ? .eject : .close
         default: return .none
         }
@@ -174,8 +175,10 @@ final class SidebarView: NSView {
         let row = rows[idx]
         let r = rowRect(idx)
         if p.x > r.maxX - 26 {
-            if case .ejectableVolume(_, let path, _) = row {
-                delegate?.sidebarDidEjectVolume(path)
+            if row.trailingAction == .eject {
+                if case .ejectableVolume(_, let path, _) = row {
+                    delegate?.sidebarDidEjectVolume(path)
+                }
                 return
             }
             if row.trailingAction != .none {
@@ -254,7 +257,21 @@ final class SidebarView: NSView {
             menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
             return
         }
+        if idx >= 0, idx < rows.count,
+           case .ejectableVolume(_, let path, _) = rows[idx], path == "/Volumes/Recovery" {
+            let menu = NSMenu()
+            let hide = NSMenuItem(title: "隐藏恢复卷".localized,
+                                  action: #selector(contextHideRecovery(_:)), keyEquivalent: "")
+            hide.target = self
+            menu.addItem(hide)
+            menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+            return
+        }
         delegate?.sidebarDidRequestItemSettings()
+    }
+
+    @objc private func contextHideRecovery(_ sender: NSMenuItem) {
+        delegate?.sidebarDidHideRecoveryVolume()
     }
 
     @objc private func contextRevealFavorite(_ sender: NSMenuItem) {

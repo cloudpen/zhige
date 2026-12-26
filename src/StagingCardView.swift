@@ -17,6 +17,14 @@ private func stagingIsDark(_ colors: ThemeColors) -> Bool {
     return (r * 0.299 + g * 0.587 + b * 0.114) < 0.45
 }
 
+/// 两个胶囊共用的柔和灰色边框：浅色主题用淡灰，深色主题用淡白，避免深描边刺眼
+func capsuleBorderColor(for colors: ThemeColors, strong: Bool = false) -> NSColor {
+    if stagingIsDark(colors) {
+        return NSColor.white.withAlphaComponent(strong ? 0.24 : 0.14)
+    }
+    return NSColor(white: 0, alpha: strong ? 0.18 : 0.12)
+}
+
 /// 自绘淡底圆角按钮：先铺底色再交回 NSButton 绘制文字或图标，避免 layer 背景遮挡内容
 private final class StagingPillButton: NSButton {
     var fillColor: NSColor = .clear {
@@ -47,6 +55,9 @@ protocol StagingCardDelegate: AnyObject {
 final class StagingCardView: NSView,
                             NSDraggingSource, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
     weak var delegate: StagingCardDelegate?
+    var onDragActiveChanged: ((Bool) -> Void)? {
+        didSet { tableView.onDragActiveChanged = onDragActiveChanged }
+    }
 
     static let cardWidth: CGFloat = 328
     static let capsuleWidth: CGFloat = 124
@@ -238,6 +249,17 @@ final class StagingCardView: NSView,
         needsLayout = true
     }
 
+    /// 拖拽进行中：空态自动展开为投放引导区；拖拽结束后恢复胶囊形态
+    func setDragActive(_ active: Bool) {
+        if active && items.isEmpty && !emptyExpanded {
+            emptyExpanded = true
+        } else if !active {
+            emptyExpanded = false
+            dropHighlight = false
+            needsDisplay = true
+        }
+    }
+
     /// 标题栏空白处点击可折叠 / 展开；空态胶囊点击展开投放引导区
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
@@ -270,12 +292,12 @@ final class StagingCardView: NSView,
         NSGraphicsContext.restoreGraphicsState()
 
         let dark = stagingIsDark(colors)
-        (dropHighlight ? accent.withAlphaComponent(0.75) : colors.separator.withAlphaComponent(dark ? 0.28 : 0.45)).setStroke()
+        (dropHighlight ? accent.withAlphaComponent(0.75) : capsuleBorderColor(for: colors)).setStroke()
         outline.lineWidth = dropHighlight ? 1.5 : 1
         outline.stroke()
 
         if !isCapsule && !collapsed {
-            colors.separator.withAlphaComponent(dark ? 0.28 : 0.42).setFill()
+            capsuleBorderColor(for: colors, strong: true).setFill()
             NSRect(x: 0, y: Self.headerHeight - 1, width: bounds.width, height: 1).fill()
         }
 
@@ -318,7 +340,7 @@ final class StagingCardView: NSView,
             let zone = NSRect(x: 10, y: Self.headerHeight + 8,
                               width: bounds.width - 20, height: emptyBodyHeight - 16)
             let dashed = NSBezierPath(roundedRect: zone, xRadius: 8, yRadius: 8)
-            colors.separator.withAlphaComponent(dark ? 0.32 : 0.65).setStroke()
+            capsuleBorderColor(for: colors, strong: true).setStroke()
             dashed.lineWidth = 1
             let dash: [CGFloat] = [4, 3]
             dashed.setLineDash(dash, count: 2, phase: 0)
@@ -510,6 +532,7 @@ final class StagingCardView: NSView,
 
 private final class StagingTableView: NSTableView {
     weak var owner: StagingCardView?
+    var onDragActiveChanged: ((Bool) -> Void)?
     private var dragStart: NSPoint?
     private var originRow = -1
     private var initialSelection = IndexSet()
@@ -542,6 +565,7 @@ private final class StagingTableView: NSTableView {
         }
         guard !items.isEmpty else { return }
         owner.draggingIDs = rows.compactMap { $0 < owner.items.count ? owner.items[$0].id : nil }
+        onDragActiveChanged?(true)
         beginDraggingSession(with: items, event: event, source: self)
     }
 
@@ -551,6 +575,11 @@ private final class StagingTableView: NSTableView {
         initialSelection = []
         started = false
         super.mouseUp(with: event)
+    }
+
+    override func draggingSession(_ session: NSDraggingSession,
+                                  endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        onDragActiveChanged?(false)
     }
 
     override func draggingSession(_ session: NSDraggingSession,
@@ -640,7 +669,7 @@ private final class StagingRowView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        colors.separator.withAlphaComponent(0.14).setFill()
+        (stagingIsDark(colors) ? NSColor.white.withAlphaComponent(0.07) : NSColor(white: 0, alpha: 0.06)).setFill()
         NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
     }
 }

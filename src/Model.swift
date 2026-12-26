@@ -408,7 +408,7 @@ struct SidebarItems: Codable {
         "favDownloads": true, "favPictures": true, "favMovies": true,
         "favMusic": true, "favApplications": true, "customFavorites": true,
         "locICloud": true, "locHome": true, "locDisks": true, "locTrash": true,
-        "remoteServers": true
+        "locRecovery": true, "remoteServers": true
     ]
 
     var flags: [String: Bool] = [:]
@@ -451,10 +451,24 @@ struct WorkspaceCollection: Codable {
     var snapshots: [CanvasSnapshot] = []
     /// 已保存的 SMB / SSH 远程连接（密码不写入此文件，存于钥匙串）
     var remoteConnections: [RemoteConnection] = []
+    /// 右键「新建」中的文件类型模板
+    var newFileTemplates: [NewFileTemplate] = NewFileTemplate.defaults
+    /// 全局默认命名规则（模板未单独指定时使用）
+    var newFileNameRule: String = "$name $date(yyyyMMdd)"
+    /// 新建文件夹命名规则
+    var newFolderNameRule: String = "未命名文件夹"
+    /// 右键菜单中显示文件类型图标
+    var newFileMenuShowsIcons: Bool = true
+    /// 右键「新建」中平铺展开文件类型（否则使用「新建文件」子菜单）
+    var newFileMenuExpanded: Bool = false
+    /// 是否显示以点开头的隐藏文件与文件夹（工具栏按钮控制，应用级偏好）
+    var showsHiddenFiles: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case workspaces, activeIndex, fontSize, sidebarVisible, sidebarItems, logFileOperations
         case autoCardHeight, snapshots, remoteConnections
+        case newFileTemplates, newFileNameRule, newFolderNameRule, newFileMenuShowsIcons, newFileMenuExpanded
+        case showsHiddenFiles
     }
 
     init() {}
@@ -479,6 +493,12 @@ struct WorkspaceCollection: Codable {
         autoCardHeight = try c.decodeIfPresent(Bool.self, forKey: .autoCardHeight) ?? true
         snapshots = try c.decodeIfPresent([CanvasSnapshot].self, forKey: .snapshots) ?? []
         remoteConnections = try c.decodeIfPresent([RemoteConnection].self, forKey: .remoteConnections) ?? []
+        newFileTemplates = try c.decodeIfPresent([NewFileTemplate].self, forKey: .newFileTemplates) ?? NewFileTemplate.defaults
+        newFileNameRule = try c.decodeIfPresent(String.self, forKey: .newFileNameRule) ?? "$name $date(yyyyMMdd)"
+        newFolderNameRule = try c.decodeIfPresent(String.self, forKey: .newFolderNameRule) ?? "未命名文件夹"
+        newFileMenuShowsIcons = try c.decodeIfPresent(Bool.self, forKey: .newFileMenuShowsIcons) ?? true
+        newFileMenuExpanded = try c.decodeIfPresent(Bool.self, forKey: .newFileMenuExpanded) ?? false
+        showsHiddenFiles = try c.decodeIfPresent(Bool.self, forKey: .showsHiddenFiles) ?? false
     }
 }
 

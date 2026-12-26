@@ -6,6 +6,16 @@ final class Store {
     private let supportDir: URL
     private let collectionFile: URL
     private let legacyFile: URL
+    private(set) var currentCollection: WorkspaceCollection?
+
+    /// 右键「新建」菜单读取的当前模板配置
+    var newFileTemplates: [NewFileTemplate] { currentCollection?.newFileTemplates ?? NewFileTemplate.defaults }
+    var newFileNameRule: String { currentCollection?.newFileNameRule ?? "$name $date(yyyyMMdd)" }
+    var newFolderNameRule: String { currentCollection?.newFolderNameRule ?? "未命名文件夹" }
+    var newFileMenuShowsIcons: Bool { currentCollection?.newFileMenuShowsIcons ?? true }
+    var newFileMenuExpanded: Bool { currentCollection?.newFileMenuExpanded ?? false }
+    /// 卡片列表与搜索是否包含隐藏文件；由工具栏按钮切换并同步自 workspaces.json
+    var showsHiddenFiles: Bool = false
 
     private init() {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -21,17 +31,23 @@ final class Store {
         if let data = try? Data(contentsOf: collectionFile),
            let col = try? JSONDecoder().decode(WorkspaceCollection.self, from: data),
            !col.workspaces.isEmpty {
+            currentCollection = col
             return col
         }
         // 迁移旧版单工作区文件
         if let data = try? Data(contentsOf: legacyFile),
            let ws = try? JSONDecoder().decode(Workspace.self, from: data) {
-            return WorkspaceCollection(workspaces: [ws], activeIndex: 0)
+            let col = WorkspaceCollection(workspaces: [ws], activeIndex: 0)
+            currentCollection = col
+            return col
         }
-        return WorkspaceCollection(workspaces: [defaultWorkspace()], activeIndex: 0)
+        let col = WorkspaceCollection(workspaces: [defaultWorkspace()], activeIndex: 0)
+        currentCollection = col
+        return col
     }
 
     func saveCollection(_ collection: WorkspaceCollection) {
+        currentCollection = collection
         guard let data = try? JSONEncoder().encode(collection) else { return }
         try? data.write(to: collectionFile, options: .atomic)
     }
@@ -46,10 +62,11 @@ final class Store {
 
     func entries(in path: String, sortField: SortField = .date, ascending: Bool = false) -> [FileEntry] {
         let url = URL(fileURLWithPath: path)
+        let options: FileManager.DirectoryEnumerationOptions = showsHiddenFiles ? [] : [.skipsHiddenFiles]
         guard let urls = try? FileManager.default.contentsOfDirectory(
             at: url,
             includingPropertiesForKeys: [.localizedNameKey],
-            options: [.skipsHiddenFiles]
+            options: options
         ) else { return [] }
         var list = urls.map { FileEntry(url: $0) }
         list.sort { a, b in
@@ -231,12 +248,20 @@ final class Store {
         return failures
     }
 
-    func createFolder(in directory: URL, named name: String = "未命名文件夹".localized) -> URL? {
+    func createFolder(in directory: URL, named name: String? = nil) -> URL? {
         let fm = FileManager.default
-        var candidate = directory.appendingPathComponent(name)
+        let folderName: String
+        if let name {
+            folderName = name
+        } else {
+            let rule = newFolderNameRule.isEmpty ? "未命名文件夹".localized : newFolderNameRule
+            folderName = NewFileNameResolver.makeUniqueFileName(
+                rule: rule, templateName: "未命名文件夹".localized, ext: "", directory: directory)
+        }
+        var candidate = directory.appendingPathComponent(folderName)
         var i = 2
         while fm.fileExists(atPath: candidate.path) {
-            candidate = directory.appendingPathComponent("\(name) \(i)")
+            candidate = directory.appendingPathComponent("\(folderName) \(i)")
             i += 1
         }
         do {
@@ -246,6 +271,28 @@ final class Store {
             return candidate
         } catch {
             OperationLog.shared.record(.createFolder, sources: [candidate], destination: candidate, succeeded: false)
+            return nil
+        }
+    }
+
+    /// 按模板与命名规则新建文件，写入模板内容并纳入撤销与操作记录
+    @discardableResult
+    func createFile(in directory: URL, template: NewFileTemplate) -> URL? {
+        let ext = template.ext.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        let rule = template.nameRule.isEmpty ? newFileNameRule : template.nameRule
+        let fileName = NewFileNameResolver.makeUniqueFileName(
+            rule: rule, templateName: template.displayName, ext: ext, directory: directory)
+        let dest = directory.appendingPathComponent(fileName)
+        let context = NewFileNameResolver.Context(
+            templateName: template.displayName, ext: ext, directory: directory, rule: rule, sequence: nil)
+        let data = template.contentData(context: context)
+        do {
+            try data.write(to: dest)
+            OperationLog.shared.record(.createFile, sources: [dest], destination: dest)
+            pushRemovalUndo(label: L10n.fmt("新建文件“%@”", fileName), created: dest)
+            return dest
+        } catch {
+            OperationLog.shared.record(.createFile, sources: [dest], destination: dest, succeeded: false)
             return nil
         }
     }

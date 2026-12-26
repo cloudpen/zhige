@@ -421,6 +421,8 @@ final class FileListTableView: NSTableView {
     var validateDropHandler: ((NSDraggingInfo, Int) -> NSDragOperation)?
     var acceptDropHandler: ((NSDraggingInfo, Int) -> Bool)?
     private(set) var contextRow: Int = -1
+    var hidesBlankAreaMenu = false
+    var onDragActiveChanged: ((Bool) -> Void)?
     private var dragStartWindow: NSPoint?
     private var dragOriginRow: Int = -1
     private var dragInitialSelection: IndexSet = []
@@ -445,6 +447,7 @@ final class FileListTableView: NSTableView {
         let provider = dataSource as? FileListView
         let items = rows.compactMap { provider?.draggingItem(forRow: $0) }
         guard !items.isEmpty else { return }
+        onDragActiveChanged?(true)
         beginDraggingSession(with: items, event: event, source: self)
     }
 
@@ -466,6 +469,7 @@ final class FileListTableView: NSTableView {
         customDragStarted = false
         dragHoverHandler?(false)
         onDragEnd?()
+        onDragActiveChanged?(false)
     }
 
     override var acceptsFirstResponder: Bool { true }
@@ -473,8 +477,13 @@ final class FileListTableView: NSTableView {
     override func rightMouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         contextRow = row(at: p)
-        if contextRow >= 0 && !selectedRowIndexes.contains(contextRow) {
-            selectRowIndexes(IndexSet(integer: contextRow), byExtendingSelection: false)
+        if contextRow >= 0 {
+            if !selectedRowIndexes.contains(contextRow) {
+                selectRowIndexes(IndexSet(integer: contextRow), byExtendingSelection: false)
+            }
+        } else {
+            // 空白处右键：取消既有选中，避免沿用上次选中的文件菜单
+            deselectAll(nil)
         }
         super.rightMouseDown(with: event)
     }
@@ -501,7 +510,10 @@ final class FileListTableView: NSTableView {
         super.keyDown(with: event)
     }
 
-    override func menu(for event: NSEvent) -> NSMenu? { menu }
+    override func menu(for event: NSEvent) -> NSMenu? {
+        if hidesBlankAreaMenu && contextRow < 0 { return nil }
+        return menu
+    }
 
     private func dropRow(for info: NSDraggingInfo) -> Int {
         let p = convert(info.draggingLocation, from: nil)
@@ -587,6 +599,9 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     /// 拖拽悬停时实时回调落点预览（urls、目标目录、是否复制、风险、是否来自待放置）
     var onDropPreview: (([URL], URL, Bool, DropRisk, Bool) -> Void)?
     var onDropPreviewEnd: (() -> Void)?
+    var onDragActiveChanged: ((Bool) -> Void)? {
+        didSet { tableView.onDragActiveChanged = onDragActiveChanged }
+    }
     /// 已打开子卡片的目录路径 → 分支色（用于行高亮与导线取色一致）
     var openBranchColors: [String: NSColor] = [:] {
         didSet { tableView.reloadData() }
@@ -735,6 +750,7 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         let menu = NSMenu()
         menu.delegate = self
         tableView.menu = menu
+        tableView.hidesBlankAreaMenu = isExternalMode
         scrollView.documentView = tableView
         NotificationCenter.default.addObserver(self, selector: #selector(listDidScroll),
                                                name: NSView.boundsDidChangeNotification,
@@ -1179,78 +1195,162 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        let urls = targetURLs()
+        let hasContextRow = tableView.contextRow >= 0 && tableView.contextRow < entries.count
+        let urls = hasContextRow ? targetURLs() : []
         let hasTarget = !urls.isEmpty
         let archives = urls.filter { ArchiveBrowser.isArchive($0) }
+        let isReadOnly = isExternalMode || rejectsDrops
 
-        func add(_ title: String, _ action: Selector, keyEquivalent: String = "", enabled: Bool = true) {
+        // 动态拼装：只呈现对当前右键对象真正可用的操作，不出现灰掉的无效项
+        var items: [NSMenuItem] = []
+        func add(_ title: String, _ action: Selector, keyEquivalent: String = "") {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: keyEquivalent)
             item.target = self
-            item.isEnabled = enabled
-            menu.addItem(item)
+            items.append(item)
         }
+        func addSubmenu(_ title: String, _ submenu: NSMenu) {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.submenu = submenu
+            items.append(item)
+        }
+        func sep() { items.append(NSMenuItem.separator()) }
 
-        add("打开".localized, #selector(openSelected), enabled: hasTarget)
+        if hasTarget {
+            // 具体文件 / 文件夹：仅针对所选条目的操作
+            add("打开".localized, #selector(openSelected))
+            addSubmenu("打开方式".localized, openWithMenu(for: urls))
+            add("在 Finder 中显示".localized, #selector(revealSelected))
+            if urls.count == 1, let first = urls.first, !ArchiveBrowser.isApplicationBundle(first) {
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: first.path, isDirectory: &isDir), isDir.boolValue {
+                    add("在 Finder 中打开此文件夹".localized, #selector(openFolderInFinder))
+                }
+            }
+            add("快速查看".localized, #selector(quickLookSelected))
+            sep()
+            add("复制".localized, #selector(copySelected), keyEquivalent: "c")
+            add(urls.count > 1 ? L10n.fmt("打包并分享 %@ 项…", String(urls.count)) : "分享…".localized,
+                #selector(shareSelected))
+            if !isReadOnly {
+                sep()
+                add("加入待放置".localized, #selector(stageSelected))
 
-        let openWith = NSMenuItem(title: "打开方式".localized, action: nil, keyEquivalent: "")
-        openWith.isEnabled = hasTarget
-        if hasTarget { openWith.submenu = openWithMenu(for: urls) }
-        menu.addItem(openWith)
-
-        add("在 Finder 中显示".localized, #selector(revealSelected), enabled: hasTarget)
-        if urls.count == 1, let first = urls.first, !ArchiveBrowser.isApplicationBundle(first) {
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: first.path, isDirectory: &isDir), isDir.boolValue {
-                add("在 Finder 中打开此文件夹".localized, #selector(openFolderInFinder), enabled: true)
+                let markMenu = NSMenu(title: "标记".localized)
+                let currentMarks = Set(urls.map { fileMarks[$0.path] ?? "" })
+                func addMark(_ title: String, _ value: String?) {
+                    let item = NSMenuItem(title: title, action: #selector(markSelected(_:)), keyEquivalent: "")
+                    item.target = self
+                    item.representedObject = value ?? ""
+                    if currentMarks == [value ?? ""] { item.state = .on }
+                    markMenu.addItem(item)
+                }
+                addMark("标记为待处理".localized, "todo")
+                addMark("标记为已处理".localized, "done")
+                markMenu.addItem(NSMenuItem.separator())
+                addMark("清除标记".localized, nil)
+                addSubmenu("标记".localized, markMenu)
+                sep()
+                add(urls.count > 1 ? L10n.fmt("压缩 %@ 项", String(urls.count)) : "压缩".localized,
+                    #selector(compressSelected))
+                if !archives.isEmpty {
+                    add("在卡片中展开".localized, #selector(browseArchivesInCard))
+                    add("解压缩到此处".localized, #selector(extractSelected))
+                }
+                if urls.count == 1 {
+                    add("重命名".localized, #selector(renameSelected), keyEquivalent: "\r")
+                } else {
+                    add("批量重命名…".localized, #selector(batchRenameSelected))
+                }
+                add("移到废纸篓".localized, #selector(trashSelected))
+            }
+            sep()
+            if urls.count == 1 {
+                add("拷贝路径".localized, #selector(copyPath))
+            }
+        } else {
+            // 空白区域：仅针对当前目录的操作
+            if !isReadOnly {
+                addSubmenu("新建".localized, buildNewMenu())
+                if !clipboardFileURLs().isEmpty {
+                    add("粘贴".localized, #selector(pasteHere), keyEquivalent: "v")
+                }
+                sep()
+            }
+            if !isExternalMode {
+                add("在 Finder 中显示".localized, #selector(revealDirectory))
+                add("在此处打开终端".localized, #selector(openTerminalHere))
+                add("拷贝路径".localized, #selector(copyDirectoryPath))
             }
         }
-        add("快速查看".localized, #selector(quickLookSelected), enabled: hasTarget)
-        menu.addItem(NSMenuItem.separator())
-        add("复制".localized, #selector(copySelected), keyEquivalent: "c", enabled: hasTarget)
 
-        if isExternalMode {
-            // 搜索结果卡片只读，可复制结果项但不提供粘贴等改写操作
-            add("拷贝路径".localized, #selector(copyPath), enabled: urls.count == 1)
-            return
+        // 清理首尾及连续分隔线
+        var cleaned: [NSMenuItem] = []
+        for item in items {
+            if item.isSeparatorItem {
+                guard let last = cleaned.last, !last.isSeparatorItem else { continue }
+            }
+            cleaned.append(item)
         }
+        while cleaned.last?.isSeparatorItem == true { cleaned.removeLast() }
+        for item in cleaned { menu.addItem(item) }
+    }
 
-        add("粘贴".localized, #selector(pasteHere), keyEquivalent: "v", enabled: !clipboardFileURLs().isEmpty)
-        add("加入待放置".localized, #selector(stageSelected), enabled: hasTarget)
+    /// 右键「新建」子菜单：新建文件夹 + 可自定义的文件类型模板
+    private func buildNewMenu() -> NSMenu {
+        let menu = NSMenu(title: "新建".localized)
+        let folder = NSMenuItem(title: "新建文件夹".localized, action: #selector(newFolderHere), keyEquivalent: "")
+        folder.target = self
+        menu.addItem(folder)
 
-        let markMenu = NSMenu(title: "标记".localized)
-        let currentMarks = Set(urls.map { fileMarks[$0.path] ?? "" })
-        func addMark(_ title: String, _ value: String?) {
-            let item = NSMenuItem(title: title, action: #selector(markSelected(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = value ?? ""
-            item.isEnabled = hasTarget
-            if hasTarget, currentMarks == [value ?? ""] { item.state = .on }
-            markMenu.addItem(item)
+        let templates = Store.shared.newFileTemplates.filter { $0.enabled }
+        if !templates.isEmpty {
+            menu.addItem(NSMenuItem.separator())
+            if Store.shared.newFileMenuExpanded {
+                for t in templates { menu.addItem(templateMenuItem(t)) }
+            } else {
+                let sub = NSMenu(title: "新建文件".localized)
+                for t in templates { sub.addItem(templateMenuItem(t)) }
+                let item = NSMenuItem(title: "新建文件".localized, action: nil, keyEquivalent: "")
+                item.submenu = sub
+                menu.addItem(item)
+            }
         }
-        addMark("标记为待处理".localized, "todo")
-        addMark("标记为已处理".localized, "done")
-        markMenu.addItem(NSMenuItem.separator())
-        addMark("清除标记".localized, nil)
-        let markItem = NSMenuItem(title: "标记".localized, action: nil, keyEquivalent: "")
-        markItem.submenu = markMenu
-        markItem.isEnabled = hasTarget
-        menu.addItem(markItem)
         menu.addItem(NSMenuItem.separator())
+        let customize = NSMenuItem(title: "自定义新建文件…".localized,
+                                   action: #selector(openNewFileSettings), keyEquivalent: "")
+        customize.target = self
+        menu.addItem(customize)
+        return menu
+    }
 
-        add("新建文件夹".localized, #selector(newFolderHere))
-        add(urls.count > 1 ? L10n.fmt("压缩 %@ 项", String(urls.count)) : "压缩".localized,
-            #selector(compressSelected), enabled: hasTarget)
-        add(urls.count > 1 ? L10n.fmt("打包并分享 %@ 项…", String(urls.count)) : "分享…".localized,
-            #selector(shareSelected), enabled: hasTarget)
-        add("在卡片中展开".localized, #selector(browseArchivesInCard), enabled: !archives.isEmpty)
-        add("解压缩到此处".localized, #selector(extractSelected), enabled: !archives.isEmpty)
-        add("重命名".localized, #selector(renameSelected), keyEquivalent: "\r", enabled: urls.count == 1)
-        add("批量重命名…".localized, #selector(batchRenameSelected), enabled: urls.count > 1)
-        add("移到废纸篓".localized, #selector(trashSelected), enabled: hasTarget)
-        menu.addItem(NSMenuItem.separator())
+    private func templateMenuItem(_ template: NewFileTemplate) -> NSMenuItem {
+        let title = template.ext.isEmpty
+            ? template.displayName
+            : "\(template.displayName)（.\(template.ext)）"
+        let item = NSMenuItem(title: title, action: #selector(createFileFromTemplate(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = template.id.uuidString
+        if Store.shared.newFileMenuShowsIcons, !template.ext.isEmpty {
+            item.image = NewFileTemplate.icon(forExtension: template.ext)
+        }
+        return item
+    }
 
-        add("在此处打开终端".localized, #selector(openTerminalHere))
-        add("拷贝路径".localized, #selector(copyPath), enabled: urls.count == 1)
+    @objc private func createFileFromTemplate(_ sender: NSMenuItem) {
+        guard !isExternalMode, !rejectsDrops,
+              let idString = sender.representedObject as? String,
+              let id = UUID(uuidString: idString),
+              let template = Store.shared.newFileTemplates.first(where: { $0.id == id }),
+              let created = Store.shared.createFile(in: directoryURL, template: template) else { return }
+        reload()
+        if let idx = entries.firstIndex(where: { $0.url.path == created.path }) {
+            _ = selectAndScroll(to: created)
+            startInlineRename(row: idx)
+        }
+    }
+
+    @objc private func openNewFileSettings() {
+        SettingsWindowController.shared.show(tab: .newFile)
     }
 
     private func targetURLs() -> [URL] {
@@ -1489,6 +1589,15 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         guard let url = targetURLs().first else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(url.path, forType: .string)
+    }
+
+    @objc private func copyDirectoryPath() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(directoryURL.path, forType: .string)
+    }
+
+    @objc private func revealDirectory() {
+        NSWorkspace.shared.activateFileViewerSelecting([directoryURL])
     }
 
     // MARK: - 复制 / 粘贴文件项

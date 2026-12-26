@@ -28,9 +28,14 @@ protocol SettingsHost: AnyObject {
     func settingsDeleteSnapshot(_ id: UUID)
     func settingsShowOperationLog()
     func settingsCheckForUpdates()
+    func settingsSetNewFileNameRule(_ rule: String)
+    func settingsSetNewFolderNameRule(_ rule: String)
+    func settingsSetNewFileMenuShowsIcons(_ on: Bool)
+    func settingsSetNewFileMenuExpanded(_ on: Bool)
+    func settingsSetNewFileTemplates(_ templates: [NewFileTemplate])
 }
 
-/// 「设置」：通用 / 外观 / 侧栏 / 画布与快照 四个选项卡
+/// 「设置」：通用 / 外观 / 侧栏 / 画布与快照 / 新建文件 五个选项卡
 final class SettingsWindowController: NSWindowController {
     static let shared = SettingsWindowController()
 
@@ -39,6 +44,7 @@ final class SettingsWindowController: NSWindowController {
         case appearance = 1
         case sidebar = 2
         case canvas = 3
+        case newFile = 4
     }
 
     weak var host: SettingsHost?
@@ -101,6 +107,7 @@ final class SettingsWindowController: NSWindowController {
         addTab("外观".localized, id: "appearance", build: buildAppearance)
         addTab("侧栏".localized, id: "sidebar", build: buildSidebar)
         addTab("画布与快照".localized, id: "canvas", build: buildCanvas)
+        addTab("新建文件".localized, id: "newFile", build: buildNewFile)
     }
 
     private func addTab(_ title: String, id: String, build: (NSStackView) -> Void) {
@@ -278,6 +285,7 @@ final class SettingsWindowController: NSWindowController {
             ("iCloud Drive", "locICloud"),
             ("家目录".localized, "locHome"),
             ("磁盘与卷".localized, "locDisks"),
+            ("Recovery 恢复卷".localized, "locRecovery"),
             ("废纸篓".localized, "locTrash")
         ]
         stack.addArrangedSubview(checkGrid(locKeys, columns: 2, values: show) { key, on in
@@ -346,6 +354,201 @@ final class SettingsWindowController: NSWindowController {
                     }))
             }
         }
+    }
+
+    private func buildNewFile(_ stack: NSStackView) {
+        guard let host = host else { return }
+        let c = host.settingsCollection
+        let sampleDir = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Documents")
+
+        stack.addArrangedSubview(sectionTitle("命名规则".localized))
+        let fileRule = ActionTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
+        fileRule.stringValue = c.newFileNameRule
+        fileRule.placeholderString = "$name $date(yyyyMMdd)"
+        stack.addArrangedSubview(labeledField("新建文件默认规则".localized, field: fileRule))
+
+        let folderRule = ActionTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
+        folderRule.stringValue = c.newFolderNameRule
+        folderRule.placeholderString = "未命名文件夹"
+        stack.addArrangedSubview(labeledField("新建文件夹规则".localized, field: folderRule))
+
+        let preview = NSTextField(labelWithString: "")
+        preview.font = AppFonts.font(11.5)
+        preview.textColor = .secondaryLabelColor
+        func updatePreview() {
+            let r = fileRule.stringValue.isEmpty ? "$name" : fileRule.stringValue
+            let sample = NewFileNameResolver.preview(rule: r, templateName: "文本文档".localized,
+                                                     ext: "txt", directory: sampleDir)
+            let fr = folderRule.stringValue.isEmpty ? "未命名文件夹".localized : folderRule.stringValue
+            let folderSample = NewFileNameResolver.makeUniqueFileName(rule: fr, templateName: "未命名文件夹".localized,
+                                                                      ext: "", directory: sampleDir)
+            preview.stringValue = L10n.fmt("预览：%@ · %@", sample, folderSample)
+        }
+        updatePreview()
+        stack.addArrangedSubview(preview)
+
+        let helpText = NewFileNameResolver.variableHelp
+            .map { "\($0.0) — \($0.1.localized)" }
+            .joined(separator: "\n")
+        let help = NSTextField(wrappingLabelWithString: L10n.fmt("可用变量（$date 内为标准日期格式字符）：\n%@", helpText))
+        help.font = AppFonts.font(11)
+        help.textColor = .secondaryLabelColor
+        stack.addArrangedSubview(help)
+
+        fileRule.onChange = { _ in updatePreview() }
+        fileRule.onCommit = { value in
+            host.settingsSetNewFileNameRule(value)
+            updatePreview()
+        }
+        folderRule.onChange = { _ in updatePreview() }
+        folderRule.onCommit = { value in
+            host.settingsSetNewFolderNameRule(value)
+            updatePreview()
+        }
+
+        stack.addArrangedSubview(sectionTitle("右键菜单".localized))
+        stack.addArrangedSubview(checkRow("显示文件类型图标".localized, on: c.newFileMenuShowsIcons) { on in
+            host.settingsSetNewFileMenuShowsIcons(on)
+        })
+        stack.addArrangedSubview(checkRow("平铺展开文件类型".localized, on: c.newFileMenuExpanded) { on in
+            host.settingsSetNewFileMenuExpanded(on)
+            self.refreshIfVisible()
+        })
+
+        stack.addArrangedSubview(sectionTitle("文件类型模板".localized))
+        let templates = c.newFileTemplates
+        if templates.isEmpty {
+            let empty = NSTextField(labelWithString: "暂无文件类型模板，可点击下方按钮添加。".localized)
+            empty.font = AppFonts.font(12)
+            empty.textColor = .secondaryLabelColor
+            stack.addArrangedSubview(empty)
+        } else {
+            for template in templates {
+                stack.addArrangedSubview(templateRow(template,
+                    showsIcon: c.newFileMenuShowsIcons,
+                    onToggle: { enabled in
+                        var updated = templates
+                        if let idx = updated.firstIndex(where: { $0.id == template.id }) {
+                            updated[idx].enabled = enabled
+                            host.settingsSetNewFileTemplates(updated)
+                        }
+                    },
+                    onEdit: {
+                        let editor = NewFileTemplateEditorController(editing: template)
+                        editor.onSave = { saved in
+                            var updated = host.settingsCollection.newFileTemplates
+                            if let idx = updated.firstIndex(where: { $0.id == saved.id }) {
+                                updated[idx] = saved
+                            }
+                            host.settingsSetNewFileTemplates(updated)
+                            self.refreshIfVisible()
+                        }
+                        editor.runModal()
+                    },
+                    onDelete: {
+                        var updated = templates
+                        updated.removeAll { $0.id == template.id }
+                        host.settingsSetNewFileTemplates(updated)
+                        self.refreshIfVisible()
+                    }))
+            }
+        }
+
+        let buttonRow = NSStackView()
+        buttonRow.orientation = .horizontal
+        buttonRow.alignment = .centerY
+        buttonRow.spacing = 10
+        buttonRow.translatesAutoresizingMaskIntoConstraints = false
+        buttonRow.addArrangedSubview(actionButton("添加文件类型…".localized) {
+            let editor = NewFileTemplateEditorController()
+            editor.onSave = { saved in
+                var updated = host.settingsCollection.newFileTemplates
+                updated.append(saved)
+                host.settingsSetNewFileTemplates(updated)
+                self.refreshIfVisible()
+            }
+            editor.runModal()
+        })
+        buttonRow.addArrangedSubview(actionButton("恢复默认模板".localized) {
+            host.settingsSetNewFileTemplates(NewFileTemplate.defaults)
+            self.refreshIfVisible()
+        })
+        stack.addArrangedSubview(buttonRow)
+    }
+
+    private func labeledField(_ title: String, field: NSTextField) -> NSView {
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 12
+        row.translatesAutoresizingMaskIntoConstraints = false
+        let label = NSTextField(labelWithString: title)
+        label.font = AppFonts.font(12.5)
+        label.widthAnchor.constraint(equalToConstant: 132).isActive = true
+        field.font = AppFonts.font(12.5)
+        field.translatesAutoresizingMaskIntoConstraints = false
+        row.addArrangedSubview(label)
+        row.addArrangedSubview(field)
+        field.widthAnchor.constraint(equalToConstant: 340).isActive = true
+        return row
+    }
+
+    private func templateRow(_ template: NewFileTemplate, showsIcon: Bool,
+                             onToggle: @escaping (Bool) -> Void,
+                             onEdit: @escaping () -> Void,
+                             onDelete: @escaping () -> Void) -> NSView {
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 10
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.wantsLayer = true
+        row.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+        row.layer?.cornerRadius = 6
+
+        let toggle = ActionCheck(title: "", on: template.enabled, onChange: onToggle)
+        toggle.translatesAutoresizingMaskIntoConstraints = false
+        toggle.widthAnchor.constraint(equalToConstant: 22).isActive = true
+
+        var parts: [NSView] = []
+        if showsIcon, !template.ext.isEmpty {
+            let icon = NSImageView()
+            icon.image = NewFileTemplate.icon(forExtension: template.ext)
+            icon.imageScaling = .scaleProportionallyUpOrDown
+            icon.translatesAutoresizingMaskIntoConstraints = false
+            icon.widthAnchor.constraint(equalToConstant: 20).isActive = true
+            icon.heightAnchor.constraint(equalToConstant: 20).isActive = true
+            parts.append(icon)
+        }
+        let title = NSTextField(labelWithString: "\(template.displayName)（.\(template.ext)）")
+        title.font = AppFonts.font(12.5, weight: .medium)
+        title.textColor = .labelColor
+        title.lineBreakMode = .byTruncatingTail
+        title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let detail = NSTextField(labelWithString: template.nameRule.isEmpty
+            ? "全局命名规则".localized
+            : L10n.fmt("规则：%@", template.nameRule))
+        detail.font = AppFonts.font(10.5)
+        detail.textColor = .secondaryLabelColor
+        detail.lineBreakMode = .byTruncatingTail
+        detail.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let text = NSStackView(views: [title, detail])
+        text.orientation = .vertical
+        text.alignment = .leading
+        text.spacing = 1
+        text.translatesAutoresizingMaskIntoConstraints = false
+        text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        parts.append(text)
+
+        let edit = actionButton("编辑".localized, onClick: onEdit)
+        let del = actionButton("删除".localized, onClick: onDelete)
+        row.addArrangedSubview(toggle)
+        for p in parts { row.addArrangedSubview(p) }
+        row.addArrangedSubview(NSView())
+        row.addArrangedSubview(edit)
+        row.addArrangedSubview(del)
+        return row
     }
 
     private func promptCustomFontSize(host: SettingsHost) {
@@ -543,6 +746,27 @@ private final class ActionCheck: NSButton {
     }
 
     @objc private func fire() { onChange?(state == .on) }
+}
+
+private final class ActionTextField: NSTextField, NSTextFieldDelegate {
+    var onChange: ((String) -> Void)?
+    var onCommit: ((String) -> Void)?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        self.delegate = self
+        self.bezelStyle = .roundedBezel
+        self.isBezeled = true
+        self.drawsBackground = true
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        self.delegate = self
+    }
+
+    func controlTextDidChange(_ obj: Notification) { onChange?(stringValue) }
+    func controlTextDidEndEditing(_ obj: Notification) { onCommit?(stringValue) }
 }
 
 private final class ActionPopup: NSPopUpButton {

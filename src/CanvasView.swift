@@ -209,8 +209,8 @@ final class CanvasView: NSView, NodeViewDelegate {
     private var lastFitScreenHeight: CGFloat = 0
 
     private struct CardAnimation {
-        let from: NSRect
-        let to: NSRect
+        var from: NSRect
+        var to: NSRect
         let inStage: Bool
         let fromAlpha: CGFloat
         let toAlpha: CGFloat
@@ -220,8 +220,13 @@ final class CanvasView: NSView, NodeViewDelegate {
     }
     private let cardStage = CardStageView()
     private let connectionOverlay = ConnectionOverlayView()
-    /// 画布上常驻的「待放置」中转卡片（独立于节点树与导线）
+    /// 「待放置」中转卡片（空态隐藏，拖拽时出现，独立于节点树与导线）
     private let stagingCard = StagingCardView()
+    /// 拖拽期间临时出现的「废纸篓」投放胶囊
+    private let trashCapsule = TrashCapsuleView()
+    private var localDragging = false
+    private var externalDragHover = false
+    private var isDragAidActive: Bool { localDragging || externalDragHover }
     private var cardAnimations: [UUID: CardAnimation] = [:]
     private var animationTimer: Timer?
     private var maximizedNodeID: UUID?
@@ -243,7 +248,11 @@ final class CanvasView: NSView, NodeViewDelegate {
         stagingCard.delegate = self
         stagingCard.items = workspace.stagingItems
         stagingCard.collapsed = workspace.stagingCollapsed
+        stagingCard.onDragActiveChanged = { [weak self] active in self?.setLocalDragging(active) }
         addSubview(stagingCard)
+        trashCapsule.delegate = self
+        trashCapsule.isHidden = true
+        addSubview(trashCapsule)
         setupNodes()
         if workspace.nodes.isEmpty {
             addNode(at: NSHomeDirectory(), parentID: nil)
@@ -290,6 +299,7 @@ final class CanvasView: NSView, NodeViewDelegate {
         FinderColors.enabled = ws.allowFinderColors
         stagingCard.items = ws.stagingItems
         stagingCard.collapsed = ws.stagingCollapsed
+        updateDragAids()
         setupNodes()
         syncNodeRelations()
         relayout()
@@ -335,6 +345,8 @@ final class CanvasView: NSView, NodeViewDelegate {
             fileMarks: workspace.fileMarks
         )
         view.delegate = self
+        view.onDragActiveChanged = { [weak self] active in self?.setLocalDragging(active) }
+        view.onExternalDragHover = { [weak self] active in self?.setExternalDragHover(active) }
         view.zoomScale = zoom
         view.style = workspace.appearance
         view.applyTheme(colors: colors, style: workspace.appearance, compact: false,
@@ -690,16 +702,48 @@ final class CanvasView: NSView, NodeViewDelegate {
             mv.alphaValue = 1
         }
         syncSelectionVisuals()
-        syncStagingCardFrame()
+        updateDragAids()
         updateConnections()
         needsDisplay = true
     }
 
-    /// 待放置卡片固定在画布右上角（不随平移缩放移动），可折叠为一条标题栏
+    // MARK: - 拖拽辅助胶囊（待放置 + 废纸篓）
+
+    private func setLocalDragging(_ active: Bool) {
+        guard localDragging != active else { return }
+        localDragging = active
+        updateDragAids()
+    }
+
+    private func setExternalDragHover(_ active: Bool) {
+        guard externalDragHover != active else { return }
+        externalDragHover = active
+        updateDragAids()
+    }
+
+    private func updateDragAids() {
+        let active = isDragAidActive
+        stagingCard.setDragActive(active)
+        stagingCard.isHidden = workspace.stagingItems.isEmpty && !active
+        trashCapsule.isHidden = !active
+        syncStagingCardFrame()
+        syncTrashCapsuleFrame()
+    }
+
+    /// 废纸篓胶囊固定在画布左上角，仅在拖拽期间出现
+    private func syncTrashCapsuleFrame() {
+        let w = TrashCapsuleView.capsuleWidth
+        let h = TrashCapsuleView.capsuleHeight
+        let f = NSRect(x: 18, y: 16, width: w, height: h)
+        if trashCapsule.frame != f { trashCapsule.frame = f }
+        trashCapsule.colors = colors
+    }
+
+    /// 待放置卡片固定在画布右上角（不随平移缩放移动）；空态隐藏，拖拽时展开为投放区
     private func syncStagingCardFrame() {
         let w = stagingCard.desiredWidth
         let h = stagingCard.desiredHeight
-        let x = bounds.width >= 560 ? bounds.width - w - 18 : 16
+        let x = max(18, bounds.width - w - 18)
         let f = NSRect(x: x, y: 16, width: w, height: h)
         if stagingCard.frame != f { stagingCard.frame = f }
         stagingCard.colors = colors
@@ -819,6 +863,7 @@ final class CanvasView: NSView, NodeViewDelegate {
         syncCardStage()
         updateConnections()
         syncStagingCardFrame()
+        syncTrashCapsuleFrame()
         if !dimOverlay.isDescendant(of: self) { return }
         dimOverlay.frame = bounds
         if let mid = maximizedNodeID, let mv = nodeViews[mid], !cardAnimations.keys.contains(mid) {
@@ -1162,6 +1207,41 @@ final class CanvasView: NSView, NodeViewDelegate {
         needsDisplay = true
     }
 
+    private func isFullyVisible(_ rect: NSRect, inset: CGFloat = 24) -> Bool {
+        rect.minX >= inset && rect.maxX <= bounds.width - inset &&
+        rect.minY >= inset && rect.maxY <= bounds.height - inset
+    }
+
+    /// 当前所有卡片在画布坐标系中的整体水平跨度
+    private func contentHorizontalSpan() -> (minX: CGFloat, maxX: CGFloat)? {
+        let frames = workspace.nodes.map { nodeFrame(for: $0) }
+        guard let minX = frames.map(\.minX).min(), let maxX = frames.map(\.maxX).max() else { return nil }
+        return (minX, maxX)
+    }
+
+    /// 新开卡片后仅平移画布使其完整可见，保持当前缩放比不变
+    private func ensureNodeFullyVisible(_ id: UUID) {
+        guard let node = workspace.nodes.first(where: { $0.id == id }) else { return }
+        let target = nodeFrame(for: node)
+        guard !isFullyVisible(target) else { return }
+        adjustPanToReveal(target)
+    }
+
+    /// 侧栏显隐改变可用宽度后，仅平移画布避免右侧卡片被裁切，不改变缩放比
+    func ensureCardsFitInViewport() {
+        guard maximizedNodeID == nil, !workspace.nodes.isEmpty,
+              bounds.width > 120, bounds.height > 120,
+              let span = contentHorizontalSpan() else { return }
+        var dx: CGFloat = 0
+        if span.maxX > bounds.width - 24 { dx = bounds.width - 24 - span.maxX }
+        else if span.minX < 24 { dx = 24 - span.minX }
+        guard dx != 0 else { return }
+        workspace.panX += Double(dx)
+        syncViewport()
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+    }
+
     func applyAppearance() {
         if maximizedNodeID != nil { dimOverlay.layer?.backgroundColor = dimColor.cgColor }
         for view in nodeViews.values {
@@ -1217,14 +1297,10 @@ final class CanvasView: NSView, NodeViewDelegate {
         autoFitCardHeights()
         recomputePositions()
         var targets = currentTargetFrames()
-        if focusNew, let target = targets[node.id] {
-            // 仅当新卡完全落在可视区之外时才平移画布；
-            // 只要新卡有部分可见就保持视口不动，避免已打开的父级卡片整体漂移
-            let visible = NSRect(x: 0, y: 0, width: bounds.width, height: bounds.height)
-            if !visible.intersects(target) {
-                adjustPanToReveal(target)
-                targets = currentTargetFrames()
-            }
+        if focusNew, let target = targets[node.id], !isFullyVisible(target) {
+            // 新卡未完整落在可视区时仅向左（或按最近方向）平移画布，保持缩放比不变
+            ensureNodeFullyVisible(node.id)
+            targets = currentTargetFrames()
         }
         if let target = targets[node.id], let view = nodeViews[node.id] {
             let origin: NSRect
@@ -1345,12 +1421,44 @@ final class CanvasView: NSView, NodeViewDelegate {
         }
         workspace.nodes.removeAll { closing.contains($0.id) }
         selectedNodeIDs.subtract(closing)
+        // 关闭卡片后立即按剩余同列卡片重算高度，随关闭动画一并过渡，无需等窗口重获焦点
+        autoFitCardHeights()
         recomputePositions()
+        recenterPanAfterClosing()
         let targets = currentTargetFrames()
         startAnimation(to: targets, duration: 0.24)
         suppressDoubleClicks()
         delegate?.canvasViewDidChange(self)
         onDirty?()
+    }
+
+    /// 关闭卡片后将视口回正：按当前可见卡片的整体水平范围居中，消除一侧被裁切、另一侧留大片空白的情况；
+    /// 同时补偿现有视图与进行中动画的逻辑坐标，保证屏幕位置连续、回移过程平滑
+    private func recenterPanAfterClosing() {
+        guard maximizedNodeID == nil, workspace.layoutMode != .manual,
+              !workspace.nodes.isEmpty, bounds.width > 120, zoom > 0 else { return }
+        let frames = workspace.nodes.map { nodeFrame(for: $0) }
+            .filter { $0.maxX > 0 && $0.minX < bounds.width }
+        guard let minX = frames.map(\.minX).min(), let maxX = frames.map(\.maxX).max() else { return }
+        guard maxX - minX < bounds.width - 32 else { return }
+        let leftGap = minX
+        let rightGap = bounds.width - maxX
+        guard leftGap < 24 || rightGap < 24 || abs(rightGap - leftGap) > 80 else { return }
+        let dx = bounds.width / 2 - (minX + maxX) / 2
+        guard abs(dx) > 1 else { return }
+        workspace.panX += Double(dx)
+        syncCardStage()
+        let shiftX = -dx / zoom
+        for (id, view) in nodeViews {
+            view.frame = view.frame.offsetBy(dx: shiftX, dy: 0)
+            if var anim = cardAnimations[id] {
+                anim.from = anim.from.offsetBy(dx: shiftX, dy: 0)
+                anim.to = anim.to.offsetBy(dx: shiftX, dy: 0)
+                cardAnimations[id] = anim
+            }
+        }
+        updateConnections()
+        needsDisplay = true
     }
 
     func focus(on id: UUID) {
@@ -1630,7 +1738,8 @@ final class CanvasView: NSView, NodeViewDelegate {
         } || minimizedIcons.values.contains { $0.frame.contains(p) }
         let onOverlay = (!(searchResultsOverlay?.isHidden ?? true) && (searchResultsOverlay?.frame.contains(p) ?? false))
             || (!(shortcutOverlayView?.isHidden ?? true) && (shortcutOverlayView?.frame.contains(p) ?? false))
-            || stagingCard.frame.contains(p)
+            || (!stagingCard.isHidden && stagingCard.frame.contains(p))
+            || (!trashCapsule.isHidden && trashCapsule.frame.contains(p))
         if !onCard && !onOverlay {
             if selectionMode || event.modifierFlags.contains(.shift) {
                 selectionStart = p
@@ -2192,7 +2301,7 @@ extension CanvasView: StagingCardDelegate {
     func stagingCardDidChange(_ view: StagingCardView) {
         workspace.stagingItems = view.items
         workspace.stagingCollapsed = view.collapsed
-        syncStagingCardFrame()
+        updateDragAids()
         delegate?.canvasViewDidChange(self)
         onDirty?()
     }
@@ -2237,7 +2346,7 @@ extension CanvasView: StagingCardDelegate {
         stagingCard.items = workspace.stagingItems
         stagingCard.collapsed = false
         workspace.stagingCollapsed = false
-        syncStagingCardFrame()
+        updateDragAids()
         delegate?.canvasViewDidChange(self)
         onDirty?()
     }
@@ -2318,7 +2427,7 @@ extension CanvasView: StagingCardDelegate {
                     self.stagingCard.items = self.workspace.stagingItems
                     self.stagingCard.collapsed = false
                     self.workspace.stagingCollapsed = false
-                    self.syncStagingCardFrame()
+                    self.updateDragAids()
                     self.delegate?.canvasViewDidChange(self)
                     self.onDirty?()
                 },
@@ -2326,7 +2435,7 @@ extension CanvasView: StagingCardDelegate {
                     guard let self else { return }
                     self.workspace.stagingItems.removeAll { placedIDs.contains($0.id) }
                     self.stagingCard.items = self.workspace.stagingItems
-                    self.syncStagingCardFrame()
+                    self.updateDragAids()
                     self.delegate?.canvasViewDidChange(self)
                     self.onDirty?()
                 })
@@ -2373,6 +2482,40 @@ extension CanvasView: StagingCardDelegate {
                                          String(failures.count), String(dest.lastPathComponent))
         alert.addButton(withTitle: "确定".localized)
         alert.runModal()
+    }
+}
+
+// MARK: - 废纸篓胶囊投放
+
+extension CanvasView: TrashCapsuleDelegate {
+    func trashCapsule(_ view: TrashCapsuleView, confirmTrash urls: [URL]) -> Bool {
+        guard !urls.isEmpty else { return false }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = urls.count == 1
+            ? L10n.fmt("确定将“%@”移到废纸篓吗？", String(urls[0].lastPathComponent))
+            : L10n.fmt("确定将 %@ 个项目移到废纸篓吗？", String(urls.count))
+        alert.informativeText = "所选文件或目录将被移入废纸篓，可从废纸篓恢复。".localized
+        alert.addButton(withTitle: "取消".localized)
+        alert.addButton(withTitle: "移到废纸篓".localized)
+        guard alert.runModal() == .alertSecondButtonReturn else { return false }
+
+        let ok = Store.shared.trash(urls)
+        for v in nodeViews.values { v.fileList.reload() }
+        syncFileMarksToViews()
+        localDragging = false
+        externalDragHover = false
+        updateDragAids()
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+        if !ok {
+            let fail = NSAlert()
+            fail.messageText = "无法移到废纸篓".localized
+            fail.informativeText = "部分项目未能删除，请检查文件权限。".localized
+            fail.addButton(withTitle: "确定".localized)
+            fail.runModal()
+        }
+        return true
     }
 }
 

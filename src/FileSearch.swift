@@ -407,8 +407,10 @@ final class FileSearchEngine {
                                            isDirectory: true, size: nil, modified: nil, parsed: parsed) {
                     hits.append(scored)
                 }
+                var enumOptions: FileManager.DirectoryEnumerationOptions = [.skipsPackageDescendants]
+                if !Store.shared.showsHiddenFiles { enumOptions.insert(.skipsHiddenFiles) }
                 guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: keys,
-                                                     options: [.skipsHiddenFiles, .skipsPackageDescendants],
+                                                     options: enumOptions,
                                                      errorHandler: nil) else { continue }
                 for case let url as URL in enumerator {
                     if generation != self.generation { return }

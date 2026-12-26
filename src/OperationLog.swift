@@ -5,6 +5,7 @@ enum OperationKind: String, CaseIterable {
     case move = "移动"
     case copy = "复制"
     case createFolder = "新建文件夹"
+    case createFile = "新建文件"
     case rename = "重命名"
     case trash = "移到废纸篓"
     case compress = "压缩"
@@ -114,6 +115,8 @@ final class OperationLog {
                 : L10n.fmt("复制“%@”：%@%@", String(firstName), String(src), String(arrow(to: dst)))
         case .createFolder:
             return L10n.fmt("新建文件夹“%@”：%@", String(dstName), String(dst))
+        case .createFile:
+            return L10n.fmt("新建文件“%@”：%@", String(dstName), String(dst))
         case .rename:
             return L10n.fmt("重命名“%@”：%@%@", String(firstName), String(src), String(arrow(to: dst)))
         case .trash:

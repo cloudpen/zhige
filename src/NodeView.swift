@@ -456,6 +456,8 @@ final class NodeView: NSView, FileListViewDelegate {
     var header: CardHeaderView!
     let fileList: FileListView
     let noteBar = CardNoteBarView()
+    /// 圆角裁剪蒙版：保留阴影（masksToBounds = false）的同时，裁掉标题栏与列表在四角溢出的方形白角
+    private let cornerMask = CAShapeLayer()
     private var noteBarHeightConstraint: NSLayoutConstraint?
     var colors: ThemeColors
     var style: AppearanceStyle = .classic
@@ -499,6 +501,10 @@ final class NodeView: NSView, FileListViewDelegate {
     /// 便签编辑窗口的锚点：优先底部便签条，没有便签时锚定标题栏便签按钮
     var noteAnchorView: NSView { noteBar.isHidden ? header.noteButton : noteBar }
     var onNoteChanged: (() -> Void)?
+    var onDragActiveChanged: ((Bool) -> Void)? {
+        didSet { fileList.onDragActiveChanged = onDragActiveChanged }
+    }
+    var onExternalDragHover: ((Bool) -> Void)?
     var isSearchCard: Bool { searchQuery != nil }
     /// 非空表示该卡片展示压缩包内容（nodeURL 指向隐藏缓存目录）
     var archivePath: String?
@@ -550,6 +556,8 @@ final class NodeView: NSView, FileListViewDelegate {
 
     private func setup() {
         wantsLayer = true
+        cornerMask.fillColor = NSColor.black.cgColor
+        layer?.mask = cornerMask
         registerForDraggedTypes([.fileURL, internalDragType])
 
         header = CardHeaderView(owner: self)
@@ -610,13 +618,32 @@ final class NodeView: NSView, FileListViewDelegate {
             let resolved: DropRisk = self.isArchiveCard ? .readOnlyArchive
                 : (self.isSearchCard ? .readOnlySearchCard : risk)
             self.showDropPreview(urls: urls, dest: dest, copy: copy, risk: resolved, staged: staged)
+            self.onExternalDragHover?(true)
         }
-        fileList.onDropPreviewEnd = { [weak self] in self?.hideDropPreview() }
+        fileList.onDropPreviewEnd = { [weak self] in
+            self?.hideDropPreview()
+            self?.onExternalDragHover?(false)
+        }
         noteBar.colors = colors
         itemCount = fileList.entries.count
         header.updateSearchCardState(isSearchCard, pinned: isPinned)
         applyTheme(colors: colors, style: style, compact: compact, sortField: fileList.sortField, ascending: fileList.sortAscending)
         if isSearchCard { refresh() }
+    }
+
+    /// 同步圆角蒙版与阴影路径，使卡片内容与阴影都严格贴合圆角轮廓
+    private func updateCornerMask() {
+        let radius = layer?.cornerRadius ?? 10
+        let rect = CGRect(origin: .zero, size: bounds.size)
+        let path = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        cornerMask.frame = rect
+        cornerMask.path = path
+        layer?.shadowPath = path
+    }
+
+    override func layout() {
+        super.layout()
+        updateCornerMask()
     }
 
     /// 在逻辑坐标容器中的完整定位（frame 与 bounds 同为逻辑尺寸）
@@ -625,6 +652,7 @@ final class NodeView: NSView, FileListViewDelegate {
         // 若先设 bounds 会被反向缩放，导致最大化恢复等内容被非等比放大并溢出卡片
         frame = f
         bounds = NSRect(origin: .zero, size: f.size)
+        updateCornerMask()
         resizeHandle.needsDisplay = true
     }
 
@@ -634,6 +662,7 @@ final class NodeView: NSView, FileListViewDelegate {
         f.size = size
         frame = f
         bounds = NSRect(origin: .zero, size: size)
+        updateCornerMask()
         resizeHandle.needsDisplay = true
     }
 
@@ -652,6 +681,7 @@ final class NodeView: NSView, FileListViewDelegate {
         layer?.shadowOpacity = style == .crisp ? 0.08 : (style == .floating ? 0.28 : 0.12)
         layer?.shadowRadius = style == .crisp ? 10 : (style == .floating ? 18 : 6)
         layer?.shadowOffset = NSSize(width: 0, height: style == .crisp ? -2 : -3)
+        updateCornerMask()
         header.updateButtonColors(colors.secondary)
         header.updateSearchCardState(isSearchCard, pinned: isPinned)
         header.needsDisplay = true

@@ -7,6 +7,12 @@ final class FlippedContainerView: NSView {
 /// 无可见标题栏窗口的内容视图：顶部留白区单击拖动、双击最大化/恢复
 final class MainWindowContentView: NSView {
     private var savedFrame: NSRect?
+    var onLayout: (() -> Void)?
+
+    override func layout() {
+        super.layout()
+        onLayout?()
+    }
 
     override func mouseDown(with event: NSEvent) {
         if let win = window {
@@ -44,10 +50,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     private let toolbar = NSView()
     private let toolbarDivider = NSView()
     private var toolbarLeadingConstraint: NSLayoutConstraint?
+    private var toolbarSeparators: [NSView] = []
     private var layoutBtn = NSButton()
     private var selectionModeBtn = NSButton()
+    private var hiddenFilesBtn = NSButton()
     private var snapshotBtn = NSButton()
     private var openFolderBtn = NSButton()
+    private var openPathBtn = NSButton()
     private var remoteBtn = NSButton()
     private var remoteConnectionWC: RemoteConnectionWindowController?
     private var remoteStatusObserver: NSObjectProtocol?
@@ -65,6 +74,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     private var helpBtn = NSButton()
     private var sideWidthConstraint: NSLayoutConstraint?
     private var sidebarMenuItem: NSMenuItem?
+    private var hiddenFilesMenuItem: NSMenuItem?
     private var operationLogMenuItem: NSMenuItem?
     private var undoMenuItem: NSMenuItem?
     private var redoMenuItem: NSMenuItem?
@@ -99,6 +109,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         let loaded = Store.shared.loadCollection()
         AppFonts.set(loaded.fontSize)
         OperationLog.shared.enabled = loaded.logFileOperations
+        Store.shared.showsHiddenFiles = loaded.showsHiddenFiles
         self.collection = loaded
         let canvas = CanvasView(workspace: loaded.workspaces[loaded.activeIndex])
         canvas.autoCardHeightEnabled = loaded.autoCardHeight
@@ -118,6 +129,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         window.minSize = NSSize(width: 980, height: 600)
         window.isMovableByWindowBackground = false
         super.init(window: window)
+        (window.contentView as? MainWindowContentView)?.onLayout = { [weak self] in
+            self?.alignTrafficLights()
+        }
         window.delegate = self
         canvas.delegate = self
         sidebar.delegate = self
@@ -131,6 +145,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         }
         canvas.repairNodeRelations()
         setupUI()
+        DispatchQueue.main.async { [weak self] in self?.alignTrafficLights() }
         setupMenus()
         SettingsWindowController.shared.host = self
         rebuildSnapshotMenu()
@@ -183,19 +198,44 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         }
     }
 
+    /// 将系统红绿灯按钮垂直对齐到顶部工具栏内容的中心
+    private func alignTrafficLights() {
+        guard let win = window else { return }
+        let buttons = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton]
+            .compactMap { win.standardWindowButton($0) }
+        guard let first = buttons.first, let superview = first.superview else { return }
+        let targetInWindow = toolbar.convert(NSPoint(x: toolbar.bounds.midX, y: toolbar.bounds.midY), to: nil)
+        let currentInWindow = superview.convert(NSPoint(x: first.frame.midX, y: first.frame.midY), to: nil)
+        // 计算 superview 中 y 轴方向（系统标题栏视图为正向，防御性处理 flipped 情况）
+        let p0 = superview.convert(NSPoint(x: 0, y: 0), to: nil)
+        let p1 = superview.convert(NSPoint(x: 0, y: 1), to: nil)
+        let direction = p1.y - p0.y
+        guard abs(direction) > 0.01 else { return }
+        let dy = (targetInWindow.y - currentInWindow.y) / direction
+        guard abs(dy) > 0.5 else { return }
+        for btn in buttons {
+            var f = btn.frame
+            f.origin.y += dy
+            btn.frame = f
+        }
+    }
+
     func windowDidResize(_ notification: Notification) {
         sidebar.recalculateHeight()
         syncSidebarScroller()
         canvas.refitCardHeights()
+        alignTrafficLights()
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
         sideContainer.state = .active
         canvas.refitCardHeights()
+        alignTrafficLights()
     }
 
     func windowDidResignKey(_ notification: Notification) {
         sideContainer.state = .inactive
+        alignTrafficLights()
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -309,8 +349,20 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         sidebarBtn.heightAnchor.constraint(equalToConstant: 26).isActive = true
         sidebarBtn.toolTip = "显示或隐藏左侧面板（⌘\\）".localized
 
+        func separator() -> NSView {
+            let v = NSView()
+            v.wantsLayer = true
+            v.translatesAutoresizingMaskIntoConstraints = false
+            v.widthAnchor.constraint(equalToConstant: 1).isActive = true
+            v.heightAnchor.constraint(equalToConstant: 18).isActive = true
+            toolbarSeparators.append(v)
+            return v
+        }
+
         openFolderBtn = makeIconButton("folder.badge.plus", action: #selector(openFolders),
                                        toolTip: "打开文件夹…（⌘O）".localized)
+        openPathBtn = makeIconButton("arrow.forward.to.line", action: #selector(openSpecifiedPath),
+                                     toolTip: "打开指定路径…（⇧⌘O）".localized)
         remoteBtn = makeIconButton("server.rack", action: #selector(showRemoteMenu),
                                    toolTip: "连接远程服务器…".localized)
         layoutBtn = makeIconButton("arrow.triangle.branch", action: #selector(showLayoutMenu),
@@ -319,6 +371,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
                                  toolTip: "一键整理画布".localized)
         selectionModeBtn = makeIconButton("rectangle.dashed", action: #selector(toggleSelectionMode),
                                           toolTip: "框选多张卡片（或按住 Shift 在空白处拖动）".localized, isToggle: true)
+        hiddenFilesBtn = makeIconButton("eye.slash", action: #selector(toggleHiddenFiles),
+                                        toolTip: "显示隐藏文件（⌘.）".localized, isToggle: true)
         snapshotBtn = makeIconButton("camera", action: #selector(showSnapshotMenu),
                                      toolTip: "画布快照：保存或恢复".localized)
         undoBtn = makeIconButton("arrow.uturn.backward", action: #selector(undoFileOperation),
@@ -347,10 +401,21 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         helpBtn = makeIconButton("questionmark.circle", action: #selector(toggleShortcuts),
                                  toolTip: "快捷键一览（按住 Control）".localized)
 
+        // 按「导航 → 打开与连接 → 编辑历史 → 视图与排布 → 工具 | 搜索与画布视图 → 设置」分组
         let stack = NSStackView(views: [
-            brand, sidebarBtn, openFolderBtn, remoteBtn, layoutBtn, tidyBtn, selectionModeBtn, snapshotBtn,
-            undoBtn, redoBtn, searchBtn,
-            NSView(), zoomOutBtn, zoomLabel, zoomInBtn, fitBtn, settingsBtn, helpBtn
+            brand, sidebarBtn,
+            separator(),
+            openFolderBtn, openPathBtn, remoteBtn,
+            separator(),
+            undoBtn, redoBtn,
+            separator(),
+            hiddenFilesBtn, selectionModeBtn, layoutBtn, tidyBtn, snapshotBtn,
+            NSView(),
+            searchBtn,
+            separator(),
+            zoomOutBtn, zoomLabel, zoomInBtn, fitBtn,
+            separator(),
+            settingsBtn, helpBtn
         ])
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .horizontal
@@ -605,16 +670,24 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         let c = Formatters.colorForTheme(theme, style: canvas.workspace.appearance)
         sidebarBtn.state = collection.sidebarVisible ? .on : .off
         sidebarBtn.contentTintColor = collection.sidebarVisible ? Palette.color(0) : c.primary
-        for btn in [openFolderBtn, remoteBtn, layoutBtn, tidyBtn, selectionModeBtn, snapshotBtn,
+        for btn in [openFolderBtn, openPathBtn, remoteBtn, layoutBtn, tidyBtn, selectionModeBtn, snapshotBtn,
                     undoBtn, redoBtn, searchBtn, zoomOutBtn, zoomInBtn, fitBtn, settingsBtn, helpBtn] {
             btn.contentTintColor = c.primary
         }
+        for sep in toolbarSeparators { sep.layer?.backgroundColor = c.separator.cgColor }
         syncSelectionModeControl()
+        let hiddenOn = collection.showsHiddenFiles
+        hiddenFilesBtn.state = hiddenOn ? .on : .off
+        hiddenFilesBtn.image = NSImage(systemSymbolName: hiddenOn ? "eye" : "eye.slash", accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 14.5, weight: .regular))
+        hiddenFilesBtn.toolTip = (hiddenOn ? "隐藏隐藏文件（⌘.）" : "显示隐藏文件（⌘.）").localized
+        hiddenFilesBtn.contentTintColor = hiddenOn ? Palette.color(0) : c.primary
         for btn in [searchPinBtn, searchCloseBtn] {
             btn.contentTintColor = c.primary
         }
         searchContentBtn.contentTintColor = includeSearchContent ? Palette.color(0) : c.primary
         sidebarMenuItem?.title = collection.sidebarVisible ? "隐藏左侧面板".localized : "显示左侧面板".localized
+        hiddenFilesMenuItem?.state = collection.showsHiddenFiles ? .on : .off
         autoCardHeightMenuItem?.state = collection.autoCardHeight ? .on : .off
         window?.appearance = theme == .system ? nil : NSAppearance(named: isDark ? .darkAqua : .aqua)
         toolbar.layer?.backgroundColor = c.cardHeader.cgColor
@@ -704,6 +777,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
                 group.append(.locations("Macintosh HD", "/", "internaldrive"))
                 if let volumes = try? FileManager.default.contentsOfDirectory(atPath: "/Volumes") {
                     for v in volumes where v != "Macintosh HD" && !v.hasPrefix(".") {
+                        if v == "Recovery" && !show["locRecovery"] { continue }
                         let p = "/Volumes/" + v
                         var isDir: ObjCBool = false
                         if FileManager.default.fileExists(atPath: p, isDirectory: &isDir), isDir.boolValue {
@@ -1086,8 +1160,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         let add = NSMenuItem(title: "连接远程服务器…".localized, action: #selector(openRemoteConnectionDialog), keyEquivalent: "")
         add.target = self
         menu.addItem(add)
-        let rect = sender.convert(sender.bounds, to: nil)
-        menu.popUp(positioning: nil, at: NSPoint(x: rect.minX, y: rect.minY - 4), in: sender)
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height - 4), in: sender)
     }
 
     @objc private func selectRemoteFromMenu(_ sender: NSMenuItem) {
@@ -1129,6 +1202,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         // 文件
         let fileMenu = NSMenu(title: "文件".localized)
         fileMenu.addItem(menuItem("打开文件夹…".localized, #selector(openFolders), "o"))
+        fileMenu.addItem(menuItem("打开指定路径…".localized, #selector(openSpecifiedPath), "o",
+                                  modifiers: [.command, .shift]))
         fileMenu.addItem(menuItem("连接远程服务器…".localized, #selector(openRemoteConnectionDialog)))
         fileMenu.addItem(menuItem("搜索文件…".localized, #selector(focusSearch), "F", modifiers: [.command, .shift]))
         fileMenu.addItem(menuItem("添加收藏…".localized, #selector(addFavorite)))
@@ -1189,6 +1264,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         let sideItem = menuItem("隐藏左侧面板".localized, #selector(toggleSidebar), "\\")
         viewMenu.addItem(sideItem)
         sidebarMenuItem = sideItem
+        let hiddenFilesItem = menuItem("显示隐藏文件".localized, #selector(toggleHiddenFiles), ".")
+        hiddenFilesItem.state = collection.showsHiddenFiles ? .on : .off
+        viewMenu.addItem(hiddenFilesItem)
+        hiddenFilesMenuItem = hiddenFilesItem
         viewMenu.addItem(NSMenuItem.separator())
         let snapshotSub = NSMenu(title: "画布快照".localized)
         snapshotSubmenu = snapshotSub
@@ -1470,6 +1549,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         add("缩小画布".localized, "视图".localized, "⌘－", zoomOut)
         add("适配全部节点".localized, "视图".localized, "⌘0", fitCanvas)
         add("显示或隐藏左侧面板".localized, "视图".localized, "⌘\\", toggleSidebar)
+        add("显示或隐藏隐藏文件".localized, "视图".localized, "⌘.", toggleHiddenFiles)
         add("外观设置…".localized, "设置".localized, "", showAppearanceSettings)
         add("侧栏项目…".localized, "设置".localized, "", showSidebarSettings)
         add("快捷键一览".localized, "视图".localized, "按住 Control".localized, toggleShortcuts)
@@ -1478,6 +1558,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         add(UpdateChecker.shared.autoCheckEnabled ? "关闭启动时自动检查更新".localized : "开启启动时自动检查更新".localized,
             "应用".localized, "", toggleAutoCheckUpdates)
         add("打开文件夹…".localized, "文件".localized, "⌘O", openFolders)
+        add("打开指定路径…".localized, "文件".localized, "⇧⌘O", openSpecifiedPath)
         add("搜索文件…".localized, "文件".localized, "⇧⌘F", focusSearch)
         add("操作记录…".localized, "文件".localized, "⇧⌘L", showOperationLog)
         add(collection.logFileOperations ? "关闭文件操作记录".localized : "开启文件操作记录".localized,
@@ -1528,6 +1609,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
                 activeNodeID = node.id
             }
             canvas.fitAll()
+        }
+    }
+
+    @objc func openSpecifiedPath() {
+        OpenPathWindowController.shared.show(anchor: window, recents: canvas.workspace.recents) { [weak self] path in
+            guard let self = self else { return }
+            let node = self.canvas.addNode(at: path, parentID: nil)
+            self.recordRecent(path)
+            self.activeNodeID = node.id
+            self.canvas.fitAll()
+            self.syncControls()
+            self.persist()
         }
     }
 
@@ -1615,6 +1708,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         open.keyEquivalentModifierMask = .command
         open.target = self
         menu.addItem(open)
+        let openPath = NSMenuItem(title: "打开指定路径…".localized, action: #selector(openSpecifiedPath), keyEquivalent: "o")
+        openPath.keyEquivalentModifierMask = [.command, .shift]
+        openPath.target = self
+        menu.addItem(openPath)
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: layoutBtn.bounds.height - 4), in: layoutBtn)
     }
 
@@ -1667,12 +1764,30 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         toolbarLeadingConstraint?.constant = collection.sidebarVisible ? 14 : 84
         syncControls()
         window?.contentView?.needsLayout = true
+        // 侧栏占用宽度变化后，待画布完成布局再按实际可用宽度校正视口
+        DispatchQueue.main.async { [weak self] in
+            self?.canvas.ensureCardsFitInViewport()
+        }
     }
 
     @objc private func toggleSidebar() {
         collection.sidebarVisible.toggle()
         applySidebarVisibility()
         Store.shared.saveCollection(collection)
+    }
+
+    @objc private func toggleHiddenFiles() {
+        collection.showsHiddenFiles.toggle()
+        Store.shared.showsHiddenFiles = collection.showsHiddenFiles
+        canvas.refreshAll()
+        syncControls()
+        Store.shared.saveCollection(collection)
+    }
+
+    func sidebarDidHideRecoveryVolume() {
+        collection.sidebarItems["locRecovery"] = false
+        Store.shared.saveCollection(collection)
+        refreshSidebar()
     }
 
     private func applyFontSize(_ size: Double) {
@@ -2017,6 +2132,31 @@ extension MainWindowController: SettingsHost {
     func settingsDeleteSnapshot(_ id: UUID) { removeSnapshot(id: id) }
     func settingsShowOperationLog() { showOperationLog() }
     func settingsCheckForUpdates() { checkForUpdates() }
+
+    func settingsSetNewFileNameRule(_ rule: String) {
+        collection.newFileNameRule = rule
+        persist()
+    }
+
+    func settingsSetNewFolderNameRule(_ rule: String) {
+        collection.newFolderNameRule = rule
+        persist()
+    }
+
+    func settingsSetNewFileMenuShowsIcons(_ on: Bool) {
+        collection.newFileMenuShowsIcons = on
+        persist()
+    }
+
+    func settingsSetNewFileMenuExpanded(_ on: Bool) {
+        collection.newFileMenuExpanded = on
+        persist()
+    }
+
+    func settingsSetNewFileTemplates(_ templates: [NewFileTemplate]) {
+        collection.newFileTemplates = templates
+        persist()
+    }
 }
 
 extension Array {
