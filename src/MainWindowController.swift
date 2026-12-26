@@ -554,6 +554,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             ("⇧⌘ F", "聚焦文件搜索（当前卡片 / 已打开目录 / 全盘 Spotlight）".localized),
             ("搜索语法".localized, "ext:pdf  kind:image  size:>10mb  dm:7d  -关键词".localized),
             ("搜索结果右键 / ⌥回车".localized, "在画布中显示所在目录并选中该行".localized),
+            ("导线上的「展开 N 层」胶囊".localized, "展开祖先卡与当前卡之间的全部目录层级".localized),
             ("⌘ 1 / 2 / 3 / 4", "向右 / 向下 / 星形 / 手动排布".localized),
             ("⌘ 0", "缩放至适合全部节点".localized),
             ("⌘ ＋ / －", "放大 / 缩小画布".localized),

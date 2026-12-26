@@ -220,6 +220,8 @@ final class CanvasView: NSView, NodeViewDelegate {
     }
     private let cardStage = CardStageView()
     private let connectionOverlay = ConnectionOverlayView()
+    /// 祖先卡与子卡之间省略的目录层级胶囊（点击后补开中间所有层级卡片）
+    private var levelCapsules: [(rect: NSRect, parentID: UUID, childID: UUID, paths: [String])] = []
     /// 「待放置」中转卡片（空态隐藏，拖拽时出现，独立于节点树与导线）
     private let stagingCard = StagingCardView()
     /// 拖拽期间临时出现的「废纸篓」投放胶囊
@@ -1092,7 +1094,15 @@ final class CanvasView: NSView, NodeViewDelegate {
             }
             // 压缩包卡片以原压缩包所在目录作为父级，重启后仍与来源卡片保持连线
             let parentPath = ((node.archivePath ?? node.path) as NSString).deletingLastPathComponent
-            let parentID = idByPath[parentPath]
+            var parentID = idByPath[parentPath]
+            if parentID == nil {
+                // 直接上级未打开时挂到最深一层已打开祖先卡，导线胶囊负责展开中间层级
+                parentID = workspace.nodes.filter { candidate in
+                    guard !candidate.isSearchCard else { return false }
+                    let base = candidate.path.hasSuffix("/") ? candidate.path : candidate.path + "/"
+                    return parentPath.hasPrefix(base) && candidate.path != parentPath
+                }.max(by: { $0.path.count < $1.path.count })?.id
+            }
             if parentID == node.id { continue }
             if workspace.nodes[i].parentID != parentID {
                 workspace.nodes[i].parentID = parentID
@@ -1765,6 +1775,10 @@ final class CanvasView: NSView, NodeViewDelegate {
             jumpFromMiniMap(p)
             return
         }
+        if let capsule = levelCapsules.first(where: { $0.rect.contains(p) }) {
+            expandIntermediateLevels(parentID: capsule.parentID, childID: capsule.childID, paths: capsule.paths)
+            return
+        }
         // 画布为 flipped 坐标系，NSView.hitTest 使用左下原点，容易命中镜像位置；
         // 直接按 flipped 坐标判断卡片与浮层，确保空白处按下必定启动平移
         let onCard = workspace.nodes.contains { node in
@@ -1775,6 +1789,7 @@ final class CanvasView: NSView, NodeViewDelegate {
             || (!(shortcutOverlayView?.isHidden ?? true) && (shortcutOverlayView?.frame.contains(p) ?? false))
             || (!stagingCard.isHidden && stagingCard.frame.contains(p))
             || (!trashCapsule.isHidden && trashCapsule.frame.contains(p))
+            || levelCapsules.contains { $0.rect.contains(p) }
         if !onCard && !onOverlay {
             if selectionMode || event.modifierFlags.contains(.shift) {
                 selectionStart = p
@@ -1904,6 +1919,7 @@ final class CanvasView: NSView, NodeViewDelegate {
     }
 
     private func drawConnections() {
+        levelCapsules = []
         for node in workspace.nodes {
             guard let pid = node.parentID,
                   let parent = workspace.nodes.first(where: { $0.id == pid }),
@@ -1950,6 +1966,17 @@ final class CanvasView: NSView, NodeViewDelegate {
                 c1 = NSPoint(x: start.x + handle * sign, y: start.y)
                 c2 = NSPoint(x: end.x - handle * sign, y: end.y)
             }
+            let missing = missingIntermediatePaths(parent: parent, child: node)
+            if !missing.isEmpty {
+                let mid = cubicBezierMidpoint(start, c1, c2, end)
+                let label = L10n.fmt("展开 %d 层", missing.count)
+                let font = AppFonts.font(max(10, min(12, 11 * zoom)))
+                let textSize = (label as NSString).size(withAttributes: [.font: font])
+                let cw = max(62, textSize.width + 18)
+                let ch = max(22, 24 * zoom)
+                let rect = NSRect(x: mid.x - cw / 2, y: mid.y - ch / 2, width: cw, height: ch)
+                levelCapsules.append((rect, pid, node.id, missing))
+            }
             let path = NSBezierPath()
             path.move(to: start)
             path.curve(to: end, controlPoint1: c1, controlPoint2: c2)
@@ -1963,6 +1990,72 @@ final class CanvasView: NSView, NodeViewDelegate {
                                  min(3.2, baseWidth * zoom))
             path.stroke()
         }
+        // 省略层级胶囊绘制在全部导线之上，避免被相邻分支覆盖
+        for cap in levelCapsules {
+            let label = L10n.fmt("展开 %d 层", cap.paths.count)
+            let font = AppFonts.font(max(10, min(12, 11 * zoom)))
+            let textSize = (label as NSString).size(withAttributes: [.font: font])
+            let r = cap.rect
+            let pill = NSBezierPath(roundedRect: r, xRadius: r.height / 2, yRadius: r.height / 2)
+            colors.card.withAlphaComponent(0.96).setFill()
+            pill.fill()
+            capsuleBorderColor(for: colors, strong: false).setStroke()
+            pill.lineWidth = 1
+            pill.stroke()
+            (label as NSString).draw(
+                in: NSRect(x: r.minX, y: r.minY + (r.height - textSize.height) / 2,
+                           width: r.width, height: textSize.height),
+                withAttributes: [.font: font, .foregroundColor: colors.primary])
+        }
+    }
+
+    /// 祖先卡与子卡路径之间缺失的目录层级（不含子卡自身目录）
+    private func missingIntermediatePaths(parent: CanvasNode, child: CanvasNode) -> [String] {
+        let parentPath = parent.path.hasSuffix("/") ? parent.path : parent.path + "/"
+        guard child.path.hasPrefix(parentPath), child.path != parent.path else { return [] }
+        let rest = String(child.path.dropFirst(parentPath.count))
+        let components = rest.split(separator: "/").map(String.init)
+        guard components.count > 1 else { return [] }
+        var result: [String] = []
+        var acc = parent.path.hasSuffix("/") ? String(parent.path.dropLast()) : parent.path
+        for comp in components.dropLast() {
+            acc += "/" + comp
+            result.append(acc)
+        }
+        return result
+    }
+
+    private func cubicBezierMidpoint(_ p0: NSPoint, _ c1: NSPoint, _ c2: NSPoint, _ p3: NSPoint) -> NSPoint {
+        let a = (p0.x + 3 * c1.x + 3 * c2.x + p3.x) / 8
+        let b = (p0.y + 3 * c1.y + 3 * c2.y + p3.y) / 8
+        return NSPoint(x: a, y: b)
+    }
+
+    /// 点击导线胶囊：按路径顺序补开中间所有层级卡片，并重新串起父子连线
+    private func expandIntermediateLevels(parentID: UUID, childID: UUID, paths: [String]) {
+        guard !paths.isEmpty else { return }
+        var previousID = parentID
+        for path in paths {
+            let targetID: UUID
+            if let existing = workspace.nodes.first(where: { $0.path == path && !$0.isSearchCard }) {
+                targetID = existing.id
+                if let idx = workspace.nodes.firstIndex(where: { $0.id == targetID }),
+                   workspace.nodes[idx].parentID != previousID {
+                    workspace.nodes[idx].parentID = previousID
+                }
+            } else {
+                targetID = addNode(at: path, parentID: previousID, focusNew: false).id
+            }
+            previousID = targetID
+        }
+        if let idx = workspace.nodes.firstIndex(where: { $0.id == childID }),
+           workspace.nodes[idx].parentID != previousID {
+            workspace.nodes[idx].parentID = previousID
+        }
+        relayout()
+        updateConnections()
+        onDirty?()
+        ensureNodeFullyVisible(childID)
     }
 
     private func miniMapRect() -> NSRect {
