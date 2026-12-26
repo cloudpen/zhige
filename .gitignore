@@ -15,3 +15,6 @@ preview-*.miora
 .swiftpm/
 *.xcuserstate
 *.xcodeproj/xcuserdata/
+
+# 发布镜像
+Zhige.dmg
