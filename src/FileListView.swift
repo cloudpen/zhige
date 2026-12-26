@@ -104,16 +104,26 @@ final class FileListRowView: NSTableRowView {
 
 final class FileListCellView: NSTableCellView {
     let iconView = NSImageView()
+    let thumbnailView = NSImageView()
     let tagDot = NSView()
+    let markDot = NSView()
     let nameLabel = NSTextField(labelWithString: "")
     let sizeLabel = NSTextField(labelWithString: "")
     let dateLabel = NSTextField(labelWithString: "")
     var sizeWidth: CGFloat?
     var dateWidth: CGFloat?
+    var thumbnailMode = false
+    private var currentURL: URL?
+    private static let thumbnailSide: CGFloat = 52
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         iconView.imageScaling = .scaleProportionallyDown
+        thumbnailView.imageScaling = .scaleProportionallyUpOrDown
+        thumbnailView.wantsLayer = true
+        thumbnailView.layer?.cornerRadius = 6
+        thumbnailView.layer?.masksToBounds = true
+        thumbnailView.isHidden = true
         nameLabel.lineBreakMode = .byTruncatingMiddle
         nameLabel.isSelectable = false
         sizeLabel.isSelectable = false
@@ -123,9 +133,14 @@ final class FileListCellView: NSTableCellView {
         tagDot.wantsLayer = true
         tagDot.layer?.cornerRadius = 4
         tagDot.isHidden = true
+        markDot.wantsLayer = true
+        markDot.layer?.cornerRadius = 4
+        markDot.isHidden = true
 
         addSubview(iconView)
+        addSubview(thumbnailView)
         addSubview(tagDot)
+        addSubview(markDot)
         addSubview(nameLabel)
         addSubview(sizeLabel)
         addSubview(dateLabel)
@@ -137,32 +152,98 @@ final class FileListCellView: NSTableCellView {
         super.layout()
         let w = bounds.width
         let h = bounds.height
-        let y = (h - 18) / 2
-        let (nameEnd, sizeEnd) = FileListColumns.boundaries(for: w, sizeWidth: sizeWidth, dateWidth: dateWidth)
-        iconView.frame = NSRect(x: 10, y: y, width: 18, height: 18)
-        tagDot.frame = NSRect(x: 30, y: (h - 7) / 2, width: 7, height: 7)
-        nameLabel.frame = NSRect(x: 41, y: y - 1, width: max(40, nameEnd - 47), height: 20)
-        sizeLabel.frame = NSRect(x: nameEnd + 4, y: y - 1, width: max(30, sizeEnd - nameEnd - 8), height: 20)
-        dateLabel.frame = NSRect(x: sizeEnd + 6, y: y - 1, width: max(40, w - sizeEnd - 12), height: 20)
+        if thumbnailMode {
+            let side = min(Self.thumbnailSide, max(28, h - 14))
+            let ty = (h - side) / 2
+            thumbnailView.frame = NSRect(x: 10, y: ty, width: side, height: side)
+            markDot.frame = NSRect(x: 10 + side - 9, y: ty + 2, width: 8, height: 8)
+            let textX = 10 + side + 11
+            let textW = max(40, w - textX - 10)
+            nameLabel.frame = NSRect(x: textX, y: h / 2 - 20, width: textW, height: 19)
+            let sizeW = min(64, max(28, textW * 0.34))
+            sizeLabel.frame = NSRect(x: textX, y: h / 2 + 2, width: sizeW, height: 16)
+            sizeLabel.alignment = .left
+            dateLabel.frame = NSRect(x: textX + sizeW + 8, y: h / 2 + 2,
+                                     width: max(30, w - (textX + sizeW + 8) - 10), height: 16)
+            iconView.frame = .zero
+            tagDot.frame = .zero
+        } else {
+            let y = (h - 18) / 2
+            let (nameEnd, sizeEnd) = FileListColumns.boundaries(for: w, sizeWidth: sizeWidth, dateWidth: dateWidth)
+            iconView.frame = NSRect(x: 10, y: y, width: 18, height: 18)
+            tagDot.frame = NSRect(x: 30, y: (h - 7) / 2, width: 7, height: 7)
+            nameLabel.frame = NSRect(x: 41, y: y - 1, width: max(40, nameEnd - 47), height: 20)
+            sizeLabel.frame = NSRect(x: nameEnd + 4, y: y - 1, width: max(30, sizeEnd - nameEnd - 8), height: 20)
+            sizeLabel.alignment = .right
+            dateLabel.frame = NSRect(x: sizeEnd + 6, y: y - 1, width: max(40, w - sizeEnd - 12), height: 20)
+            thumbnailView.frame = .zero
+            markDot.frame = .zero
+        }
     }
 
-    func apply(_ entry: FileEntry, colors: ThemeColors, selected: Bool) {
-        iconView.image = IconCache.shared.icon(for: entry.url, isDirectory: entry.isDirectory)
-        if FinderColors.enabled, let tagColor = FinderColors.primaryColor(for: entry.url) {
-            tagDot.isHidden = false
-            tagDot.layer?.backgroundColor = tagColor.cgColor
-        } else {
-            tagDot.isHidden = true
+    func apply(_ entry: FileEntry, colors: ThemeColors, selected: Bool,
+               thumbnailMode: Bool = false, mark: String? = nil) {
+        if self.thumbnailMode != thumbnailMode {
+            self.thumbnailMode = thumbnailMode
+            needsLayout = true
         }
-        nameLabel.stringValue = entry.name
-        nameLabel.font = AppFonts.font(13.5, weight: .regular)
-        nameLabel.textColor = colors.primary
+        currentURL = entry.url
+        let markColor: NSColor? = mark == "todo" ? .systemOrange : (mark == "done" ? .systemGreen : nil)
+        let nameFont = AppFonts.font(thumbnailMode ? 12.5 : 13.5, weight: .regular)
+        let attributed = NSMutableAttributedString()
+        if let markColor {
+            attributed.append(NSAttributedString(string: mark == "done" ? "✓ " : "● ", attributes: [
+                .font: nameFont, .foregroundColor: markColor
+            ]))
+        }
+        let para = NSMutableParagraphStyle()
+        para.lineBreakMode = .byTruncatingMiddle
+        attributed.append(NSAttributedString(string: entry.name, attributes: [
+            .font: nameFont, .foregroundColor: colors.primary, .paragraphStyle: para
+        ]))
+        nameLabel.attributedStringValue = attributed
+        nameLabel.font = nameFont
         sizeLabel.stringValue = entry.isDirectory ? "--" : (entry.size.map { Formatters.byteCount($0) } ?? "--")
-        sizeLabel.font = AppFonts.font(11.5)
+        sizeLabel.font = AppFonts.font(thumbnailMode ? 10.5 : 11.5)
         sizeLabel.textColor = colors.secondary
         dateLabel.stringValue = entry.modified.map { Formatters.absoluteDate($0) } ?? ""
-        dateLabel.font = AppFonts.font(11.5)
+        dateLabel.font = AppFonts.font(thumbnailMode ? 10.5 : 11.5)
         dateLabel.textColor = colors.secondary
+
+        if thumbnailMode {
+            iconView.isHidden = true
+            tagDot.isHidden = true
+            thumbnailView.isHidden = false
+            thumbnailView.layer?.backgroundColor = colors.rowHover.cgColor
+            if entry.isDirectory {
+                thumbnailView.image = ThumbnailCache.shared.icon(for: entry.url, isDirectory: true, size: 50)
+            } else {
+                let cached = ThumbnailCache.shared.request(for: entry.url, size: 56) { [weak self] image in
+                    guard let self, let image, self.thumbnailMode,
+                          self.currentURL?.path == entry.url.path else { return }
+                    self.thumbnailView.image = image
+                }
+                thumbnailView.image = cached
+                    ?? ThumbnailCache.shared.icon(for: entry.url, isDirectory: false, size: 50)
+            }
+            if let markColor {
+                markDot.isHidden = false
+                markDot.layer?.backgroundColor = markColor.cgColor
+            } else {
+                markDot.isHidden = true
+            }
+        } else {
+            iconView.isHidden = false
+            iconView.image = IconCache.shared.icon(for: entry.url, isDirectory: entry.isDirectory)
+            thumbnailView.isHidden = true
+            markDot.isHidden = true
+            if FinderColors.enabled, let tagColor = FinderColors.primaryColor(for: entry.url) {
+                tagDot.isHidden = false
+                tagDot.layer?.backgroundColor = tagColor.cgColor
+            } else {
+                tagDot.isHidden = true
+            }
+        }
     }
 }
 
@@ -489,6 +570,23 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     var sizeWidth: CGFloat? = nil
     var dateWidth: CGFloat? = nil
     var nameQuery: String = ""
+    /// 缩略图视图：以更高的行高展示图片 / 视频封面 / PDF 首页
+    var thumbnailMode: Bool = false {
+        didSet {
+            guard oldValue != thumbnailMode else { return }
+            applyThumbnailMode()
+        }
+    }
+    /// 只读卡片（压缩包缓存）拒绝拖入
+    var rejectsDrops: Bool = false
+    /// 文件轻量标记（绝对路径 → "todo" / "done"）
+    var fileMarks: [String: String] = [:] {
+        didSet { if oldValue != fileMarks { tableView.reloadData() } }
+    }
+    var onSetFileMarks: (([URL], String?) -> Void)?
+    /// 拖拽悬停时实时回调落点预览（urls、目标目录、是否复制、风险、是否来自待放置）
+    var onDropPreview: (([URL], URL, Bool, DropRisk, Bool) -> Void)?
+    var onDropPreviewEnd: (() -> Void)?
     /// 已打开子卡片的目录路径 → 分支色（用于行高亮与导线取色一致）
     var openBranchColors: [String: NSColor] = [:] {
         didSet { tableView.reloadData() }
@@ -508,6 +606,7 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     let headerBar: FileListHeaderView
     let nameFilterField = NSSearchField()
     private var nameFilterHeight: NSLayoutConstraint?
+    private var headerHeight: NSLayoutConstraint?
     let scrollView = NSScrollView()
     let tableView = FileListTableView()
     private let mainColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(rawValue: "main"))
@@ -579,11 +678,13 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         addSubview(scrollView)
         let filterHeight = nameFilterField.heightAnchor.constraint(equalToConstant: 0)
         nameFilterHeight = filterHeight
+        let headerH = headerBar.heightAnchor.constraint(equalToConstant: 32)
+        headerHeight = headerH
         NSLayoutConstraint.activate([
             headerBar.topAnchor.constraint(equalTo: topAnchor),
             headerBar.leadingAnchor.constraint(equalTo: leadingAnchor),
             headerBar.trailingAnchor.constraint(equalTo: trailingAnchor),
-            headerBar.heightAnchor.constraint(equalToConstant: 32),
+            headerH,
 
             nameFilterField.topAnchor.constraint(equalTo: headerBar.bottomAnchor),
             nameFilterField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
@@ -629,6 +730,7 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         tableView.onDragEnd = { [weak self] in
             self?.setDropTargetRow(-1)
             self?.onDragHover?(false)
+            self?.onDropPreviewEnd?()
         }
         let menu = NSMenu()
         menu.delegate = self
@@ -641,6 +743,13 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         mainColumn.width = 456
         mainColumn.resizingMask = NSTableColumn.ResizingOptions.autoresizingMask
         tableView.addTableColumn(mainColumn)
+
+        // 恢复已保存的缩略图模式（此时高度约束已建立）
+        if thumbnailMode {
+            headerBar.isHidden = true
+            headerHeight?.constant = 0
+            tableView.rowHeight = 70
+        }
 
         if !isExternalMode {
             let w = DirectoryWatcher(path: directoryURL.path)
@@ -697,7 +806,18 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     /// 完整展示列头、名称筛选栏和所有条目所需的精确高度
     var requiredListHeight: CGFloat {
         let filter = nameFilterField.isHidden ? 0 : (nameFilterHeight?.constant ?? 0)
-        return 32 + filter + CGFloat(entries.count) * tableView.rowHeight
+        let header: CGFloat = thumbnailMode ? 0 : 32
+        return header + filter + CGFloat(entries.count) * tableView.rowHeight
+    }
+
+    /// 切换缩略图 / 列表模式：隐藏表头、调整行高并重载，让卡片重新适配高度
+    private func applyThumbnailMode() {
+        tableView.rowHeight = thumbnailMode ? 70 : 30
+        headerBar.isHidden = thumbnailMode
+        headerHeight?.constant = thumbnailMode ? 0 : 32
+        needsLayout = true
+        tableView.reloadData()
+        delegate?.fileListViewDidChange(self)
     }
 
     func setFilter(_ kind: FileFilterKind, ext: String? = nil, notify: Bool = false) {
@@ -888,7 +1008,8 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         }()
         cell.sizeWidth = sizeWidth
         cell.dateWidth = dateWidth
-        cell.apply(entries[row], colors: colors, selected: tableView.selectedRowIndexes.contains(row))
+        cell.apply(entries[row], colors: colors, selected: tableView.selectedRowIndexes.contains(row),
+                   thumbnailMode: thumbnailMode, mark: fileMarks[entries[row].url.path])
         return cell
     }
 
@@ -999,30 +1120,53 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     }
 
     private func validateDrop(_ info: NSDraggingInfo, row: Int) -> NSDragOperation {
-        guard !isExternalMode else { return [] }
-        let (urls, _, _) = draggedURLs(from: info)
-        guard !urls.isEmpty else { setDropTargetRow(-1); return [] }
+        let (urls, _, staged) = draggedURLs(from: info)
+        let optionCopy = NSEvent.modifierFlags.contains(.option)
+        let fromStaging = !staged.isEmpty
+        if isExternalMode {
+            if !urls.isEmpty {
+                onDropPreview?(urls, directoryURL, optionCopy, .readOnlySearchCard, fromStaging)
+            }
+            return []
+        }
+        if rejectsDrops {
+            if !urls.isEmpty {
+                onDropPreview?(urls, directoryURL, optionCopy, .readOnlyArchive, fromStaging)
+            }
+            return []
+        }
+        guard !urls.isEmpty else {
+            setDropTargetRow(-1)
+            onDropPreviewEnd?()
+            return []
+        }
         let dest = dropDirectory(forRow: row)
         let invalid = urls.contains { url in
             let prefix = url.path.hasSuffix("/") ? url.path : url.path + "/"
             return dest.path == url.path || dest.path.hasPrefix(prefix)
         }
-        guard !invalid else { setDropTargetRow(-1); return [] }
-        let op: NSDragOperation = NSEvent.modifierFlags.contains(.option)
+        guard !invalid else {
+            setDropTargetRow(-1)
+            onDropPreviewEnd?()
+            return []
+        }
+        let op: NSDragOperation = optionCopy
             ? .copy
             : (info.draggingSourceOperationMask.contains(.move) ? .move : .copy)
         setDropTargetRow(dest.path == directoryURL.path ? -1 : row)
+        onDropPreview?(urls, dest, op == .copy, DropSafety.risk(for: dest), fromStaging)
         return op
     }
 
     private func acceptDrop(_ info: NSDraggingInfo, row: Int) -> Bool {
-        guard !isExternalMode else { return false }
+        guard !isExternalMode, !rejectsDrops else { return false }
         let (urls, source, staged) = draggedURLs(from: info)
         guard !urls.isEmpty else { setDropTargetRow(-1); return false }
         let dest = dropDirectory(forRow: row)
         let copy = NSEvent.modifierFlags.contains(.option)
         delegate?.fileListView(self, didDropURLs: urls, into: dest, from: source, stagedIDs: staged, copy: copy)
         setDropTargetRow(-1)
+        onDropPreviewEnd?()
         return true
     }
 
@@ -1072,11 +1216,32 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
         add("粘贴".localized, #selector(pasteHere), keyEquivalent: "v", enabled: !clipboardFileURLs().isEmpty)
         add("加入待放置".localized, #selector(stageSelected), enabled: hasTarget)
+
+        let markMenu = NSMenu(title: "标记".localized)
+        let currentMarks = Set(urls.map { fileMarks[$0.path] ?? "" })
+        func addMark(_ title: String, _ value: String?) {
+            let item = NSMenuItem(title: title, action: #selector(markSelected(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = value ?? ""
+            item.isEnabled = hasTarget
+            if hasTarget, currentMarks == [value ?? ""] { item.state = .on }
+            markMenu.addItem(item)
+        }
+        addMark("标记为待处理".localized, "todo")
+        addMark("标记为已处理".localized, "done")
+        markMenu.addItem(NSMenuItem.separator())
+        addMark("清除标记".localized, nil)
+        let markItem = NSMenuItem(title: "标记".localized, action: nil, keyEquivalent: "")
+        markItem.submenu = markMenu
+        markItem.isEnabled = hasTarget
+        menu.addItem(markItem)
         menu.addItem(NSMenuItem.separator())
 
         add("新建文件夹".localized, #selector(newFolderHere))
         add(urls.count > 1 ? L10n.fmt("压缩 %@ 项", String(urls.count)) : "压缩".localized,
             #selector(compressSelected), enabled: hasTarget)
+        add(urls.count > 1 ? L10n.fmt("打包并分享 %@ 项…", String(urls.count)) : "分享…".localized,
+            #selector(shareSelected), enabled: hasTarget)
         add("在卡片中展开".localized, #selector(browseArchivesInCard), enabled: !archives.isEmpty)
         add("解压缩到此处".localized, #selector(extractSelected), enabled: !archives.isEmpty)
         add("重命名".localized, #selector(renameSelected), keyEquivalent: "\r", enabled: urls.count == 1)
@@ -1173,6 +1338,19 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         let urls = targetURLs()
         guard !urls.isEmpty else { return }
         delegate?.fileListView(self, didStageURLs: urls)
+    }
+
+    @objc private func markSelected(_ sender: NSMenuItem) {
+        let urls = targetURLs()
+        guard !urls.isEmpty else { return }
+        let raw = sender.representedObject as? String ?? ""
+        onSetFileMarks?(urls, raw.isEmpty ? nil : raw)
+    }
+
+    @objc private func shareSelected() {
+        let urls = targetURLs()
+        guard !urls.isEmpty else { return }
+        ShareSupport.share(urls: urls, from: self)
     }
 
     @objc private func revealSelected() {

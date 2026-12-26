@@ -239,6 +239,8 @@ struct CanvasNode: Codable, Identifiable {
     /// 卡片便签与标记色（仅存于应用侧车配置，不写入磁盘目录）
     var note: String = ""
     var noteColor: String = ""
+    /// 卡片是否以缩略图视图展示文件列表（图片 / 视频封面 / PDF 首页直接可见）
+    var thumbnailMode: Bool = false
 
     var isSearchCard: Bool { searchQuery != nil }
 
@@ -264,7 +266,7 @@ struct CanvasNode: Codable, Identifiable {
         case id, path, x, y, colorIndex, parentID, pinned, width, height
         case filterKind, filterExtension, sizeColumnWidth, dateColumnWidth
         case searchQuery, searchScope, searchRoots, includeContent, minimized, autoHeight
-        case note, noteColor, archivePath
+        case note, noteColor, archivePath, thumbnailMode
     }
 
     init(from decoder: Decoder) throws {
@@ -291,6 +293,7 @@ struct CanvasNode: Codable, Identifiable {
         note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
         noteColor = try c.decodeIfPresent(String.self, forKey: .noteColor) ?? ""
         archivePath = try c.decodeIfPresent(String.self, forKey: .archivePath)
+        thumbnailMode = try c.decodeIfPresent(Bool.self, forKey: .thumbnailMode) ?? false
     }
 }
 
@@ -323,6 +326,8 @@ struct Workspace: Codable {
     var name: String = "Workspace 1"
     var nodes: [CanvasNode] = []
     var cardNotes: [String: CardNoteData] = [:]
+    /// 文件轻量标记（按文件绝对路径保存）：值 "todo" 待处理 / "done" 已处理，仅存于工作区
+    var fileMarks: [String: String] = [:]
     /// 待放置中转项（按工作区隔离，仅记录源路径引用）
     var stagingItems: [StagingItem] = []
     var stagingCollapsed: Bool = false
@@ -347,7 +352,7 @@ struct Workspace: Codable {
     init() {}
 
     enum CodingKeys: String, CodingKey {
-        case id, name, nodes, cardNotes, stagingItems, stagingCollapsed
+        case id, name, nodes, cardNotes, fileMarks, stagingItems, stagingCollapsed
         case panX, panY, zoom, layoutMode, appearance, theme, cardPalette, pattern
         case canvasBackground, customCanvasColor
         case tintSubfolders, allowFinderColors, favorites, recents, sortField, sortAscending, updatedAt
@@ -359,6 +364,7 @@ struct Workspace: Codable {
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Workspace 1"
         nodes = try c.decodeIfPresent([CanvasNode].self, forKey: .nodes) ?? []
         cardNotes = try c.decodeIfPresent([String: CardNoteData].self, forKey: .cardNotes) ?? [:]
+        fileMarks = try c.decodeIfPresent([String: String].self, forKey: .fileMarks) ?? [:]
         stagingItems = try c.decodeIfPresent([StagingItem].self, forKey: .stagingItems) ?? []
         stagingCollapsed = try c.decodeIfPresent(Bool.self, forKey: .stagingCollapsed) ?? false
         // 兼容旧版：将节点上的便签迁移到按路径保存的侧车表

@@ -287,6 +287,18 @@ final class RemoteConnectionManager {
         return nil
     }
 
+    /// 若路径位于某个「SSH/rsync 本地镜像」内，返回对应连接（移动/复制不会自动同步到服务器）
+    func mirrorConnection(forPath path: String) -> RemoteConnection? {
+        for (id, session) in sessions where session.isConnected && session.mode == .sftpMirror {
+            let p = path.hasSuffix("/") ? path : path + "/"
+            let root = session.localPath.hasSuffix("/") ? session.localPath : session.localPath + "/"
+            if path == session.localPath || p.hasPrefix(root) {
+                return configuredConnections.first(where: { $0.id == id })
+            }
+        }
+        return nil
+    }
+
     /// 由 MainWindowController 注入当前已保存的连接列表
     var configuredConnections: [RemoteConnection] = []
 

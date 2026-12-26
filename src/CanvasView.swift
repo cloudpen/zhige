@@ -330,7 +330,9 @@ final class CanvasView: NSView, NodeViewDelegate {
             searchRoots: node.searchRoots,
             includeContent: node.includeContent,
             pinned: node.pinned,
-            archivePath: node.archivePath
+            archivePath: node.archivePath,
+            thumbnailMode: node.thumbnailMode,
+            fileMarks: workspace.fileMarks
         )
         view.delegate = self
         view.zoomScale = zoom
@@ -946,19 +948,39 @@ final class CanvasView: NSView, NodeViewDelegate {
         needsDisplay = true
     }
 
-    /// 目录改名或移动后，同步按路径保存的便签键
+    /// 目录改名或移动后，同步按路径保存的便签键与文件标记
     private func migrateCardNotes(_ relocations: [(from: String, to: String)]) {
-        guard !relocations.isEmpty, !workspace.cardNotes.isEmpty else { return }
-        var migrated: [String: CardNoteData] = [:]
-        for (path, note) in workspace.cardNotes {
-            var newPath = path
-            for (from, to) in relocations where path == from || path.hasPrefix(from + "/") {
-                newPath = to + path.dropFirst(from.count)
-                break
+        guard !relocations.isEmpty else { return }
+        if !workspace.cardNotes.isEmpty {
+            var migrated: [String: CardNoteData] = [:]
+            for (path, note) in workspace.cardNotes {
+                var newPath = path
+                for (from, to) in relocations where path == from || path.hasPrefix(from + "/") {
+                    newPath = to + path.dropFirst(from.count)
+                    break
+                }
+                migrated[newPath] = note
             }
-            migrated[newPath] = note
+            workspace.cardNotes = migrated
         }
-        workspace.cardNotes = migrated
+        if !workspace.fileMarks.isEmpty {
+            var migrated: [String: String] = [:]
+            for (path, mark) in workspace.fileMarks {
+                var newPath = path
+                for (from, to) in relocations where path == from || path.hasPrefix(from + "/") {
+                    newPath = to + path.dropFirst(from.count)
+                    break
+                }
+                migrated[newPath] = mark
+            }
+            workspace.fileMarks = migrated
+            syncFileMarksToViews()
+        }
+    }
+
+    private func syncFileMarksToViews() {
+        let marks = workspace.fileMarks
+        for view in nodeViews.values { view.updateFileMarks(marks) }
     }
 
     /// 撤销/重做后同步已打开卡片的路径、父子连线与列表内容
@@ -1951,10 +1973,31 @@ final class CanvasView: NSView, NodeViewDelegate {
 
     func nodeView(_ view: NodeView, didDropFiles urls: [URL], into dest: URL,
                   from sourceNodeID: UUID?, stagedIDs: [UUID], copy: Bool) {
+        guard !view.isArchiveCard, !view.isSearchCard else { return }
+        let risk = DropSafety.risk(for: dest)
+        let riskNote = DropSafety.confirmNote(for: risk)
+        let destName = dest.path == "/" ? "Macintosh HD"
+            : (dest.lastPathComponent.isEmpty ? dest.path : dest.lastPathComponent)
+
         if !stagedIDs.isEmpty {
-            placeStaging(ids: stagedIDs, into: dest)
+            let place = { [weak self] in self?.placeStaging(ids: stagedIDs, into: dest) }
+            guard risk.isWarning else { place(); return }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = L10n.fmt("确定将 %@ 个待放置项移动到“%@”吗？",
+                                         String(stagedIDs.count), destName)
+            alert.informativeText = ["移动后原位置不再保留这些项目。".localized, riskNote]
+                .compactMap { $0 }.joined(separator: "\n\n")
+            alert.addButton(withTitle: "取消".localized)
+            alert.addButton(withTitle: "移动".localized)
+            // 延迟到下一次事件循环弹出，避免与拖拽会话冲突
+            DispatchQueue.main.async {
+                guard alert.runModal() == .alertSecondButtonReturn else { return }
+                place()
+            }
             return
         }
+
         let perform: ([URL]) -> Void = { [weak self] items in
             guard let self = self else { return }
             // 目录被移动时同步改写已打开卡片及其子卡片的路径，避免卡片指向失效位置
@@ -1976,6 +2019,7 @@ final class CanvasView: NSView, NodeViewDelegate {
                 relocations.removeAll { failedPaths.contains($0.from) }
             }
             if !relocations.isEmpty {
+                self.migrateCardNotes(relocations)
                 for i in self.workspace.nodes.indices {
                     var path = self.workspace.nodes[i].path
                     for (from, to) in relocations where path == from || path.hasPrefix(from + "/") {
@@ -1987,6 +2031,7 @@ final class CanvasView: NSView, NodeViewDelegate {
                     self.nodeViews[self.workspace.nodes[i].id]?.updateNodeURL(URL(fileURLWithPath: path))
                 }
             }
+            self.syncFileMarksToViews()
             self.syncNodeRelations()
             self.refreshAll()
             self.relayout()
@@ -2000,7 +2045,23 @@ final class CanvasView: NSView, NodeViewDelegate {
             self.delegate?.canvasViewDidChange(self)
             self.onDirty?()
         }
-        guard !copy else { perform(urls); return }
+
+        if copy {
+            guard let riskNote else { perform(urls); return }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = L10n.fmt("确定将 %@ 个项目复制到“%@”吗？",
+                                         String(urls.count), destName)
+            alert.informativeText = riskNote
+            alert.addButton(withTitle: "取消".localized)
+            alert.addButton(withTitle: "复制".localized)
+            DispatchQueue.main.async {
+                guard alert.runModal() == .alertSecondButtonReturn else { return }
+                perform(urls)
+            }
+            return
+        }
+
         let moving = urls.filter { url in
             guard url.deletingLastPathComponent().path != dest.path else { return false }
             let prefix = url.path.hasSuffix("/") ? url.path : url.path + "/"
@@ -2010,9 +2071,10 @@ final class CanvasView: NSView, NodeViewDelegate {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = moving.count == 1
-            ? L10n.fmt("确定将“%@”移动到“%@”吗？", String(moving[0].lastPathComponent), String(dest.lastPathComponent))
-            : L10n.fmt("确定将 %@ 个项目移动到“%@”吗？", String(moving.count), String(dest.lastPathComponent))
-        alert.informativeText = "移动后原位置不再保留这些项目。".localized
+            ? L10n.fmt("确定将“%@”移动到“%@”吗？", String(moving[0].lastPathComponent), destName)
+            : L10n.fmt("确定将 %@ 个项目移动到“%@”吗？", String(moving.count), destName)
+        alert.informativeText = ["移动后原位置不再保留这些项目。".localized, riskNote]
+            .compactMap { $0 }.joined(separator: "\n\n")
         alert.addButton(withTitle: "取消".localized)
         alert.addButton(withTitle: "移动".localized)
         // 延迟到下一次事件循环弹出，避免与拖拽会话冲突
@@ -2020,6 +2082,27 @@ final class CanvasView: NSView, NodeViewDelegate {
             guard alert.runModal() == .alertSecondButtonReturn else { return }
             perform(moving)
         }
+    }
+
+    func nodeView(_ view: NodeView, didSetFileMarks urls: [URL], mark: String?) {
+        guard !urls.isEmpty else { return }
+        for url in urls {
+            if let mark {
+                workspace.fileMarks[url.path] = mark
+            } else {
+                workspace.fileMarks.removeValue(forKey: url.path)
+            }
+        }
+        syncFileMarksToViews()
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+    }
+
+    func nodeView(_ view: NodeView, didToggleThumbnailMode enabled: Bool) {
+        guard let idx = workspace.nodes.firstIndex(where: { $0.id == view.nodeID }) else { return }
+        workspace.nodes[idx].thumbnailMode = enabled
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
     }
 
     func nodeViewDidChange(_ view: NodeView) {

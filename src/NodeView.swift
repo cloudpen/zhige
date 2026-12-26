@@ -24,6 +24,8 @@ protocol NodeViewDelegate: AnyObject {
     func nodeViewDidTogglePin(_ view: NodeView)
     func nodeViewDidRequestCardMenu(_ view: NodeView)
     func nodeViewDidRequestEditNote(_ view: NodeView)
+    func nodeView(_ view: NodeView, didSetFileMarks urls: [URL], mark: String?)
+    func nodeView(_ view: NodeView, didToggleThumbnailMode enabled: Bool)
 }
 
 final class CardHeaderView: NSView {
@@ -35,6 +37,7 @@ final class CardHeaderView: NSView {
     private var restoreButton = NSButton()
     private let minimizeButton = NSButton()
     private let filterButton = NSButton()
+    private let thumbnailButton = NSButton()
     private let refreshButton = NSButton()
     private let pinButton = NSButton()
     let noteButton = NSButton()
@@ -118,6 +121,23 @@ final class CardHeaderView: NSView {
         filterButton.translatesAutoresizingMaskIntoConstraints = false
         addSubview(filterButton)
 
+        thumbnailButton.bezelStyle = .inline
+        thumbnailButton.isBordered = false
+        thumbnailButton.wantsLayer = true
+        thumbnailButton.layer?.cornerRadius = 5
+        thumbnailButton.toolTip = "切换为缩略图".localized
+        if let sym = NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: "缩略图视图".localized) {
+            thumbnailButton.image = sym
+            thumbnailButton.imageScaling = .scaleProportionallyDown
+        } else {
+            thumbnailButton.title = "▦"
+            thumbnailButton.font = AppFonts.font(11)
+        }
+        thumbnailButton.target = self
+        thumbnailButton.action = #selector(thumbnailTapped)
+        thumbnailButton.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(thumbnailButton)
+
         refreshButton.bezelStyle = .inline
         refreshButton.isBordered = false
         refreshButton.toolTip = "重新检索".localized
@@ -191,7 +211,12 @@ final class CardHeaderView: NSView {
             restoreButton.widthAnchor.constraint(equalToConstant: 22),
             restoreButton.heightAnchor.constraint(equalToConstant: 22),
 
-            noteButton.trailingAnchor.constraint(equalTo: filterButton.leadingAnchor, constant: -2),
+            thumbnailButton.trailingAnchor.constraint(equalTo: filterButton.leadingAnchor, constant: -2),
+            thumbnailButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            thumbnailButton.widthAnchor.constraint(equalToConstant: 22),
+            thumbnailButton.heightAnchor.constraint(equalToConstant: 22),
+
+            noteButton.trailingAnchor.constraint(equalTo: thumbnailButton.leadingAnchor, constant: -2),
             noteButton.centerYAnchor.constraint(equalTo: centerYAnchor),
             noteButton.widthAnchor.constraint(equalToConstant: 22),
             noteButton.heightAnchor.constraint(equalToConstant: 22),
@@ -236,6 +261,22 @@ final class CardHeaderView: NSView {
         refreshButton.contentTintColor = color
         pinButton.contentTintColor = pinned ? NSColor.controlAccentColor : color
         noteButton.contentTintColor = owner?.noteHasContent == true ? (owner?.noteAccent ?? color) : color
+        updateThumbnailState(owner?.fileList.thumbnailMode ?? false)
+    }
+
+    func updateThumbnailState(_ enabled: Bool) {
+        let active = owner?.branchColor ?? NSColor.controlAccentColor
+        let idle = owner?.colors.secondary ?? NSColor.secondaryLabelColor
+        let symbol = enabled ? "list.bullet" : "square.grid.2x2"
+        let tip = enabled ? "切换为列表".localized : "切换为缩略图".localized
+        thumbnailButton.toolTip = tip
+        if let sym = NSImage(systemSymbolName: symbol, accessibilityDescription: tip) {
+            thumbnailButton.image = sym
+            thumbnailButton.imageScaling = .scaleProportionallyDown
+        }
+        thumbnailButton.contentTintColor = enabled ? active : idle
+        thumbnailButton.layer?.backgroundColor = enabled
+            ? active.withAlphaComponent(0.16).cgColor : NSColor.clear.cgColor
     }
 
     var pinned: Bool = false {
@@ -265,6 +306,10 @@ final class CardHeaderView: NSView {
     @objc private func filterTapped() {
         guard let owner = owner else { return }
         owner.fileList.popUpFilterMenu(from: filterButton)
+    }
+
+    @objc private func thumbnailTapped() {
+        owner?.toggleThumbnailMode()
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -366,6 +411,44 @@ final class CardResizeHandleView: NSView {
     }
 }
 
+/// 拖拽悬停时的落点预览胶囊：显示「将移动 / 复制 / 放置 N 项到目标」
+final class DropPreviewView: NSView {
+    private var text: String = ""
+    private var warning = false
+    private var colors: ThemeColors?
+    private var accent: NSColor = .controlAccentColor
+
+    override var isFlipped: Bool { true }
+
+    func present(text: String, warning: Bool, colors: ThemeColors, accent: NSColor) {
+        self.text = text
+        self.warning = warning
+        self.colors = colors
+        self.accent = accent
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let colors, !text.isEmpty else { return }
+        let r = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: r, xRadius: r.height / 2, yRadius: r.height / 2)
+        let fill = warning ? NSColor.systemOrange.withAlphaComponent(0.16) : colors.cardHeader.withAlphaComponent(0.97)
+        fill.setFill()
+        path.fill()
+        (warning ? NSColor.systemOrange.withAlphaComponent(0.85) : accent.withAlphaComponent(0.50)).setStroke()
+        path.lineWidth = 1
+        path.stroke()
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: AppFonts.font(11.5, weight: .medium),
+            .foregroundColor: warning ? NSColor.systemOrange : colors.primary
+        ]
+        let ns = text as NSString
+        let size = ns.size(withAttributes: attrs)
+        ns.draw(at: NSPoint(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2),
+                withAttributes: attrs)
+    }
+}
+
 final class NodeView: NSView, FileListViewDelegate {
     let nodeID: UUID
     var nodeURL: URL
@@ -430,13 +513,16 @@ final class NodeView: NSView, FileListViewDelegate {
     static let minCardHeight: CGFloat = 240
 
     private let resizeHandle = CardResizeHandleView()
+    private let dropPreview = DropPreviewView()
+    private var dropPreviewWidth: NSLayoutConstraint!
 
     init(nodeID: UUID, url: URL, color: NSColor, colors: ThemeColors, sortField: SortField, ascending: Bool,
          filterKind: FileFilterKind = .all, filterExtension: String? = nil,
          sizeWidth: CGFloat? = nil, dateWidth: CGFloat? = nil,
          size: NSSize = NSSize(width: cardWidth, height: cardHeight),
          searchQuery: String? = nil, searchScope: String? = nil, searchRoots: [String] = [],
-         includeContent: Bool = false, pinned: Bool = false, archivePath: String? = nil) {
+         includeContent: Bool = false, pinned: Bool = false, archivePath: String? = nil,
+         thumbnailMode: Bool = false, fileMarks: [String: String] = [:]) {
         self.nodeID = nodeID
         self.nodeURL = url
         self.branchColor = color
@@ -451,6 +537,8 @@ final class NodeView: NSView, FileListViewDelegate {
         self.fileList = FileListView(nodeID: nodeID, directoryURL: url, colors: colors,
                                      accent: color, filterKind: filterKind, filterExtension: filterExtension,
                                      sizeWidth: sizeWidth, dateWidth: dateWidth, externalEntries: external)
+        self.fileList.thumbnailMode = thumbnailMode
+        self.fileList.fileMarks = fileMarks
         self.fileList.sortField = sortField
         self.fileList.sortAscending = ascending
         if searchQuery == nil { self.fileList.reload() }
@@ -478,6 +566,9 @@ final class NodeView: NSView, FileListViewDelegate {
         addSubview(noteBar)
         addSubview(fileList)
         addSubview(resizeHandle)
+        dropPreview.translatesAutoresizingMaskIntoConstraints = false
+        dropPreview.isHidden = true
+        addSubview(dropPreview)
         let noteHeight = noteBar.heightAnchor.constraint(equalToConstant: 0)
         noteBarHeightConstraint = noteHeight
         NSLayoutConstraint.activate([
@@ -498,10 +589,29 @@ final class NodeView: NSView, FileListViewDelegate {
             resizeHandle.widthAnchor.constraint(equalToConstant: 22),
             resizeHandle.heightAnchor.constraint(equalToConstant: 22)
         ])
+        dropPreviewWidth = dropPreview.widthAnchor.constraint(equalToConstant: 160)
+        NSLayoutConstraint.activate([
+            dropPreview.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 8),
+            dropPreview.centerXAnchor.constraint(equalTo: centerXAnchor),
+            dropPreview.heightAnchor.constraint(equalToConstant: 26),
+            dropPreviewWidth
+        ])
         fileList.delegate = self
         fileList.zoomScale = zoomScale
+        fileList.rejectsDrops = isArchiveCard
         fileList.onDragHover = { [weak self] on in self?.highlighted = on }
         fileList.onFilterStateChanged = { [weak self] in self?.syncFilterButton() }
+        fileList.onSetFileMarks = { [weak self] urls, mark in
+            guard let self else { return }
+            self.delegate?.nodeView(self, didSetFileMarks: urls, mark: mark)
+        }
+        fileList.onDropPreview = { [weak self] urls, dest, copy, risk, staged in
+            guard let self else { return }
+            let resolved: DropRisk = self.isArchiveCard ? .readOnlyArchive
+                : (self.isSearchCard ? .readOnlySearchCard : risk)
+            self.showDropPreview(urls: urls, dest: dest, copy: copy, risk: resolved, staged: staged)
+        }
+        fileList.onDropPreviewEnd = { [weak self] in self?.hideDropPreview() }
         noteBar.colors = colors
         itemCount = fileList.entries.count
         header.updateSearchCardState(isSearchCard, pinned: isPinned)
@@ -612,7 +722,7 @@ final class NodeView: NSView, FileListViewDelegate {
 
         // 按左右按钮实际占位预留安全区，标题与计数作为一个整体居中，避免与按钮或彼此重叠
         let leftReserve: CGFloat = 8 + 22 + 4 + 20 + 4 + 22
-        let rightReserve: CGFloat = 6 + 24 + 2 + 22 + (isSearchCard ? 2 + 22 + 2 + 22 : 0)
+        let rightReserve: CGFloat = 6 + 24 + 2 + 24 + 2 + 22 + (isSearchCard ? 2 + 22 + 2 + 22 : 0)
         let available = max(60, view.bounds.width - leftReserve - rightReserve - 16)
         let maxTitleW = max(40, available - 16 - 6 - 8 - cw)
         let nsTitle = title as NSString
@@ -657,6 +767,82 @@ final class NodeView: NSView, FileListViewDelegate {
         nodeURL = url
         fileList.directoryURL = url
         fileList.reload()
+    }
+
+    // MARK: - 缩略图视图与文件标记
+
+    func toggleThumbnailMode() {
+        fileList.thumbnailMode.toggle()
+        header.updateThumbnailState(fileList.thumbnailMode)
+        delegate?.nodeView(self, didToggleThumbnailMode: fileList.thumbnailMode)
+    }
+
+    func updateFileMarks(_ marks: [String: String]) {
+        if fileList.fileMarks != marks { fileList.fileMarks = marks }
+    }
+
+    // MARK: - 拖拽落点预览
+
+    private func truncatedDropText(_ text: String, maxWidth: CGFloat, font: NSFont) -> String {
+        let attrs: [NSAttributedString.Key: Any] = [.font: font]
+        let ns = text as NSString
+        if ns.size(withAttributes: attrs).width <= maxWidth { return text }
+        var lo = 0, hi = ns.length
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2
+            let candidate = ns.substring(to: mid) + "…"
+            if (candidate as NSString).size(withAttributes: attrs).width <= maxWidth {
+                lo = mid
+            } else {
+                hi = mid - 1
+            }
+        }
+        return ns.substring(to: lo) + "…"
+    }
+
+    private func showDropPreview(urls: [URL], dest: URL, copy: Bool, risk: DropRisk, staged: Bool) {
+        guard !urls.isEmpty else { hideDropPreview(); return }
+        let count = urls.count
+        let destName = dest.path == "/" ? "Macintosh HD"
+            : (dest.lastPathComponent.isEmpty ? dest.path : dest.lastPathComponent)
+        let title: String
+        switch risk {
+        case .readOnlyArchive:
+            title = "压缩包内容为只读缓存，无法放入".localized
+        case .readOnlySearchCard:
+            title = "搜索结果卡片为只读，无法放入".localized
+        case .systemDirectory:
+            if staged {
+                title = L10n.fmt("将放置 %@ 项到“%@”（系统目录）", String(count), destName)
+            } else {
+                title = L10n.fmt(copy ? "将复制 %@ 项到“%@”（系统目录）" : "将移动 %@ 项到“%@”（系统目录）",
+                                 String(count), destName)
+            }
+        case .remoteMirror:
+            if staged {
+                title = L10n.fmt("将放置 %@ 项到“%@”（远程镜像）", String(count), destName)
+            } else {
+                title = L10n.fmt(copy ? "将复制 %@ 项到“%@”（远程镜像）" : "将移动 %@ 项到“%@”（远程镜像）",
+                                 String(count), destName)
+            }
+        case .normal:
+            if staged {
+                title = L10n.fmt("将放置 %@ 项到“%@”", String(count), destName)
+            } else {
+                title = L10n.fmt(copy ? "将复制 %@ 项到“%@”" : "将移动 %@ 项到“%@”", String(count), destName)
+            }
+        }
+        let font = AppFonts.font(11.5, weight: .medium)
+        let maxTextW: CGFloat = 280
+        let fitted = truncatedDropText(title, maxWidth: maxTextW, font: font)
+        let textW = ceil((fitted as NSString).size(withAttributes: [.font: font]).width)
+        dropPreviewWidth.constant = max(70, min(maxTextW, textW) + 24)
+        dropPreview.isHidden = false
+        dropPreview.present(text: fitted, warning: risk.isWarning, colors: colors, accent: branchColor)
+    }
+
+    private func hideDropPreview() {
+        if !dropPreview.isHidden { dropPreview.isHidden = true }
     }
 
     /// 搜索结果卡片按保存的查询条件重新检索；普通卡片刷新目录
@@ -754,29 +940,34 @@ final class NodeView: NSView, FileListViewDelegate {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard !isSearchCard, !extractDrop(sender).urls.isEmpty else { return [] }
+        let (urls, _, staged) = extractDrop(sender)
+        guard !urls.isEmpty else { hideDropPreview(); return [] }
+        let risk = dropRisk(for: nodeURL)
+        showDropPreview(urls: urls, dest: nodeURL, copy: dropOperation(sender) == .copy,
+                        risk: risk, staged: !staged.isEmpty)
+        guard !isSearchCard, !isArchiveCard else { highlighted = false; return [] }
         highlighted = true
         return dropOperation(sender)
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard !isSearchCard, !extractDrop(sender).urls.isEmpty else { return [] }
-        highlighted = true
-        return dropOperation(sender)
+        draggingEntered(sender)
     }
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
         highlighted = false
+        hideDropPreview()
     }
 
     override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        !isSearchCard && !extractDrop(sender).urls.isEmpty
+        !isSearchCard && !isArchiveCard && !extractDrop(sender).urls.isEmpty
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         highlighted = false
+        hideDropPreview()
         let (urls, source, staged) = extractDrop(sender)
-        guard !urls.isEmpty else { return false }
+        guard !urls.isEmpty, !isSearchCard, !isArchiveCard else { return false }
         let copy = dropOperation(sender) == .copy
         delegate?.nodeView(self, didDropFiles: urls, into: nodeURL,
                            from: source, stagedIDs: staged, copy: copy)
@@ -785,5 +976,13 @@ final class NodeView: NSView, FileListViewDelegate {
 
     override func concludeDragOperation(_ sender: NSDraggingInfo?) {
         highlighted = false
+        hideDropPreview()
+    }
+
+    /// 当前卡片作为落点的风险（压缩包缓存与搜索结果卡片只读）
+    private func dropRisk(for dest: URL) -> DropRisk {
+        if isArchiveCard { return .readOnlyArchive }
+        if isSearchCard { return .readOnlySearchCard }
+        return DropSafety.risk(for: dest)
     }
 }
