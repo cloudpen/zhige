@@ -2514,10 +2514,79 @@ extension CanvasView: CollectionCardDelegate {
         onDirty?()
     }
 
-    func createCollection(name: String, urls: [URL] = []) -> UUID {
-        let center = logicalPoint(for: NSPoint(x: bounds.width / 2 - CollectionCardView.cardWidth / 2,
-                                               y: bounds.height / 2 - 120))
-        var col = VirtualCollection(name: name, items: [], x: Double(center.x), y: Double(center.y))
+    /// 工具栏入口：不弹命名框，直接以「选集1、选集2…」在空白处建卡
+    func createQuickCollection() {
+        _ = createCollection(name: nextCollectionName(), urls: [], at: findBlankCollectionOrigin())
+    }
+
+    /// 按已有选集名的最大序号递增，避免删除后重名
+    private func nextCollectionName() -> String {
+        let base = "选集".localized
+        let pattern = try? NSRegularExpression(pattern: "^\(NSRegularExpression.escapedPattern(for: base))\\s*(\\d+)$")
+        var maxNum = 0
+        for col in workspace.collections {
+            guard let regex = pattern,
+                  let match = regex.firstMatch(in: col.name, range: NSRange(col.name.startIndex..., in: col.name)),
+                  let range = Range(match.range(at: 1), in: col.name),
+                  let num = Int(col.name[range]) else { continue }
+            maxNum = max(maxNum, num)
+        }
+        return "\(base) \(maxNum + 1)"
+    }
+
+    /// 在可见画布内寻找不与现有目录卡、选集卡重叠的空白处
+    private func findBlankCollectionOrigin() -> NSPoint {
+        let w = CollectionCardView.cardWidth
+        let h = CollectionCardView.headerHeight + 74
+        let pad: CGFloat = 22
+        let visible = logicalFrame(fromScreen: bounds)
+        var occupied: [NSRect] = []
+        for node in workspace.nodes where !node.minimized {
+            let p = logicalPosition(of: node)
+            occupied.append(NSRect(x: p.x, y: p.y, width: CGFloat(node.width), height: CGFloat(node.height)))
+        }
+        for col in workspace.collections {
+            occupied.append(NSRect(x: CGFloat(col.x), y: CGFloat(col.y), width: w, height: 240))
+        }
+        func isFree(_ origin: NSPoint) -> Bool {
+            let probe = NSRect(x: origin.x - pad, y: origin.y - pad,
+                               width: w + pad * 2, height: h + pad * 2)
+            return !occupied.contains { $0.intersects(probe) }
+        }
+        let x0 = floor(visible.minX / 20) * 20 + 20
+        let y0 = floor(visible.minY / 20) * 20 + 20
+        let stepX = w + 40
+        let stepY: CGFloat = 84
+        // 优先找整卡落在可见区域内的空位
+        for row in 0..<10 {
+            for col in 0..<8 {
+                let p = NSPoint(x: x0 + CGFloat(col) * stepX, y: y0 + CGFloat(row) * stepY)
+                if visible.contains(NSRect(x: p.x, y: p.y, width: w, height: h)) && isFree(p) {
+                    return p
+                }
+            }
+        }
+        // 可见区放不下整卡时，找中心点可见的空位
+        for row in 0..<10 {
+            for col in 0..<8 {
+                let p = NSPoint(x: x0 + CGFloat(col) * stepX, y: y0 + CGFloat(row) * stepY)
+                if visible.contains(NSPoint(x: p.x + w / 2, y: p.y + h / 2)) && isFree(p) {
+                    return p
+                }
+            }
+        }
+        // 当前视口无空位：放在最右卡片之后，再由 adjustPanToReveal 纯平移带出
+        let baseX = occupied.map(\.maxX).max() ?? visible.minX + 20
+        var p = NSPoint(x: baseX + pad + 16, y: y0)
+        for _ in 0..<60 where !isFree(p) { p.x += stepX }
+        return p
+    }
+
+    func createCollection(name: String, urls: [URL] = [], at origin: NSPoint? = nil) -> UUID {
+        let fallback = logicalPoint(for: NSPoint(x: bounds.width / 2 - CollectionCardView.cardWidth / 2,
+                                                 y: bounds.height / 2 - 120))
+        let pos = origin ?? fallback
+        var col = VirtualCollection(name: name, items: [], x: Double(pos.x), y: Double(pos.y))
         for url in urls where FileManager.default.fileExists(atPath: url.path) {
             if ArchiveBrowser.archiveURL(forCachedPath: url.path) != nil { continue }
             if !col.items.contains(where: { $0.sourcePath == url.path }) {
@@ -2540,14 +2609,14 @@ extension CanvasView: CollectionCardDelegate {
         alert.messageText = "新建虚拟选集".localized
         alert.informativeText = "只保存路径引用，不移动、不复制原文件。".localized
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        let base = "选集".localized
-        field.stringValue = "\(base) \(workspace.collections.count + 1)"
+        let suggested = nextCollectionName()
+        field.stringValue = suggested
         alert.accessoryView = field
         alert.addButton(withTitle: "创建".localized)
         alert.addButton(withTitle: "取消".localized)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let typed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        _ = createCollection(name: typed.isEmpty ? "\(base) \(workspace.collections.count + 1)" : typed, urls: urls)
+        _ = createCollection(name: typed.isEmpty ? suggested : typed, urls: urls)
     }
 
     /// 文件右键菜单入口：collectionID 为 nil 时新建选集并登记

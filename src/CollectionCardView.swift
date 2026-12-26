@@ -68,6 +68,8 @@ final class CollectionCardView: NSView,
     private var dropHighlight = false
     private var dragStartWindow: NSPoint?
     private var dragStartOrigin: NSPoint?
+    private var dragMoved = false
+    private var pendingTitleClick = false
     private var titleRect: NSRect = .zero
 
     var desiredHeight: CGFloat {
@@ -253,31 +255,42 @@ final class CollectionCardView: NSView,
 
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
-        if p.y <= Self.headerHeight {
-            if titleRect.contains(p) {
-                beginNameEditing()
-            } else if p.x < renameButton.frame.minX {
-                dragStartWindow = event.locationInWindow
-                dragStartOrigin = frame.origin
-            }
+        if p.y <= Self.headerHeight, p.x < renameButton.frame.minX {
+            dragStartWindow = event.locationInWindow
+            dragStartOrigin = frame.origin
+            dragMoved = false
+            pendingTitleClick = titleRect.contains(p)
         }
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard let start = dragStartWindow, let origin = dragStartOrigin, let superview else { return }
-        let delta = event.locationInWindow
-        let zoom = superview.bounds.width > 0 ? superview.bounds.width / max(1, superview.frame.width) : 1
-        frame.origin = NSPoint(x: origin.x + (delta.x - start.x) / zoom,
-                               y: origin.y + (delta.y - start.y) / zoom)
+        let cur = event.locationInWindow
+        if !dragMoved {
+            guard abs(cur.x - start.x) > 2 || abs(cur.y - start.y) > 2 else { return }
+            dragMoved = true
+        }
+        // 窗口坐标 y 向上，卡片逻辑坐标 y 向下：向上拖动减小 y，向下拖动增大 y
+        let scale = superview.bounds.width > 0 ? superview.bounds.width / max(1, superview.frame.width) : 1
+        frame.origin = NSPoint(x: origin.x + (cur.x - start.x) / scale,
+                               y: origin.y - (cur.y - start.y) / scale)
     }
 
     override func mouseUp(with event: NSEvent) {
         if dragStartWindow != nil {
+            let moved = dragMoved
+            let rename = pendingTitleClick && !moved
             dragStartWindow = nil
             dragStartOrigin = nil
-            collection.x = Double(frame.origin.x)
-            collection.y = Double(frame.origin.y)
-            delegate?.collectionCardDidChange(self)
+            dragMoved = false
+            pendingTitleClick = false
+            if moved {
+                collection.x = Double(frame.origin.x)
+                collection.y = Double(frame.origin.y)
+                delegate?.collectionCardDidChange(self)
+            } else if rename {
+                beginNameEditing()
+            }
         }
         super.mouseUp(with: event)
     }
@@ -309,15 +322,16 @@ final class CollectionCardView: NSView,
     // MARK: - 绘制
 
     override func draw(_ dirtyRect: NSRect) {
-        let radius: CGFloat = collection.collapsed ? 14 : 10
-        let outline = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+        // 与普通目录卡片一致的圆角、阴影与主题色描边，区别于角落胶囊
+        let radius: CGFloat = 10
+        let outline = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1),
                                    xRadius: radius, yRadius: radius)
 
         NSGraphicsContext.saveGraphicsState()
         let shadow = NSShadow()
-        shadow.shadowColor = colors.primary.withAlphaComponent(0.07)
-        shadow.shadowBlurRadius = 9
-        shadow.shadowOffset = NSSize(width: 0, height: -2)
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.12)
+        shadow.shadowBlurRadius = 6
+        shadow.shadowOffset = NSSize(width: 0, height: -3)
         shadow.set()
         colors.card.setFill()
         outline.fill()
@@ -333,8 +347,8 @@ final class CollectionCardView: NSView,
         }
         NSGraphicsContext.restoreGraphicsState()
 
-        (dropHighlight ? accent.withAlphaComponent(0.75) : capsuleBorderColor(for: colors)).setStroke()
-        outline.lineWidth = dropHighlight ? 1.5 : 1
+        (dropHighlight ? accent.withAlphaComponent(0.95) : accent.withAlphaComponent(0.92)).setStroke()
+        outline.lineWidth = dropHighlight ? 2.5 : 1.6
         outline.stroke()
         if !collection.collapsed {
             capsuleBorderColor(for: colors, strong: true).setFill()
@@ -380,22 +394,14 @@ final class CollectionCardView: NSView,
         }
 
         if !collection.collapsed && collection.items.isEmpty {
-            let zone = NSRect(x: 10, y: Self.headerHeight + 9,
-                              width: bounds.width - 20, height: emptyBodyHeight - 18)
-            let dashed = NSBezierPath(roundedRect: zone, xRadius: 8, yRadius: 8)
-            capsuleBorderColor(for: colors, strong: true).setStroke()
-            dashed.lineWidth = 1
-            dashed.setLineDash([4, 3], count: 2, phase: 0)
-            dashed.stroke()
-            dashed.setLineDash([], count: 0, phase: 0)
-
             let hint = "拖入文件，或在文件右键菜单中「加入选集」".localized
             let hintAttrs: [NSAttributedString.Key: Any] = [
                 .font: AppFonts.font(10.5),
                 .foregroundColor: colors.secondary
             ]
             let hintW = (hint as NSString).size(withAttributes: hintAttrs).width
-            hint.draw(at: NSPoint(x: zone.midX - hintW / 2, y: zone.midY - 7),
+            hint.draw(at: NSPoint(x: (bounds.width - hintW) / 2,
+                                  y: Self.headerHeight + (emptyBodyHeight - 13) / 2),
                       withAttributes: hintAttrs)
         }
     }

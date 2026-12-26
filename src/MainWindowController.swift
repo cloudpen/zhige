@@ -60,6 +60,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     private var remoteConnectionWC: RemoteConnectionWindowController?
     private var remoteStatusObserver: NSObjectProtocol?
     private var tidyBtn = NSButton()
+    private var collectionBtn = NSButton()
     private var undoBtn = NSButton()
     private var redoBtn = NSButton()
     private var settingsBtn = NSButton()
@@ -362,6 +363,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
                                        toolTip: "打开文件夹或指定路径…".localized)
         remoteBtn = makeIconButton("server.rack", action: #selector(showRemoteMenu),
                                    toolTip: "连接远程服务器…".localized)
+        collectionBtn = makeIconButton("square.stack.3d.up.badge.plus", action: #selector(createQuickCollection),
+                                       toolTip: "新建虚拟选集".localized)
+        if collectionBtn.image == nil {
+            collectionBtn.image = NSImage(systemSymbolName: "square.stack",
+                                          accessibilityDescription: nil)?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 14.5, weight: .regular))
+        }
         layoutBtn = makeIconButton("arrow.triangle.branch", action: #selector(showLayoutMenu),
                                    toolTip: "排布方式".localized)
         tidyBtn = makeIconButton("square.grid.2x2", action: #selector(tidyCards),
@@ -402,7 +410,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         let stack = NSStackView(views: [
             brand, sidebarBtn,
             separator(),
-            openFolderBtn, remoteBtn,
+            openFolderBtn, remoteBtn, collectionBtn,
             separator(),
             undoBtn, redoBtn,
             separator(),
@@ -555,6 +563,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             ("搜索语法".localized, "ext:pdf  kind:image  size:>10mb  dm:7d  -关键词".localized),
             ("搜索结果右键 / ⌥回车".localized, "在画布中显示所在目录并选中该行".localized),
             ("导线上的「展开 N 层」胶囊".localized, "展开祖先卡与当前卡之间的全部目录层级".localized),
+            ("工具栏「新建虚拟选集」".localized, "在空白处直接建立选集卡，默认依次命名「选集1、选集2…」，点击卡片标题可改名".localized),
             ("文件右键「加入选集 ▸」".localized, "把跨目录文件登记为路径引用，不移动、不复制原文件".localized),
             ("⌘ 1 / 2 / 3 / 4", "向右 / 向下 / 星形 / 手动排布".localized),
             ("⌘ 0", "缩放至适合全部节点".localized),
@@ -1618,6 +1627,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
 
     @objc private func createVirtualCollection() {
         canvas.promptNewCollection()
+    }
+
+    @objc private func createQuickCollection() {
+        canvas.createQuickCollection()
     }
 
     @objc private func toggleOperationLog(_ sender: NSMenuItem) {

@@ -569,6 +569,8 @@ enum L10n {
         "创建": "Create",
         "只保存路径引用，不移动、不复制原文件。": "Only path references are saved; original files are not moved or copied.",
         "新建虚拟选集": "New Collection",
+        "工具栏「新建虚拟选集」": "Toolbar \"New Collection\"",
+        "在空白处直接建立选集卡，默认依次命名「选集1、选集2…」，点击卡片标题可改名": "Create a collection card in open canvas space, named Collection 1, Collection 2, and so on; click the card title to rename",
         "新建虚拟选集…": "New Collection…",
         "新建选集…": "New Collection…",
         "加入选集": "Add to Collection",
