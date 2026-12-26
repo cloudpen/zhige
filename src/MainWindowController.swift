@@ -56,7 +56,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     private var hiddenFilesBtn = NSButton()
     private var snapshotBtn = NSButton()
     private var openFolderBtn = NSButton()
-    private var openPathBtn = NSButton()
     private var remoteBtn = NSButton()
     private var remoteConnectionWC: RemoteConnectionWindowController?
     private var remoteStatusObserver: NSObjectProtocol?
@@ -359,10 +358,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             return v
         }
 
-        openFolderBtn = makeIconButton("folder.badge.plus", action: #selector(openFolders),
-                                       toolTip: "打开文件夹…（⌘O）".localized)
-        openPathBtn = makeIconButton("arrow.forward.to.line", action: #selector(openSpecifiedPath),
-                                     toolTip: "打开指定路径…（⇧⌘O）".localized)
+        openFolderBtn = makeIconButton("folder.badge.plus", action: #selector(showOpenMenu),
+                                       toolTip: "打开文件夹或指定路径…".localized)
         remoteBtn = makeIconButton("server.rack", action: #selector(showRemoteMenu),
                                    toolTip: "连接远程服务器…".localized)
         layoutBtn = makeIconButton("arrow.triangle.branch", action: #selector(showLayoutMenu),
@@ -405,7 +402,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         let stack = NSStackView(views: [
             brand, sidebarBtn,
             separator(),
-            openFolderBtn, openPathBtn, remoteBtn,
+            openFolderBtn, remoteBtn,
             separator(),
             undoBtn, redoBtn,
             separator(),
@@ -601,11 +598,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         box.spacing = 14
         box.translatesAutoresizingMaskIntoConstraints = false
 
+        let container = NSView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(box)
+
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
         scroll.translatesAutoresizingMaskIntoConstraints = false
-        scroll.documentView = box
+        scroll.documentView = container
         shortcutOverlay.addSubview(scroll)
 
         let widthConstraint = shortcutOverlay.widthAnchor.constraint(equalToConstant: 900)
@@ -617,9 +618,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             scroll.leadingAnchor.constraint(equalTo: shortcutOverlay.leadingAnchor, constant: 24),
             scroll.trailingAnchor.constraint(equalTo: shortcutOverlay.trailingAnchor, constant: -24),
             scroll.bottomAnchor.constraint(equalTo: shortcutOverlay.bottomAnchor, constant: -20),
-            box.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
-            box.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
-            box.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor),
+            container.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+            container.heightAnchor.constraint(greaterThanOrEqualTo: scroll.contentView.heightAnchor),
+            box.topAnchor.constraint(equalTo: container.topAnchor),
+            box.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            box.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             grid.widthAnchor.constraint(equalTo: box.widthAnchor),
             shortcutOverlay.centerXAnchor.constraint(equalTo: canvas.centerXAnchor),
             shortcutOverlay.centerYAnchor.constraint(equalTo: canvas.centerYAnchor),
@@ -695,7 +698,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         let c = Formatters.colorForTheme(theme, style: canvas.workspace.appearance)
         sidebarBtn.state = collection.sidebarVisible ? .on : .off
         sidebarBtn.contentTintColor = collection.sidebarVisible ? Palette.color(0) : c.primary
-        for btn in [openFolderBtn, openPathBtn, remoteBtn, layoutBtn, tidyBtn, selectionModeBtn, snapshotBtn,
+        for btn in [openFolderBtn, remoteBtn, layoutBtn, tidyBtn, selectionModeBtn, snapshotBtn,
                     undoBtn, redoBtn, searchBtn, zoomOutBtn, zoomInBtn, fitBtn, settingsBtn, helpBtn] {
             btn.contentTintColor = c.primary
         }
@@ -1709,6 +1712,20 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         for node in canvas.workspace.nodes { canvas.removeNode(node.id) }
         activeNodeID = nil
         refreshSidebar()
+    }
+
+    /// 合并后的打开按钮：选择文件夹或输入指定路径
+    @objc private func showOpenMenu() {
+        let menu = NSMenu(title: "打开文件夹或指定路径…".localized)
+        let folder = NSMenuItem(title: "打开文件夹…".localized, action: #selector(openFolders), keyEquivalent: "o")
+        folder.keyEquivalentModifierMask = .command
+        folder.target = self
+        menu.addItem(folder)
+        let path = NSMenuItem(title: "打开指定路径…".localized, action: #selector(openSpecifiedPath), keyEquivalent: "o")
+        path.keyEquivalentModifierMask = [.command, .shift]
+        path.target = self
+        menu.addItem(path)
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: openFolderBtn.bounds.height - 4), in: openFolderBtn)
     }
 
     /// 合并后的排布按钮：向右 / 向下 / 星形 / 手动 + 打开文件夹

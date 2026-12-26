@@ -545,6 +545,24 @@ final class CanvasView: NSView, NodeViewDelegate {
         return ordered
     }
 
+    /// 手动排布下为新增的顶层卡片寻找不与现有卡片重叠的位置
+    private func nextFreeRootPosition(width: CGFloat, height: CGFloat) -> NSPoint {
+        let gap: CGFloat = 40
+        let existing = workspace.nodes.map {
+            NSRect(x: CGFloat($0.x), y: CGFloat($0.y), width: CGFloat($0.width), height: CGFloat($0.height))
+        }
+        var pos = NSPoint(x: 80, y: 80)
+        if let rightmost = workspace.nodes.max(by: { $0.x + $0.width < $1.x + $1.width }) {
+            pos = NSPoint(x: CGFloat(rightmost.x) + CGFloat(rightmost.width) + gap, y: CGFloat(rightmost.y))
+        }
+        for _ in 0..<40 {
+            let rect = NSRect(origin: pos, size: NSSize(width: width, height: height))
+            if !existing.contains(where: { $0.intersects(rect) }) { return pos }
+            pos.x += width + gap
+        }
+        return NSPoint(x: (existing.map(\.maxX).max() ?? 0) + gap, y: 80)
+    }
+
     private func depthMetrics() -> (widths: [Int: CGFloat], heights: [Int: CGFloat]) {
         var widths: [Int: CGFloat] = [:]
         var heights: [Int: CGFloat] = [:]
@@ -1282,6 +1300,12 @@ final class CanvasView: NSView, NodeViewDelegate {
             : ((0..<Palette.colors.count).map { (startSlot + $0) % Palette.colors.count }.first { !usedColors.contains($0) }
                 ?? (startSlot % Palette.colors.count))
         var node = CanvasNode(path: path, x: 80, y: 80, colorIndex: colorIndex, parentID: parentID)
+        // 手动排布下新增无父卡片时，避开已有卡片，避免默认叠在同一位置
+        if parentID == nil && workspace.layoutMode == .manual {
+            let pos = nextFreeRootPosition(width: CGFloat(node.width), height: CGFloat(node.height))
+            node.x = Double(pos.x)
+            node.y = Double(pos.y)
+        }
         node.archivePath = archivePath
         if let stored = workspace.cardNotes[path] {
             node.note = stored.text

@@ -159,11 +159,11 @@ final class FileListCellView: NSTableCellView {
             markDot.frame = NSRect(x: 10 + side - 9, y: ty + 2, width: 8, height: 8)
             let textX = 10 + side + 11
             let textW = max(40, w - textX - 10)
-            nameLabel.frame = NSRect(x: textX, y: h / 2 - 20, width: textW, height: 19)
+            nameLabel.frame = NSRect(x: textX, y: h / 2 + 2, width: textW, height: 19)
             let sizeW = min(64, max(28, textW * 0.34))
-            sizeLabel.frame = NSRect(x: textX, y: h / 2 + 2, width: sizeW, height: 16)
+            sizeLabel.frame = NSRect(x: textX, y: h / 2 - 18, width: sizeW, height: 16)
             sizeLabel.alignment = .left
-            dateLabel.frame = NSRect(x: textX + sizeW + 8, y: h / 2 + 2,
+            dateLabel.frame = NSRect(x: textX + sizeW + 8, y: h / 2 - 18,
                                      width: max(30, w - (textX + sizeW + 8) - 10), height: 16)
             iconView.frame = .zero
             tagDot.frame = .zero

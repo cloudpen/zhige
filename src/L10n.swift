@@ -429,6 +429,7 @@ enum L10n {
         "暂无自定义收藏，可点击下方按钮添加。": "No custom favorites yet. Use the button below to add one.",
         "暂无快照。": "No snapshots yet.",
         "打开文件夹…（⌘O）": "Open Folder… (⌘O)",
+        "打开文件夹或指定路径…": "Open Folder or Path…",
         "撤销（⌘Z）": "Undo (⌘Z)",
         "重做（⇧⌘Z）": "Redo (⇧⌘Z)",
         "⌘ , 或工具栏「设置」": "⌘ , or Toolbar › Settings",
