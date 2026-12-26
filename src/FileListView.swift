@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 protocol FileListViewDelegate: AnyObject {
     func fileListView(_ view: FileListView, didOpenFolder url: URL, from nodeID: UUID)
     func fileListView(_ view: FileListView, didOpenArchive url: URL, from nodeID: UUID)
+    func fileListView(_ view: FileListView, didRequestRevealInCanvas url: URL, from nodeID: UUID)
     func fileListViewDidChange(_ view: FileListView)
     func fileListViewDidScroll(_ view: FileListView)
     func fileListView(_ view: FileListView, didSelect urls: [URL])
@@ -412,6 +413,7 @@ final class FileListHeaderView: NSView {
 
 final class FileListTableView: NSTableView {
     var onQuickLook: (() -> Void)?
+    var onRevealInCanvas: (() -> Void)?
     var onCopy: (() -> Void)?
     var onPaste: (() -> Void)?
     var onRename: (() -> Void)?
@@ -489,6 +491,10 @@ final class FileListTableView: NSTableView {
     }
 
     override func keyDown(with event: NSEvent) {
+        if event.keyCode == 36, event.modifierFlags.contains(.option), onRevealInCanvas != nil {
+            onRevealInCanvas?()
+            return
+        }
         if event.keyCode == 49 { // 空格键
             onQuickLook?()
             return
@@ -734,6 +740,10 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             guard let self = self else { return }
             let urls = self.selectedURLs()
             if !urls.isEmpty { QuickLookCenter.shared.present(urls, toggle: true) }
+        }
+        tableView.onRevealInCanvas = { [weak self] in
+            guard let self = self, self.isExternalMode else { return }
+            if self.tableView.selectedRow >= 0 { self.revealInCanvas() }
         }
         tableView.onCopy = { [weak self] in self?.copySelected() }
         tableView.onPaste = { [weak self] in self?.pasteHere() }
@@ -1227,6 +1237,9 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
                 }
             }
             add("快速查看".localized, #selector(quickLookSelected))
+            if isExternalMode, urls.count == 1 {
+                add("在画布中显示所在目录".localized, #selector(revealInCanvas))
+            }
             sep()
             add("复制".localized, #selector(copySelected), keyEquivalent: "c")
             add(urls.count > 1 ? L10n.fmt("打包并分享 %@ 项…", String(urls.count)) : "分享…".localized,
@@ -1463,6 +1476,12 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
     @objc private func quickLookSelected() {
         QuickLookCenter.shared.present(targetURLs())
+    }
+
+    @objc private func revealInCanvas() {
+        let urls = targetURLs()
+        guard urls.count == 1 else { return }
+        delegate?.fileListView(self, didRequestRevealInCanvas: urls[0], from: nodeID)
     }
 
     @objc private func newFolderHere() {

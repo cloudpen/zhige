@@ -11,6 +11,7 @@ protocol NodeViewDelegate: AnyObject {
     func nodeViewDidRequestMinimize(_ view: NodeView)
     func nodeView(_ view: NodeView, didOpenFolder url: URL)
     func nodeView(_ view: NodeView, didOpenArchive url: URL)
+    func nodeView(_ view: NodeView, didRequestRevealInCanvas url: URL)
     func nodeView(_ view: NodeView, didDropFiles urls: [URL], into directory: URL,
                   from sourceNodeID: UUID?, stagedIDs: [UUID], copy: Bool)
     func nodeView(_ view: NodeView, didStageURLs urls: [URL])
@@ -900,6 +901,10 @@ final class NodeView: NSView, FileListViewDelegate {
 
     func fileListView(_ view: FileListView, didOpenArchive url: URL, from nodeID: UUID) {
         delegate?.nodeView(self, didOpenArchive: url)
+    }
+
+    func fileListView(_ view: FileListView, didRequestRevealInCanvas url: URL, from nodeID: UUID) {
+        delegate?.nodeView(self, didRequestRevealInCanvas: url)
     }
 
     func fileListViewDidChange(_ view: FileListView) {

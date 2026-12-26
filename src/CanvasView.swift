@@ -2079,6 +2079,10 @@ final class CanvasView: NSView, NodeViewDelegate {
         addNode(at: url.path, parentID: view.isSearchCard ? nil : view.nodeID)
     }
 
+    func nodeView(_ view: NodeView, didRequestRevealInCanvas url: URL) {
+        reveal(url: url)
+    }
+
     func nodeView(_ view: NodeView, didOpenArchive url: URL) {
         let result = ArchiveBrowser.cachedRoot(for: url)
         guard let root = result.url else {
