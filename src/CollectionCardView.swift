@@ -74,7 +74,7 @@ final class CollectionCardView: NSView,
     private let noteButton = NSButton()
     private let thumbnailButton = NSButton()
     private let filterButton = NSButton()
-    private let nameEditor = NSTextField(labelWithString: "")
+    private let nameEditor = NSTextField(frame: .zero)
     private let noteBar = CardNoteBarView()
     private let scrollView = NSScrollView()
     private let tableView = NSTableView()
@@ -153,9 +153,17 @@ final class CollectionCardView: NSView,
         filterButton.action = #selector(showFilterMenu)
 
         nameEditor.isHidden = true
+        nameEditor.isEditable = true
+        nameEditor.isSelectable = true
+        nameEditor.isBezeled = true
+        nameEditor.drawsBackground = true
         nameEditor.font = AppFonts.font(12.5, weight: .semibold)
         nameEditor.bezelStyle = .roundedBezel
         nameEditor.focusRingType = .default
+        nameEditor.lineBreakMode = .byTruncatingTail
+        nameEditor.cell?.usesSingleLineMode = true
+        nameEditor.cell?.isScrollable = true
+        nameEditor.cell?.wraps = false
         nameEditor.delegate = self
         nameEditor.target = self
         nameEditor.action = #selector(commitNameEditing)
@@ -351,29 +359,61 @@ final class CollectionCardView: NSView,
     private func beginNameEditing() {
         guard let delegate else { return }
         let note = delegate.collectionCardNote(for: collection.id)
-        noteText = note.text
-        noteColorHex = note.colorHex
+        if noteText.isEmpty && noteColorHex.isEmpty {
+            noteText = note.text
+            noteColorHex = note.colorHex
+        }
+        nameEditor.textColor = colors.primary
+        nameEditor.backgroundColor = colors.cardHeader
         nameEditor.stringValue = collection.name
         nameEditor.isHidden = false
-        nameEditor.frame = NSRect(x: titleRect.minX, y: (Self.headerHeight - 24) / 2,
-                                  width: titleRect.width, height: 24)
-        window?.makeFirstResponder(nameEditor)
-        nameEditor.selectText(nil)
+        needsLayout = true
+        needsDisplay = true
+        // 先完成布局再取焦点：编辑框以零尺寸成为第一响应者会被系统立即结束编辑
+        layoutSubtreeIfNeeded()
+        guard let window else { return }
+        window.makeFirstResponder(nameEditor)
+        // 直接设置全选范围：selectText(_:) 在 macOS 26 上会拉起系统文本操作浮条并让编辑框退焦
+        if let editor = nameEditor.currentEditor() {
+            editor.selectedRange = NSRange(location: 0, length: (nameEditor.stringValue as NSString).length)
+        }
     }
 
     func controlTextDidEndEditing(_ obj: Notification) {
         commitNameEditing()
     }
 
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            cancelNameEditing()
+            return true
+        }
+        return false
+    }
+
     @objc private func commitNameEditing() {
         guard !nameEditor.isHidden else { return }
         let trimmed = nameEditor.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        nameEditor.isHidden = true
+        endNameEditing()
         if !trimmed.isEmpty, trimmed != collection.name {
             collection.name = trimmed
             delegate?.collectionCardDidChange(self)
         }
+    }
+
+    private func cancelNameEditing() {
+        guard !nameEditor.isHidden else { return }
+        endNameEditing()
+    }
+
+    /// 收起编辑框并交还焦点；先标记隐藏，避免退焦触发的结束编辑回调重入
+    private func endNameEditing() {
+        nameEditor.isHidden = true
+        if nameEditor.currentEditor() != nil {
+            window?.makeFirstResponder(nil)
+        }
         needsDisplay = true
+        needsLayout = true
     }
 
     // MARK: - 绘制
@@ -642,7 +682,10 @@ final class CollectionCardView: NSView,
     }
 
     @objc private func renameFromMenu() {
-        beginNameEditing()
+        // 菜单跟踪循环结束、右键事件完全收尾后再取焦点，否则编辑框会随菜单关闭立即失焦
+        DispatchQueue.main.async { [weak self] in
+            self?.beginNameEditing()
+        }
     }
 
     // MARK: - 导出清单
