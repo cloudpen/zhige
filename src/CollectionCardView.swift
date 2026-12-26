@@ -7,6 +7,11 @@ protocol CollectionCardDelegate: AnyObject {
     func collectionCardDidChange(_ view: CollectionCardView)
     func collectionCard(_ view: CollectionCardView, revealInCanvas url: URL)
     func collectionCardDidRequestDelete(_ view: CollectionCardView)
+    func collectionCardDidRequestMinimize(_ view: CollectionCardView)
+    func collectionCardDidRequestMaximize(_ view: CollectionCardView)
+    func collectionCardDidRequestRestore(_ view: CollectionCardView)
+    func collectionCard(_ view: CollectionCardView, didEditNote text: String, colorHex: String)
+    func collectionCardNote(for id: UUID) -> (text: String, colorHex: String)
 }
 
 private func collectionSoftFill(for colors: ThemeColors, alpha: CGFloat) -> NSColor {
@@ -24,7 +29,7 @@ private func collectionIsDark(_ colors: ThemeColors) -> Bool {
 
 private final class CollectionPillButton: NSButton {
     var fillColor: NSColor = .clear { didSet { needsDisplay = true } }
-    var pillRadius: CGFloat = 6
+    var pillRadius: CGFloat = 5
 
     override func draw(_ dirtyRect: NSRect) {
         if fillColor.alphaComponent > 0 {
@@ -37,13 +42,14 @@ private final class CollectionPillButton: NSButton {
 }
 
 final class CollectionCardView: NSView,
-                                NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate, NSTextFieldDelegate {
+                                NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
     weak var delegate: CollectionCardDelegate?
 
-    static let cardWidth: CGFloat = 340
+    static let defaultWidth: CGFloat = 340
     static let headerHeight: CGFloat = 40
     private let tableRowInset: CGFloat = 16
-    private let rowHeight: CGFloat = 44
+    private let compactRowHeight: CGFloat = 44
+    private let thumbRowHeight: CGFloat = 62
     private let maxBodyHeight: CGFloat = 320
     private let emptyBodyHeight: CGFloat = 74
 
@@ -56,12 +62,20 @@ final class CollectionCardView: NSView,
     var accent: NSColor = Palette.color(0) {
         didSet { applyButtonStyles(); needsDisplay = true; tableView.reloadData() }
     }
+    var noteText: String = "" { didSet { syncNoteBar(); needsLayout = true; needsDisplay = true } }
+    var noteColorHex: String = "" { didSet { syncNoteBar(); needsDisplay = true } }
+    var cardWidth: CGFloat = defaultWidth
+    var maximizedSize: NSSize?
 
-    private let renameButton: CollectionPillButton
-    private let exportButton: CollectionPillButton
-    private let collapseButton: CollectionPillButton
-    private let deleteButton: CollectionPillButton
+    private let closeButton = NSButton()
+    private let minimizeButton = NSButton()
+    private let maximizeButton = NSButton()
+    private let restoreButton = NSButton()
+    private let noteButton = NSButton()
+    private let thumbnailButton = NSButton()
+    private let filterButton = NSButton()
     private let nameEditor = NSTextField(labelWithString: "")
+    private let noteBar = CardNoteBarView()
     private let scrollView = NSScrollView()
     private let tableView = NSTableView()
     private let divider = NSView()
@@ -69,52 +83,74 @@ final class CollectionCardView: NSView,
     private var dragStartWindow: NSPoint?
     private var dragStartOrigin: NSPoint?
     private var dragMoved = false
-    private var pendingTitleClick = false
     private var titleRect: NSRect = .zero
 
-    var desiredHeight: CGFloat {
-        if collection.collapsed { return Self.headerHeight }
-        if collection.items.isEmpty { return Self.headerHeight + emptyBodyHeight }
-        return Self.headerHeight + 1 + min(maxBodyHeight, CGFloat(collection.items.count) * rowHeight + 16)
+    private var rowHeight: CGFloat { collection.thumbnailMode ? thumbRowHeight : compactRowHeight }
+    private var visibleItems: [CollectionItem] {
+        var items = collection.items
+        switch collection.filterStatus {
+        case .valid: items = items.filter(\.exists)
+        case .missing: items = items.filter { !$0.exists }
+        case .all: break
+        }
+        if let ext = collection.filterExtension.isEmpty ? nil : collection.filterExtension.lowercased() {
+            items = items.filter { ($0.url.pathExtension as NSString).lowercased == ext }
+        }
+        if let name = collection.filterName.isEmpty ? nil : collection.filterName.lowercased() {
+            items = items.filter { $0.name.lowercased().contains(name) || $0.sourcePath.lowercased().contains(name) }
+        }
+        return items
     }
+    private var filterActive: Bool {
+        collection.filterStatus != .all || !collection.filterExtension.isEmpty || !collection.filterName.isEmpty
+    }
+
+    var contentHeight: CGFloat {
+        let body: CGFloat
+        if collection.items.isEmpty { body = emptyBodyHeight }
+        else { body = min(maxBodyHeight, CGFloat(visibleItems.count) * rowHeight + 16) }
+        return Self.headerHeight + 1 + body + (noteText.isEmpty ? 0 : CardNoteBarView.barHeight)
+    }
+    var desiredHeight: CGFloat { maximizedSize?.height ?? contentHeight }
 
     override var isFlipped: Bool { true }
 
     init(collection: VirtualCollection) {
         self.collection = collection
-        renameButton = Self.makeButton(title: "重命名".localized,
-                                       toolTip: "重命名选集".localized,
-                                       action: #selector(renameTapped), target: nil)
-        exportButton = Self.makeButton(title: "导出清单".localized,
-                                       toolTip: "导出选集清单".localized,
-                                       action: #selector(exportManifest), target: nil)
-        collapseButton = Self.makeButton(title: "", toolTip: "折叠 / 展开".localized,
-                                         action: #selector(collapseTapped), target: nil)
-        deleteButton = Self.makeButton(title: "", toolTip: "删除选集".localized,
-                                       action: #selector(deleteTapped), target: nil)
         super.init(frame: .zero)
-        renameButton.target = self
-        exportButton.target = self
-        collapseButton.target = self
-        deleteButton.target = self
         wantsLayer = true
         layer?.masksToBounds = false
         registerForDraggedTypes([.fileURL, .string])
 
-        if let sym = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: "折叠".localized) {
-            collapseButton.image = sym
-        } else {
-            collapseButton.title = "▾"
-        }
-        collapseButton.imageScaling = .scaleProportionallyDown
-        collapseButton.contentTintColor = .secondaryLabelColor
-        if let sym = NSImage(systemSymbolName: "xmark", accessibilityDescription: "删除选集".localized) {
-            deleteButton.image = sym
-            deleteButton.imageScaling = .scaleProportionallyDown
-        } else {
-            deleteButton.title = "✕"
-        }
-        deleteButton.contentTintColor = .secondaryLabelColor
+        // 与 CardHeaderView 一致：左侧关闭、最小化、最大化/还原
+        Self.configure(closeButton, toolTip: "关闭选集".localized, symbol: nil, fallback: "✕")
+        closeButton.font = AppFonts.font(12)
+        Self.configure(minimizeButton, toolTip: "最小化此卡片为图标".localized, symbol: "minus", fallback: "—")
+        Self.configure(maximizeButton, toolTip: "最大化此卡片".localized, symbol: "square", fallback: "□")
+        Self.configure(restoreButton, toolTip: "恢复卡片".localized, symbol: "square", fallback: "□")
+        restoreButton.isHidden = true
+
+        // 右侧：便签、切换缩略图、筛选
+        Self.configure(noteButton, toolTip: "卡片便签…".localized, symbol: "note.text", fallback: "✎")
+        noteButton.identifier = CardNoteEditor.noteButtonIdentifier
+        Self.configure(thumbnailButton, toolTip: "切换为缩略图".localized, symbol: "square.grid.2x2", fallback: "▦")
+        Self.configure(filterButton, toolTip: "按类型筛选".localized,
+                       symbol: "line.3.horizontal.decrease", fallback: "筛选")
+
+        closeButton.target = self
+        closeButton.action = #selector(closeTapped)
+        minimizeButton.target = self
+        minimizeButton.action = #selector(minimizeTapped)
+        maximizeButton.target = self
+        maximizeButton.action = #selector(maximizeTapped)
+        restoreButton.target = self
+        restoreButton.action = #selector(restoreTapped)
+        noteButton.target = self
+        noteButton.action = #selector(editNote)
+        thumbnailButton.target = self
+        thumbnailButton.action = #selector(toggleThumbnailMode)
+        filterButton.target = self
+        filterButton.action = #selector(showFilterMenu)
 
         nameEditor.isHidden = true
         nameEditor.font = AppFonts.font(12.5, weight: .semibold)
@@ -124,15 +160,16 @@ final class CollectionCardView: NSView,
         nameEditor.target = self
         nameEditor.action = #selector(commitNameEditing)
 
-        addSubview(renameButton)
-        addSubview(exportButton)
-        addSubview(collapseButton)
-        addSubview(deleteButton)
-        addSubview(nameEditor)
+        noteBar.onTapped = { [weak self] in self?.editNote() }
+
+        for v in [closeButton, minimizeButton, maximizeButton, restoreButton,
+                  noteButton, thumbnailButton, filterButton, nameEditor, noteBar, divider] {
+            addSubview(v)
+        }
 
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(rawValue: "CollectionColumn"))
         column.resizingMask = []
-        column.width = Self.cardWidth - 2 - tableRowInset * 2
+        column.width = Self.defaultWidth - 2 - tableRowInset * 2
         tableView.addTableColumn(column)
         tableView.columnAutoresizingStyle = .noColumnAutoresizing
         tableView.dataSource = self
@@ -144,8 +181,6 @@ final class CollectionCardView: NSView,
         tableView.backgroundColor = .clear
         tableView.selectionHighlightStyle = .regular
         tableView.allowsMultipleSelection = true
-        tableView.menu = NSMenu()
-        tableView.menu?.delegate = self
         tableView.target = self
         tableView.doubleAction = #selector(openSelected)
 
@@ -160,107 +195,129 @@ final class CollectionCardView: NSView,
         addSubview(scrollView)
 
         divider.wantsLayer = true
-        addSubview(divider)
         applyButtonStyles()
         refreshUI()
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    private static func makeButton(title: String, toolTip: String, action: Selector?, target: AnyObject?) -> CollectionPillButton {
-        let b = CollectionPillButton()
-        b.bezelStyle = .inline
-        b.isBordered = false
-        b.title = title
-        b.font = AppFonts.font(10.5, weight: .medium)
-        b.contentTintColor = .controlAccentColor
-        b.toolTip = toolTip
-        b.target = target
-        b.action = action
-        return b
+    private static func configure(_ button: NSButton, toolTip: String, symbol: String?, fallback: String) {
+        button.bezelStyle = .inline
+        button.isBordered = false
+        button.toolTip = toolTip
+        button.imageScaling = .scaleProportionallyDown
+        button.contentTintColor = .secondaryLabelColor
+        button.title = ""
+        button.wantsLayer = true
+        button.layer?.cornerRadius = 5
+        if let symbol, let sym = NSImage(systemSymbolName: symbol, accessibilityDescription: toolTip) {
+            button.image = sym
+        } else {
+            button.title = fallback
+            button.font = AppFonts.font(11)
+        }
     }
 
     private func applyButtonStyles() {
-        let dark = collectionIsDark(colors)
-        renameButton.fillColor = collectionSoftFill(for: colors, alpha: 0.10)
-        renameButton.contentTintColor = colors.secondary
-        exportButton.fillColor = accent.withAlphaComponent(dark ? 0.18 : 0.12)
-        exportButton.contentTintColor = accent
-        collapseButton.fillColor = .clear
-        collapseButton.contentTintColor = colors.secondary
-        deleteButton.fillColor = .clear
-        deleteButton.contentTintColor = colors.secondary
+        let secondary = colors.secondary
+        for btn in [closeButton, minimizeButton, maximizeButton, restoreButton, noteButton] {
+            btn.contentTintColor = secondary
+        }
+        noteButton.layer?.backgroundColor = noteText.isEmpty
+            ? NSColor.clear.cgColor : accent.withAlphaComponent(0.16).cgColor
+        noteButton.contentTintColor = noteText.isEmpty ? secondary : accent
+        let thumbActive = collection.thumbnailMode
+        thumbnailButton.contentTintColor = thumbActive ? accent : secondary
+        thumbnailButton.layer?.backgroundColor = thumbActive
+            ? accent.withAlphaComponent(0.16).cgColor : NSColor.clear.cgColor
+        let symbol = thumbActive ? "list.bullet" : "square.grid.2x2"
+        let tip = thumbActive ? "切换为列表".localized : "切换为缩略图".localized
+        thumbnailButton.toolTip = tip
+        if let sym = NSImage(systemSymbolName: symbol, accessibilityDescription: tip) {
+            thumbnailButton.image = sym
+        }
+        filterButton.contentTintColor = filterActive ? accent : secondary
+        filterButton.layer?.backgroundColor = filterActive
+            ? accent.withAlphaComponent(0.16).cgColor : NSColor.clear.cgColor
     }
 
     override func layout() {
         super.layout()
-        let w = Self.cardWidth
+        let w = cardWidth
         let h = desiredHeight
         if abs(frame.width - w) > 0.5 || abs(frame.height - h) > 0.5 {
             frame.size = NSSize(width: w, height: h)
         }
-        showActions = !collection.collapsed
-        let bodyHeight = max(0, h - Self.headerHeight - 1)
-        scrollView.isHidden = collection.collapsed || bodyHeight <= 0
-        scrollView.frame = NSRect(x: 1, y: Self.headerHeight + 1,
-                                  width: max(1, w - 2), height: bodyHeight)
-        divider.isHidden = collection.collapsed
-        divider.frame = NSRect(x: 0, y: Self.headerHeight, width: w, height: 1)
-
-        if let sym = NSImage(systemSymbolName: collection.collapsed ? "chevron.right" : "chevron.down",
-                             accessibilityDescription: "折叠".localized) {
-            collapseButton.image = sym
-        }
         let btnY = (Self.headerHeight - 22) / 2
-        deleteButton.frame = NSRect(x: bounds.width - 29, y: btnY, width: 22, height: 22)
-        collapseButton.frame = NSRect(x: deleteButton.frame.minX - 2 - 22, y: btnY, width: 22, height: 22)
-        exportButton.frame = NSRect(x: collapseButton.frame.minX - 4 - 58, y: btnY, width: 58, height: 22)
-        renameButton.frame = NSRect(x: exportButton.frame.minX - 4 - 48, y: btnY, width: 48, height: 22)
-        titleRect = NSRect(x: 34, y: 9, width: max(40, renameButton.frame.minX - 42), height: 22)
+        closeButton.frame = NSRect(x: 8, y: btnY, width: 22, height: 22)
+        minimizeButton.frame = NSRect(x: 34, y: btnY, width: 20, height: 22)
+        maximizeButton.frame = NSRect(x: 58, y: btnY, width: 22, height: 22)
+        restoreButton.frame = NSRect(x: 58, y: btnY, width: 22, height: 22)
+
+        filterButton.frame = NSRect(x: bounds.width - 6 - 24, y: 8, width: 24, height: 24)
+        thumbnailButton.frame = NSRect(x: filterButton.frame.minX - 2 - 22, y: btnY, width: 22, height: 22)
+        noteButton.frame = NSRect(x: thumbnailButton.frame.minX - 2 - 22, y: btnY, width: 22, height: 22)
+        let titleStart: CGFloat = 84
+        let titleEnd: CGFloat = noteButton.frame.minX - 8
+        titleRect = NSRect(x: titleStart, y: 6, width: max(40, titleEnd - titleStart), height: 28)
         if !nameEditor.isHidden {
-            nameEditor.frame = NSRect(x: 34, y: btnY - 1,
-                                      width: max(60, renameButton.frame.minX - 40), height: 24)
+            nameEditor.frame = NSRect(x: titleStart, y: btnY - 1,
+                                      width: max(60, titleRect.width), height: 24)
         }
 
+        let noteH: CGFloat = noteText.isEmpty ? 0 : CardNoteBarView.barHeight
+        let bodyH = max(0, h - Self.headerHeight - 1 - noteH)
+        scrollView.isHidden = bodyH <= 0
+        scrollView.frame = NSRect(x: 1, y: Self.headerHeight + 1,
+                                  width: max(1, w - 2), height: bodyH)
+        divider.isHidden = false
+        divider.frame = NSRect(x: 0, y: Self.headerHeight, width: w, height: 1)
+        noteBar.isHidden = noteText.isEmpty
+        noteBar.frame = NSRect(x: 0, y: h - noteH, width: w, height: noteH)
+        noteBar.text = noteText
+        noteBar.colors = colors
+        noteBar.accent = noteColorHex.isEmpty ? accent : (colorFromHex(noteColorHex) ?? accent)
+
+        if tableView.rowHeight != rowHeight { tableView.rowHeight = rowHeight }
         let colWidth = max(1, scrollView.bounds.width)
         let wantedColumn = max(1, colWidth - tableRowInset * 2)
         if let col = tableView.tableColumns.first, abs(col.width - wantedColumn) > 0.5 {
             col.width = wantedColumn
         }
         let tableFrame = NSRect(x: 0, y: 0, width: colWidth,
-                                height: max(1, CGFloat(collection.items.count) * rowHeight))
+                                height: max(1, CGFloat(visibleItems.count) * rowHeight))
         if tableView.frame != tableFrame {
             tableView.frame = tableFrame
             tableView.noteNumberOfRowsChanged()
         }
-        scrollView.hasVerticalScroller = collection.items.count > 7
+        scrollView.hasVerticalScroller = visibleItems.count > 7 && bodyH < CGFloat(visibleItems.count) * rowHeight
         needsDisplay = true
-    }
-
-    private var showActions = true {
-        didSet {
-            renameButton.isHidden = !showActions
-            exportButton.isHidden = !showActions
-            renameButton.isEnabled = showActions
-            exportButton.isEnabled = showActions
-        }
     }
 
     private func refreshUI() {
         tableView.reloadData()
+        applyButtonStyles()
         needsLayout = true
     }
 
-    // MARK: - 标题栏交互：拖动卡片位置、点击标题重命名
+    private func syncNoteBar() {
+        noteBar.text = noteText
+        noteBar.accent = noteColorHex.isEmpty ? accent : (colorFromHex(noteColorHex) ?? accent)
+        applyButtonStyles()
+    }
+
+    // MARK: - 标题栏交互：拖动卡片位置、双击标题改名
 
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
-        if p.y <= Self.headerHeight, p.x < renameButton.frame.minX {
-            dragStartWindow = event.locationInWindow
-            dragStartOrigin = frame.origin
-            dragMoved = false
-            pendingTitleClick = titleRect.contains(p)
+        guard p.y <= Self.headerHeight, titleRect.contains(p) else { return }
+        if event.clickCount == 2 {
+            beginNameEditing()
+            return
         }
+        dragStartWindow = event.locationInWindow
+        dragStartOrigin = frame.origin
+        dragMoved = false
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -279,27 +336,27 @@ final class CollectionCardView: NSView,
     override func mouseUp(with event: NSEvent) {
         if dragStartWindow != nil {
             let moved = dragMoved
-            let rename = pendingTitleClick && !moved
             dragStartWindow = nil
             dragStartOrigin = nil
             dragMoved = false
-            pendingTitleClick = false
             if moved {
                 collection.x = Double(frame.origin.x)
                 collection.y = Double(frame.origin.y)
                 delegate?.collectionCardDidChange(self)
-            } else if rename {
-                beginNameEditing()
             }
         }
         super.mouseUp(with: event)
     }
 
     private func beginNameEditing() {
+        guard let delegate else { return }
+        let note = delegate.collectionCardNote(for: collection.id)
+        noteText = note.text
+        noteColorHex = note.colorHex
         nameEditor.stringValue = collection.name
         nameEditor.isHidden = false
-        nameEditor.frame = NSRect(x: 34, y: (Self.headerHeight - 24) / 2,
-                                  width: max(60, renameButton.frame.minX - 40), height: 24)
+        nameEditor.frame = NSRect(x: titleRect.minX, y: (Self.headerHeight - 24) / 2,
+                                  width: titleRect.width, height: 24)
         window?.makeFirstResponder(nameEditor)
         nameEditor.selectText(nil)
     }
@@ -322,7 +379,6 @@ final class CollectionCardView: NSView,
     // MARK: - 绘制
 
     override func draw(_ dirtyRect: NSRect) {
-        // 与普通目录卡片一致的圆角、阴影与主题色描边，区别于角落胶囊
         let radius: CGFloat = 10
         let outline = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1),
                                    xRadius: radius, yRadius: radius)
@@ -350,50 +406,55 @@ final class CollectionCardView: NSView,
         (dropHighlight ? accent.withAlphaComponent(0.95) : accent.withAlphaComponent(0.92)).setStroke()
         outline.lineWidth = dropHighlight ? 2.5 : 1.6
         outline.stroke()
-        if !collection.collapsed {
-            capsuleBorderColor(for: colors, strong: true).setFill()
-            NSRect(x: 0, y: Self.headerHeight, width: bounds.width, height: 1).fill()
-        }
+        capsuleBorderColor(for: colors, strong: true).setFill()
+        NSRect(x: 0, y: Self.headerHeight, width: bounds.width, height: 1).fill()
 
-        let iconRect = NSRect(x: 10, y: 10, width: 20, height: 20)
-        accent.withAlphaComponent(0.14).setFill()
-        NSBezierPath(roundedRect: iconRect, xRadius: 6, yRadius: 6).fill()
-        if let icon = NSImage(systemSymbolName: "square.stack",
-                              accessibilityDescription: "虚拟选集".localized) {
+        // 与普通卡片一致的居中「图标 + 名称 + 条目数」标题区
+        let title = (collection.name.isEmpty ? "虚拟选集".localized : collection.name) as NSString
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: AppFonts.font(13, weight: .semibold),
+            .foregroundColor: colors.primary
+        ]
+        let countAttrs: [NSAttributedString.Key: Any] = [
+            .font: AppFonts.font(11.5),
+            .foregroundColor: colors.secondary
+        ]
+        let count = "\(collection.items.count)" as NSString
+        let cw = count.size(withAttributes: countAttrs).width
+        let available = max(60, titleRect.width - 16)
+        let maxTitleW = max(40, available - 16 - 6 - 8 - cw)
+        var displayTitle = title
+        var titleWidth = displayTitle.size(withAttributes: attrs).width
+        if titleWidth > maxTitleW {
+            var lo = 0, hi = title.length
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2
+                let candidate = title.substring(to: mid) + "…"
+                if (candidate as NSString).size(withAttributes: attrs).width <= maxTitleW { lo = mid }
+                else { hi = mid - 1 }
+            }
+            displayTitle = (title.substring(to: lo) + "…") as NSString
+            titleWidth = displayTitle.size(withAttributes: attrs).width
+        }
+        let totalW: CGFloat = 16 + 6 + titleWidth + 8 + cw
+        let startX = titleRect.midX - totalW / 2
+        let iconRect = NSRect(x: startX, y: 10, width: 16, height: 16)
+        accent.withAlphaComponent(0.18).setFill()
+        NSBezierPath(roundedRect: iconRect, xRadius: 4, yRadius: 4).fill()
+        if let icon = NSImage(systemSymbolName: "square.stack", accessibilityDescription: "虚拟选集".localized) {
             let tinted = icon.copy() as? NSImage
             tinted?.isTemplate = true
             accent.setFill()
-            tinted?.draw(in: iconRect.insetBy(dx: 3, dy: 3))
+            tinted?.draw(in: iconRect.insetBy(dx: 2.5, dy: 2.5))
         }
-
-        let title = (collection.name.isEmpty ? "虚拟选集".localized : collection.name) as NSString
-        let titleAttrs: [NSAttributedString.Key: Any] = [
-            .font: AppFonts.font(12.5, weight: .semibold),
-            .foregroundColor: colors.primary
-        ]
-        let maxTitleW = max(40, renameButton.frame.minX - 42)
-        let titleW = min(title.size(withAttributes: titleAttrs).width, maxTitleW)
-        titleRect = NSRect(x: 34, y: 9, width: maxTitleW, height: 22)
         if nameEditor.isHidden {
-            title.draw(at: NSPoint(x: 34, y: 11), withAttributes: titleAttrs)
+            displayTitle.draw(in: NSRect(x: iconRect.maxX + 6, y: 9.5, width: titleWidth + 2, height: 18),
+                              withAttributes: attrs)
+            count.draw(in: NSRect(x: iconRect.maxX + 6 + titleWidth + 8, y: 10.5, width: cw + 4, height: 16),
+                       withAttributes: countAttrs)
         }
 
-        let count = collection.items.count
-        if count > 0 {
-            let badgeText = "\(count)" as NSString
-            let badgeAttrs: [NSAttributedString.Key: Any] = [
-                .font: AppFonts.font(10, weight: .semibold),
-                .foregroundColor: accent
-            ]
-            let bw = max(20, badgeText.size(withAttributes: badgeAttrs).width + 10)
-            let badgeRect = NSRect(x: 34 + titleW + 5, y: 12, width: bw, height: 16)
-            accent.withAlphaComponent(collectionIsDark(colors) ? 0.22 : 0.15).setFill()
-            NSBezierPath(roundedRect: badgeRect, xRadius: 8, yRadius: 8).fill()
-            badgeText.draw(at: NSPoint(x: badgeRect.minX + (bw - badgeText.size(withAttributes: badgeAttrs).width) / 2,
-                                       y: badgeRect.minY + 2), withAttributes: badgeAttrs)
-        }
-
-        if !collection.collapsed && collection.items.isEmpty {
+        if collection.items.isEmpty && !collection.collapsed {
             let hint = "拖入文件，或在文件右键菜单中「加入选集」".localized
             let hintAttrs: [NSAttributedString.Key: Any] = [
                 .font: AppFonts.font(10.5),
@@ -406,22 +467,97 @@ final class CollectionCardView: NSView,
         }
     }
 
-    // MARK: - 按钮动作
+    // MARK: - 标题栏按钮动作
 
-    @objc private func collapseTapped() {
-        collection.collapsed.toggle()
+    @objc private func closeTapped() { delegate?.collectionCardDidRequestDelete(self) }
+    @objc private func minimizeTapped() { delegate?.collectionCardDidRequestMinimize(self) }
+    @objc private func maximizeTapped() { delegate?.collectionCardDidRequestMaximize(self) }
+    @objc private func restoreTapped() { delegate?.collectionCardDidRequestRestore(self) }
+
+    @objc private func editNote() {
+        guard let delegate else { return }
+        let note = delegate.collectionCardNote(for: collection.id)
+        noteText = note.text
+        noteColorHex = note.colorHex
+        CardNoteEditor.shared.show(from: noteButton, text: noteText, colorHex: noteColorHex) { [weak self] text, hex in
+            guard let self else { return }
+            self.noteText = text
+            self.noteColorHex = hex
+            self.delegate?.collectionCard(self, didEditNote: text, colorHex: hex)
+        }
+    }
+
+    @objc private func toggleThumbnailMode() {
+        collection.thumbnailMode.toggle()
         delegate?.collectionCardDidChange(self)
     }
 
-    @objc private func renameTapped() { beginNameEditing() }
+    @objc private func showFilterMenu() {
+        let menu = NSMenu()
+        func add(_ title: String, status: CollectionFilterStatus, ext: String = "", name: String = "", checked: Bool) {
+            let item = NSMenuItem(title: title, action: #selector(applyFilter(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = ["status": status.rawValue, "ext": ext, "name": name]
+            item.state = checked ? .on : .off
+            menu.addItem(item)
+        }
+        add(L10n.fmt("全部 (%@)", String(collection.items.count)), status: .all, checked: !filterActive)
+        let nameItem = NSMenuItem(title: "按名称筛选…".localized, action: #selector(promptNameFilter), keyEquivalent: "")
+        nameItem.target = self
+        menu.addItem(nameItem)
+        menu.addItem(NSMenuItem.separator())
 
-    @objc private func deleteTapped() {
-        delegate?.collectionCardDidRequestDelete(self)
+        let valid = collection.items.filter(\.exists).count
+        add(L10n.fmt("仅有效 (%@)", String(valid)), status: .valid,
+            checked: collection.filterStatus == .valid && collection.filterExtension.isEmpty && collection.filterName.isEmpty)
+        add(L10n.fmt("仅失效 (%@)", String(collection.items.count - valid)), status: .missing,
+            checked: collection.filterStatus == .missing && collection.filterExtension.isEmpty && collection.filterName.isEmpty)
+
+        var extCounts: [String: Int] = [:]
+        for item in collection.items {
+            let ext = item.url.pathExtension.lowercased()
+            if !ext.isEmpty { extCounts[ext, default: 0] += 1 }
+        }
+        if !extCounts.isEmpty {
+            menu.addItem(NSMenuItem.separator())
+            for (ext, count) in extCounts.sorted(by: { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }).prefix(10) {
+                add("\(ext) (\(count))", status: .all, ext: ext, checked: collection.filterExtension == ext)
+            }
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: filterButton.bounds.maxX - 150, y: filterButton.bounds.minY - 4),
+                   in: filterButton)
     }
+
+    @objc private func applyFilter(_ sender: NSMenuItem) {
+        guard let info = sender.representedObject as? [String: String],
+              let status = CollectionFilterStatus(rawValue: info["status"] ?? "") else { return }
+        collection.filterStatus = status
+        collection.filterExtension = info["ext"] ?? ""
+        collection.filterName = ""
+        delegate?.collectionCardDidChange(self)
+    }
+
+    @objc private func promptNameFilter() {
+        let alert = NSAlert()
+        alert.messageText = "按名称筛选选集".localized
+        alert.informativeText = "留空则取消名称筛选。".localized
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        field.stringValue = collection.filterName
+        alert.accessoryView = field
+        alert.addButton(withTitle: "确定".localized)
+        alert.addButton(withTitle: "取消".localized)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        collection.filterName = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        collection.filterStatus = .all
+        collection.filterExtension = ""
+        delegate?.collectionCardDidChange(self)
+    }
+
+    // MARK: - 表格数据与条目动作
 
     private func selectedItems() -> [CollectionItem] {
         tableView.selectedRowIndexes.compactMap { row in
-            row < collection.items.count ? collection.items[row] : nil
+            row < visibleItems.count ? visibleItems[row] : nil
         }
     }
 
@@ -472,6 +608,43 @@ final class CollectionCardView: NSView,
         ShareSupport.share(urls: valid.map(\.url), from: tableView)
     }
 
+    // MARK: - 右键菜单（整张卡片可用，含重命名入口）
+
+    override func rightMouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        let row = p.y > Self.headerHeight ? tableView.row(at: tableView.convert(p, from: self)) : -1
+        if row >= 0, row < visibleItems.count, !tableView.selectedRowIndexes.contains(row) {
+            tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        }
+        let sel = selectedItems()
+        let validCount = sel.filter(\.exists).count
+        let menu = NSMenu()
+        func add(_ title: String, _ action: Selector, _ enabled: Bool) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            item.isEnabled = enabled
+            menu.addItem(item)
+        }
+        if !sel.isEmpty {
+            add(sel.count > 1 ? L10n.fmt("分享选中的 %@ 项…", String(sel.count)) : "分享…".localized,
+                #selector(shareSelected), validCount > 0)
+            add("在 Finder 中显示".localized, #selector(revealSelectedInFinder), validCount > 0)
+            add("在画布中显示所在目录".localized, #selector(revealSelectedInCanvas), sel.count == 1)
+            add("从选集移除".localized, #selector(removeSelected), true)
+            menu.addItem(NSMenuItem.separator())
+        }
+        add("重命名选集…".localized, #selector(renameFromMenu), true)
+        add("导出清单…".localized, #selector(exportManifest), true)
+        add("卡片便签…".localized, #selector(editNote), true)
+        menu.addItem(NSMenuItem.separator())
+        add("删除选集…".localized, #selector(closeTapped), true)
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
+    }
+
+    @objc private func renameFromMenu() {
+        beginNameEditing()
+    }
+
     // MARK: - 导出清单
 
     @objc private func exportManifest() {
@@ -504,6 +677,9 @@ final class CollectionCardView: NSView,
         lines.append("")
         lines.append("\("导出时间".localized)：\(fmt.string(from: Date()))")
         lines.append("\("条目数".localized)：\(total)（\("有效".localized) \(valid)，\("失效".localized) \(missing)）")
+        if !noteText.isEmpty {
+            lines.append("\("卡片便签".localized)：\(noteText.replacingOccurrences(of: "\n", with: " "))")
+        }
         lines.append("")
         lines.append("| \("状态".localized) | \("名称".localized) | \("原路径".localized) |")
         lines.append("| --- | --- | --- |")
@@ -516,13 +692,11 @@ final class CollectionCardView: NSView,
         return lines.joined(separator: "\n") + "\n"
     }
 
-    // MARK: - 表格数据
-
-    func numberOfRows(in tableView: NSTableView) -> Int { collection.items.count }
+    func numberOfRows(in tableView: NSTableView) -> Int { visibleItems.count }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard row < collection.items.count else { return nil }
-        let item = collection.items[row]
+        guard row < visibleItems.count else { return nil }
+        let item = visibleItems[row]
         let id = NSUserInterfaceItemIdentifier(rawValue: "CollectionRow")
         let cell = (tableView.makeView(withIdentifier: id, owner: self) as? CollectionRowView) ?? {
             let c = CollectionRowView(frame: .zero)
@@ -534,36 +708,8 @@ final class CollectionCardView: NSView,
             }
             return c
         }()
-        cell.configure(item: item, colors: colors, accent: accent)
+        cell.configure(item: item, colors: colors, accent: accent, thumbnailMode: collection.thumbnailMode)
         return cell
-    }
-
-    // MARK: - 右键菜单
-
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
-        if tableView.selectedRowIndexes.isEmpty,
-           tableView.clickedRow >= 0, tableView.clickedRow < collection.items.count {
-            tableView.selectRowIndexes(IndexSet(integer: tableView.clickedRow), byExtendingSelection: false)
-        }
-        let sel = selectedItems()
-        let validCount = sel.filter(\.exists).count
-        func add(_ title: String, _ action: Selector, _ enabled: Bool) {
-            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
-            item.target = self
-            item.isEnabled = enabled
-            menu.addItem(item)
-        }
-        add(sel.count > 1 ? L10n.fmt("分享选中的 %@ 项…", String(sel.count)) : "分享…".localized,
-            #selector(shareSelected), validCount > 0)
-        add("在 Finder 中显示".localized, #selector(revealSelectedInFinder), validCount > 0)
-        add("在画布中显示所在目录".localized, #selector(revealSelectedInCanvas), sel.count == 1)
-        menu.addItem(NSMenuItem.separator())
-        add("从选集移除".localized, #selector(removeSelected), !sel.isEmpty)
-        menu.addItem(NSMenuItem.separator())
-        add("重命名选集…".localized, #selector(renameTapped), true)
-        add("导出清单…".localized, #selector(exportManifest), true)
-        add("删除选集…".localized, #selector(deleteTapped), true)
     }
 
     // MARK: - 拖入登记路径引用
@@ -619,7 +765,6 @@ final class CollectionCardView: NSView,
             added += 1
         }
         guard added > 0 else { return }
-        collection.collapsed = false
         delegate?.collectionCardDidChange(self)
     }
 }
@@ -633,6 +778,7 @@ private final class CollectionRowView: NSView {
     private let warningLabel = NSTextField(labelWithString: "")
     private let removeButton = CollectionPillButton()
     private var colors: ThemeColors = Formatters.colorForTheme(.light, palette: .paper, style: .classic)
+    private var thumbnailMode = false
     var onRemove: (() -> Void)?
 
     override init(frame frameRect: NSRect) {
@@ -673,8 +819,9 @@ private final class CollectionRowView: NSView {
 
     @objc private func removeTapped() { onRemove?() }
 
-    func configure(item: CollectionItem, colors: ThemeColors, accent: NSColor) {
+    func configure(item: CollectionItem, colors: ThemeColors, accent: NSColor, thumbnailMode: Bool) {
         self.colors = colors
+        self.thumbnailMode = thumbnailMode
         let exists = item.exists
         iconView.image = NSWorkspace.shared.icon(forFile: item.sourcePath)
         iconView.alphaValue = exists ? 1 : 0.45
@@ -687,17 +834,26 @@ private final class CollectionRowView: NSView {
         removeButton.fillColor = collectionSoftFill(for: colors, alpha: 0.10)
         removeButton.contentTintColor = colors.secondary
         wantsLayer = true
+        needsLayout = true
     }
 
     override func layout() {
         super.layout()
-        iconView.frame = NSRect(x: 10, y: (bounds.height - 24) / 2, width: 24, height: 24)
+        let iconSide: CGFloat = thumbnailMode ? 44 : 24
+        let iconX: CGFloat = thumbnailMode ? 10 : 10
+        iconView.frame = NSRect(x: iconX, y: (bounds.height - iconSide) / 2, width: iconSide, height: iconSide)
         removeButton.frame = NSRect(x: bounds.maxX - 30, y: (bounds.height - 22) / 2, width: 22, height: 22)
-        let textX: CGFloat = 40
+        let textX = iconX + iconSide + 8
         let textW = max(60, removeButton.frame.minX - textX - 6)
-        nameLabel.frame = NSRect(x: textX, y: bounds.height - 23, width: textW, height: 16)
-        sourceLabel.frame = NSRect(x: textX, y: 5, width: textW - (warningLabel.isHidden ? 0 : 76), height: 13)
-        warningLabel.frame = NSRect(x: bounds.maxX - 84, y: 5, width: 56, height: 13)
+        if thumbnailMode {
+            nameLabel.frame = NSRect(x: textX, y: bounds.height - 29, width: textW, height: 16)
+            sourceLabel.frame = NSRect(x: textX, y: 19, width: textW - (warningLabel.isHidden ? 0 : 76), height: 13)
+            warningLabel.frame = NSRect(x: bounds.maxX - 84, y: 19, width: 56, height: 13)
+        } else {
+            nameLabel.frame = NSRect(x: textX, y: bounds.height - 23, width: textW, height: 16)
+            sourceLabel.frame = NSRect(x: textX, y: 5, width: textW - (warningLabel.isHidden ? 0 : 76), height: 13)
+            warningLabel.frame = NSRect(x: bounds.maxX - 84, y: 5, width: 56, height: 13)
+        }
     }
 
     override func draw(_ dirtyRect: NSRect) {

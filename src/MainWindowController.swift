@@ -563,7 +563,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             ("搜索语法".localized, "ext:pdf  kind:image  size:>10mb  dm:7d  -关键词".localized),
             ("搜索结果右键 / ⌥回车".localized, "在画布中显示所在目录并选中该行".localized),
             ("导线上的「展开 N 层」胶囊".localized, "展开祖先卡与当前卡之间的全部目录层级".localized),
-            ("工具栏「新建虚拟选集」".localized, "在空白处直接建立选集卡，默认依次命名「选集1、选集2…」，点击卡片标题可改名".localized),
+            ("工具栏「新建虚拟选集」".localized, "在空白处直接建立选集卡，默认依次命名「选集1、选集2…」；双击选集名或右键卡片可改名".localized),
             ("文件右键「加入选集 ▸」".localized, "把跨目录文件登记为路径引用，不移动、不复制原文件".localized),
             ("⌘ 1 / 2 / 3 / 4", "向右 / 向下 / 星形 / 手动排布".localized),
             ("⌘ 0", "缩放至适合全部节点".localized),

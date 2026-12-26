@@ -339,6 +339,10 @@ struct CollectionItem: Codable, Equatable, Identifiable {
     var exists: Bool { FileManager.default.fileExists(atPath: sourcePath) }
 }
 
+enum CollectionFilterStatus: String, Codable {
+    case all, valid, missing
+}
+
 /// 虚拟选集：跨目录的持久路径引用集合，解决「这些文件属于同一件事」
 struct VirtualCollection: Codable, Equatable, Identifiable {
     var id: UUID = UUID()
@@ -349,6 +353,14 @@ struct VirtualCollection: Codable, Equatable, Identifiable {
     var x: Double = 80
     var y: Double = 120
     var createdAt: Date = Date()
+    var minimized: Bool = false
+    var maximized: Bool = false
+    var restoreX: Double = 80
+    var restoreY: Double = 120
+    var thumbnailMode: Bool = false
+    var filterStatus: CollectionFilterStatus = .all
+    var filterExtension: String = ""
+    var filterName: String = ""
 }
 
 struct Workspace: Codable {

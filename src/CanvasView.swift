@@ -34,6 +34,7 @@ final class MinimizedCardIconView: NSView {
     var colors: ThemeColors
     var accent: NSColor
     var isSearchCard: Bool
+    var isCollection: Bool = false
     var folderPath: String?
     var onRestore: (UUID) -> Void
     var onMove: (UUID, NSPoint) -> Void
@@ -144,6 +145,18 @@ final class MinimizedCardIconView: NSView {
             accent.setFill()
             NSBezierPath(ovalIn: NSRect(x: bounds.maxX - pinR * 2 - 7, y: 7,
                                         width: pinR * 2, height: pinR * 2)).fill()
+        } else if isCollection {
+            let iconSide = s * 0.48
+            let rect = NSRect(x: cx - iconSide / 2, y: cy - iconSide / 2,
+                              width: iconSide, height: iconSide)
+            accent.withAlphaComponent(0.16).setFill()
+            NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8).fill()
+            if let sym = NSImage(systemSymbolName: "square.stack", accessibilityDescription: "虚拟选集".localized) {
+                let tinted = sym.copy() as? NSImage
+                tinted?.isTemplate = true
+                accent.setFill()
+                tinted?.draw(in: rect.insetBy(dx: 6, dy: 6))
+            }
         } else {
             // 使用 macOS 原生目录图标，保留 Finder 的蓝色质感与特殊文件夹装饰
             let iconSide = s * 0.56
@@ -226,6 +239,7 @@ final class CanvasView: NSView, NodeViewDelegate {
     private let stagingCard = StagingCardView()
     /// 「虚拟选集」卡片（跨目录路径引用集合，独立于节点树与导线，可拖动位置）
     private var collectionCards: [UUID: CollectionCardView] = [:]
+    private var minimizedCollectionIcons: [UUID: MinimizedCardIconView] = [:]
     /// 拖拽期间临时出现的「废纸篓」投放胶囊
     private let trashCapsule = TrashCapsuleView()
     private var localDragging = false
@@ -776,6 +790,11 @@ final class CanvasView: NSView, NodeViewDelegate {
 
     /// 虚拟选集卡片随画布平移缩放，位置存于工作区，不参与目录树导线
     private func syncCollectionCards() {
+        // 兼容旧版折叠态：迁移为最小化图标
+        for idx in workspace.collections.indices where workspace.collections[idx].collapsed {
+            workspace.collections[idx].collapsed = false
+            workspace.collections[idx].minimized = true
+        }
         let ids = Set(workspace.collections.map(\.id))
         for (id, view) in collectionCards where !ids.contains(id) {
             view.removeFromSuperview()
@@ -794,19 +813,72 @@ final class CanvasView: NSView, NodeViewDelegate {
             if view.collection != col { view.collection = col }
             view.colors = colors
             view.accent = Palette.color(0)
-            let f = NSRect(x: CGFloat(col.x), y: CGFloat(col.y),
-                           width: CollectionCardView.cardWidth, height: view.desiredHeight)
+            let note = workspace.cardNotes["collection:\(col.id.uuidString)"]
+            view.noteText = note?.text ?? ""
+            view.noteColorHex = note?.colorHex ?? ""
+            view.isHidden = col.minimized
+            let f = collectionFrame(for: col, view: view)
             if view.frame != f { view.frame = f }
         }
+        syncCollectionMinimizedIcons()
+    }
+
+    private func collectionFrame(for col: VirtualCollection, view: CollectionCardView) -> NSRect {
+        if col.maximized {
+            let vis = logicalFrame(fromScreen: bounds)
+            let w = max(CollectionCardView.defaultWidth, vis.width - 40)
+            let h = max(180, vis.height - 40)
+            view.cardWidth = w
+            view.maximizedSize = NSSize(width: w, height: h)
+            return NSRect(x: vis.minX + 20, y: vis.minY + 20, width: w, height: h)
+        }
+        view.cardWidth = CollectionCardView.defaultWidth
+        view.maximizedSize = nil
+        return NSRect(x: CGFloat(col.x), y: CGFloat(col.y),
+                      width: CollectionCardView.defaultWidth, height: view.contentHeight)
     }
 
     private func syncCollectionCardFrames() {
         for col in workspace.collections {
             guard let view = collectionCards[col.id] else { continue }
-            let f = NSRect(x: CGFloat(col.x), y: CGFloat(col.y),
-                           width: CollectionCardView.cardWidth, height: view.desiredHeight)
-            if view.frame != f { view.frame = f }
             view.colors = colors
+            let f = collectionFrame(for: col, view: view)
+            if view.frame != f { view.frame = f }
+        }
+    }
+
+    private func syncCollectionMinimizedIcons() {
+        for col in workspace.collections where col.minimized {
+            let icon: MinimizedCardIconView
+            if let existing = minimizedCollectionIcons[col.id] {
+                icon = existing
+                icon.title = col.name
+                icon.count = col.items.count
+                icon.colors = colors
+                icon.accent = Palette.color(0)
+                icon.updateToolTip()
+            } else {
+                icon = MinimizedCardIconView(nodeID: col.id, title: col.name, count: col.items.count,
+                                             colors: colors, accent: Palette.color(0),
+                                             isSearchCard: false,
+                                             onRestore: { [weak self] in self?.restoreCollectionIcon(id: $0) },
+                                             onMove: { [weak self] in self?.moveCollectionIcon(id: $0, by: $1) },
+                                             onClose: { [weak self] in self?.removeCollection(id: $0) })
+                icon.isCollection = true
+                addSubview(icon)
+                minimizedCollectionIcons[col.id] = icon
+            }
+            let p = NSPoint(x: CGFloat(col.x) * zoom + pan.x, y: CGFloat(col.y) * zoom + pan.y)
+            let display = NSPoint(x: min(max(p.x, 8), max(8, bounds.width - 96)),
+                                  y: min(max(p.y, 8), max(8, bounds.height - 96)))
+            let side = max(56, min(120, 80 * zoom))
+            icon.frame = NSRect(x: display.x, y: display.y, width: side, height: side)
+            icon.needsDisplay = true
+        }
+        for (id, icon) in minimizedCollectionIcons
+            where !workspace.collections.contains(where: { $0.id == id && $0.minimized }) {
+            icon.removeFromSuperview()
+            minimizedCollectionIcons.removeValue(forKey: id)
         }
     }
 
@@ -815,6 +887,8 @@ final class CanvasView: NSView, NodeViewDelegate {
         syncCardStage()
         for view in nodeViews.values { view.zoomScale = zoom }
         syncMinimizedIcons()
+        syncCollectionCardFrames()
+        syncCollectionMinimizedIcons()
         updateConnections()
         needsDisplay = true
     }
@@ -948,7 +1022,11 @@ final class CanvasView: NSView, NodeViewDelegate {
     private func maximize(nodeID: UUID) {
         guard let view = nodeViews[nodeID] else { return }
         if maximizedNodeID == nodeID { return }
+        for idx in workspace.collections.indices where workspace.collections[idx].maximized {
+            workspace.collections[idx].maximized = false
+        }
         if maximizedNodeID != nil { restoreMaximized(animated: false) }
+        syncCollectionCards()
         cancelAnimations()
         let current = screenFrame(fromLogical: view.frame)
         maximizeSavedFrame = current
@@ -1829,7 +1907,8 @@ final class CanvasView: NSView, NodeViewDelegate {
         let onOverlay = (!(searchResultsOverlay?.isHidden ?? true) && (searchResultsOverlay?.frame.contains(p) ?? false))
             || (!(shortcutOverlayView?.isHidden ?? true) && (shortcutOverlayView?.frame.contains(p) ?? false))
             || (!stagingCard.isHidden && stagingCard.frame.contains(p))
-            || collectionCards.values.contains { screenFrame(fromLogical: $0.frame).contains(p) }
+            || collectionCards.values.contains { !$0.isHidden && screenFrame(fromLogical: $0.frame).contains(p) }
+            || minimizedCollectionIcons.values.contains { $0.frame.contains(p) }
             || (!trashCapsule.isHidden && trashCapsule.frame.contains(p))
             || levelCapsules.contains { $0.rect.contains(p) }
         if !onCard && !onOverlay {
@@ -2484,12 +2563,84 @@ extension CanvasView: CollectionCardDelegate {
         guard let idx = workspace.collections.firstIndex(where: { $0.id == view.collection.id }) else { return }
         workspace.collections[idx] = view.collection
         syncCollectionCardFrames()
+        syncCollectionMinimizedIcons()
         delegate?.canvasViewDidChange(self)
         onDirty?()
     }
 
     func collectionCard(_ view: CollectionCardView, revealInCanvas url: URL) {
         reveal(url: url)
+    }
+
+    func collectionCardNote(for id: UUID) -> (text: String, colorHex: String) {
+        guard let note = workspace.cardNotes["collection:\(id.uuidString)"] else { return ("", "") }
+        return (note.text, note.colorHex)
+    }
+
+    func collectionCard(_ view: CollectionCardView, didEditNote text: String, colorHex: String) {
+        let key = "collection:\(view.collection.id.uuidString)"
+        if text.isEmpty && colorHex.isEmpty {
+            workspace.cardNotes.removeValue(forKey: key)
+        } else {
+            workspace.cardNotes[key] = CardNoteData(text: text, colorHex: colorHex)
+        }
+        syncCollectionCardFrames()
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+    }
+
+    func collectionCardDidRequestMinimize(_ view: CollectionCardView) {
+        guard let idx = workspace.collections.firstIndex(where: { $0.id == view.collection.id }) else { return }
+        workspace.collections[idx].minimized = true
+        workspace.collections[idx].maximized = false
+        syncCollectionCards()
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+    }
+
+    func collectionCardDidRequestMaximize(_ view: CollectionCardView) {
+        guard let idx = workspace.collections.firstIndex(where: { $0.id == view.collection.id }) else { return }
+        if maximizedNodeID != nil { restoreMaximized(animated: false) }
+        if let other = workspace.collections.firstIndex(where: { $0.maximized }) {
+            workspace.collections[other].maximized = false
+        }
+        workspace.collections[idx].restoreX = workspace.collections[idx].x
+        workspace.collections[idx].restoreY = workspace.collections[idx].y
+        workspace.collections[idx].maximized = true
+        syncCollectionCards()
+        adjustPanToReveal(screenFrame(fromLogical: collectionFrame(for: workspace.collections[idx],
+                                                                   view: collectionCards[view.collection.id] ?? view)))
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+    }
+
+    func collectionCardDidRequestRestore(_ view: CollectionCardView) {
+        guard let idx = workspace.collections.firstIndex(where: { $0.id == view.collection.id }) else { return }
+        workspace.collections[idx].maximized = false
+        workspace.collections[idx].x = workspace.collections[idx].restoreX
+        workspace.collections[idx].y = workspace.collections[idx].restoreY
+        syncCollectionCards()
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+    }
+
+    private func restoreCollectionIcon(id: UUID) {
+        guard let idx = workspace.collections.firstIndex(where: { $0.id == id }) else { return }
+        workspace.collections[idx].minimized = false
+        syncCollectionCards()
+        if let frame = collectionCards[id]?.frame {
+            adjustPanToReveal(screenFrame(fromLogical: frame))
+        }
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+    }
+
+    private func moveCollectionIcon(id: UUID, by delta: NSPoint) {
+        guard let idx = workspace.collections.firstIndex(where: { $0.id == id }) else { return }
+        workspace.collections[idx].x += Double(delta.x / zoom)
+        workspace.collections[idx].y += Double(-delta.y / zoom)
+        syncCollectionMinimizedIcons()
+        onDirty?()
     }
 
     func collectionCardDidRequestDelete(_ view: CollectionCardView) {
@@ -2536,7 +2687,7 @@ extension CanvasView: CollectionCardDelegate {
 
     /// 在可见画布内寻找不与现有目录卡、选集卡重叠的空白处
     private func findBlankCollectionOrigin() -> NSPoint {
-        let w = CollectionCardView.cardWidth
+        let w = CollectionCardView.defaultWidth
         let h = CollectionCardView.headerHeight + 74
         let pad: CGFloat = 22
         let visible = logicalFrame(fromScreen: bounds)
@@ -2583,7 +2734,7 @@ extension CanvasView: CollectionCardDelegate {
     }
 
     func createCollection(name: String, urls: [URL] = [], at origin: NSPoint? = nil) -> UUID {
-        let fallback = logicalPoint(for: NSPoint(x: bounds.width / 2 - CollectionCardView.cardWidth / 2,
+        let fallback = logicalPoint(for: NSPoint(x: bounds.width / 2 - CollectionCardView.defaultWidth / 2,
                                                  y: bounds.height / 2 - 120))
         let pos = origin ?? fallback
         var col = VirtualCollection(name: name, items: [], x: Double(pos.x), y: Double(pos.y))
@@ -2641,6 +2792,9 @@ extension CanvasView: CollectionCardDelegate {
     }
 
     func focusCollection(id: UUID) {
+        if workspace.collections.first(where: { $0.id == id })?.minimized == true {
+            restoreCollectionIcon(id: id)
+        }
         guard let card = collectionCards[id] else { return }
         adjustPanToReveal(screenFrame(fromLogical: card.frame))
     }
