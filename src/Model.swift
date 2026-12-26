@@ -321,6 +321,36 @@ struct StagingItem: Codable, Identifiable {
     var exists: Bool { FileManager.default.fileExists(atPath: sourcePath) }
 }
 
+/// 虚拟选集条目：仅保存源路径引用，不移动、不复制原文件
+struct CollectionItem: Codable, Equatable, Identifiable {
+    var id: UUID = UUID()
+    var sourcePath: String
+    var addedAt: Date = Date()
+
+    var url: URL { URL(fileURLWithPath: sourcePath) }
+    var name: String {
+        let n = url.lastPathComponent
+        return n.isEmpty ? sourcePath : n
+    }
+    var sourceDirectory: String {
+        let parent = (sourcePath as NSString).deletingLastPathComponent
+        return parent.isEmpty ? "/" : parent
+    }
+    var exists: Bool { FileManager.default.fileExists(atPath: sourcePath) }
+}
+
+/// 虚拟选集：跨目录的持久路径引用集合，解决「这些文件属于同一件事」
+struct VirtualCollection: Codable, Equatable, Identifiable {
+    var id: UUID = UUID()
+    var name: String
+    var items: [CollectionItem] = []
+    var collapsed: Bool = false
+    /// 画布逻辑坐标，随平移缩放；不参与目录树导线
+    var x: Double = 80
+    var y: Double = 120
+    var createdAt: Date = Date()
+}
+
 struct Workspace: Codable {
     var id: UUID = UUID()
     var name: String = "Workspace 1"
@@ -331,6 +361,8 @@ struct Workspace: Codable {
     /// 待放置中转项（按工作区隔离，仅记录源路径引用）
     var stagingItems: [StagingItem] = []
     var stagingCollapsed: Bool = false
+    /// 虚拟选集（按工作区隔离，仅记录路径引用，不改动原文件）
+    var collections: [VirtualCollection] = []
     var panX: Double = 0
     var panY: Double = 0
     var zoom: Double = 1
@@ -352,7 +384,7 @@ struct Workspace: Codable {
     init() {}
 
     enum CodingKeys: String, CodingKey {
-        case id, name, nodes, cardNotes, fileMarks, stagingItems, stagingCollapsed
+        case id, name, nodes, cardNotes, fileMarks, stagingItems, stagingCollapsed, collections
         case panX, panY, zoom, layoutMode, appearance, theme, cardPalette, pattern
         case canvasBackground, customCanvasColor
         case tintSubfolders, allowFinderColors, favorites, recents, sortField, sortAscending, updatedAt
@@ -367,6 +399,7 @@ struct Workspace: Codable {
         fileMarks = try c.decodeIfPresent([String: String].self, forKey: .fileMarks) ?? [:]
         stagingItems = try c.decodeIfPresent([StagingItem].self, forKey: .stagingItems) ?? []
         stagingCollapsed = try c.decodeIfPresent(Bool.self, forKey: .stagingCollapsed) ?? false
+        collections = try c.decodeIfPresent([VirtualCollection].self, forKey: .collections) ?? []
         // 兼容旧版：将节点上的便签迁移到按路径保存的侧车表
         for node in nodes where !node.isSearchCard {
             if cardNotes[node.path] == nil, !node.note.isEmpty || !node.noteColor.isEmpty {

@@ -16,6 +16,8 @@ protocol FileListViewDelegate: AnyObject {
     func fileListView(_ view: FileListView, didDropURLs urls: [URL], into directory: URL,
                       from sourceNodeID: UUID?, stagedIDs: [UUID], copy: Bool)
     func fileListView(_ view: FileListView, didStageURLs urls: [URL])
+    func fileListViewAvailableCollections(_ view: FileListView) -> [(id: UUID, name: String)]
+    func fileListView(_ view: FileListView, didRequestAddToCollection urls: [URL], collectionID: UUID?)
     func fileListView(_ view: FileListView, didRenamePaths changes: [(String, String)])
 }
 
@@ -1244,6 +1246,19 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             add("复制".localized, #selector(copySelected), keyEquivalent: "c")
             add(urls.count > 1 ? L10n.fmt("打包并分享 %@ 项…", String(urls.count)) : "分享…".localized,
                 #selector(shareSelected))
+            // 选集只登记路径引用，因此在只读搜索卡中亦可用；待放置用于搬运，仅限可写目录
+            let collectionSub = NSMenu(title: "加入选集".localized)
+            for col in delegate?.fileListViewAvailableCollections(self) ?? [] {
+                let entry = NSMenuItem(title: col.name, action: #selector(addToCollection(_:)), keyEquivalent: "")
+                entry.target = self
+                entry.representedObject = col.id
+                collectionSub.addItem(entry)
+            }
+            if !collectionSub.items.isEmpty { collectionSub.addItem(NSMenuItem.separator()) }
+            let newCol = NSMenuItem(title: "新建选集…".localized, action: #selector(addToCollection(_:)), keyEquivalent: "")
+            newCol.target = self
+            collectionSub.addItem(newCol)
+            addSubmenu("加入选集".localized, collectionSub)
             if !isReadOnly {
                 sep()
                 add("加入待放置".localized, #selector(stageSelected))
@@ -1451,6 +1466,13 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         let urls = targetURLs()
         guard !urls.isEmpty else { return }
         delegate?.fileListView(self, didStageURLs: urls)
+    }
+
+    @objc private func addToCollection(_ sender: NSMenuItem) {
+        let urls = targetURLs()
+        guard !urls.isEmpty else { return }
+        delegate?.fileListView(self, didRequestAddToCollection: urls,
+                               collectionID: sender.representedObject as? UUID)
     }
 
     @objc private func markSelected(_ sender: NSMenuItem) {

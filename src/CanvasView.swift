@@ -224,6 +224,8 @@ final class CanvasView: NSView, NodeViewDelegate {
     private var levelCapsules: [(rect: NSRect, parentID: UUID, childID: UUID, paths: [String])] = []
     /// 「待放置」中转卡片（空态隐藏，拖拽时出现，独立于节点树与导线）
     private let stagingCard = StagingCardView()
+    /// 「虚拟选集」卡片（跨目录路径引用集合，独立于节点树与导线，可拖动位置）
+    private var collectionCards: [UUID: CollectionCardView] = [:]
     /// 拖拽期间临时出现的「废纸篓」投放胶囊
     private let trashCapsule = TrashCapsuleView()
     private var localDragging = false
@@ -252,6 +254,7 @@ final class CanvasView: NSView, NodeViewDelegate {
         stagingCard.collapsed = workspace.stagingCollapsed
         stagingCard.onDragActiveChanged = { [weak self] active in self?.setLocalDragging(active) }
         addSubview(stagingCard)
+        syncCollectionCards()
         trashCapsule.delegate = self
         trashCapsule.isHidden = true
         addSubview(trashCapsule)
@@ -301,6 +304,7 @@ final class CanvasView: NSView, NodeViewDelegate {
         FinderColors.enabled = ws.allowFinderColors
         stagingCard.items = ws.stagingItems
         stagingCard.collapsed = ws.stagingCollapsed
+        syncCollectionCards()
         updateDragAids()
         setupNodes()
         syncNodeRelations()
@@ -770,6 +774,42 @@ final class CanvasView: NSView, NodeViewDelegate {
         stagingCard.accent = Palette.color(0)
     }
 
+    /// 虚拟选集卡片随画布平移缩放，位置存于工作区，不参与目录树导线
+    private func syncCollectionCards() {
+        let ids = Set(workspace.collections.map(\.id))
+        for (id, view) in collectionCards where !ids.contains(id) {
+            view.removeFromSuperview()
+            collectionCards.removeValue(forKey: id)
+        }
+        for col in workspace.collections {
+            let view: CollectionCardView
+            if let existing = collectionCards[col.id] {
+                view = existing
+            } else {
+                view = CollectionCardView(collection: col)
+                view.delegate = self
+                collectionCards[col.id] = view
+                cardStage.addSubview(view)
+            }
+            if view.collection != col { view.collection = col }
+            view.colors = colors
+            view.accent = Palette.color(0)
+            let f = NSRect(x: CGFloat(col.x), y: CGFloat(col.y),
+                           width: CollectionCardView.cardWidth, height: view.desiredHeight)
+            if view.frame != f { view.frame = f }
+        }
+    }
+
+    private func syncCollectionCardFrames() {
+        for col in workspace.collections {
+            guard let view = collectionCards[col.id] else { continue }
+            let f = NSRect(x: CGFloat(col.x), y: CGFloat(col.y),
+                           width: CollectionCardView.cardWidth, height: view.desiredHeight)
+            if view.frame != f { view.frame = f }
+            view.colors = colors
+        }
+    }
+
     /// 平移与缩放：只更新逻辑容器 bounds 与最小化图标位置，卡片内部零重排
     private func syncViewport() {
         syncCardStage()
@@ -883,6 +923,7 @@ final class CanvasView: NSView, NodeViewDelegate {
         syncCardStage()
         updateConnections()
         syncStagingCardFrame()
+        syncCollectionCardFrames()
         syncTrashCapsuleFrame()
         if !dimOverlay.isDescendant(of: self) { return }
         dimOverlay.frame = bounds
@@ -1788,6 +1829,7 @@ final class CanvasView: NSView, NodeViewDelegate {
         let onOverlay = (!(searchResultsOverlay?.isHidden ?? true) && (searchResultsOverlay?.frame.contains(p) ?? false))
             || (!(shortcutOverlayView?.isHidden ?? true) && (shortcutOverlayView?.frame.contains(p) ?? false))
             || (!stagingCard.isHidden && stagingCard.frame.contains(p))
+            || collectionCards.values.contains { screenFrame(fromLogical: $0.frame).contains(p) }
             || (!trashCapsule.isHidden && trashCapsule.frame.contains(p))
             || levelCapsules.contains { $0.rect.contains(p) }
         if !onCard && !onOverlay {
@@ -2212,6 +2254,14 @@ final class CanvasView: NSView, NodeViewDelegate {
         addStagingItems(urls)
     }
 
+    func nodeViewAvailableCollections(_ view: NodeView) -> [(id: UUID, name: String)] {
+        availableCollections()
+    }
+
+    func nodeView(_ view: NodeView, didRequestAddToCollection urls: [URL], collectionID: UUID?) {
+        addURLsToCollection(urls, collectionID: collectionID)
+    }
+
     func nodeView(_ view: NodeView, didDropFiles urls: [URL], into dest: URL,
                   from sourceNodeID: UUID?, stagedIDs: [UUID], copy: Bool) {
         guard !view.isArchiveCard, !view.isSearchCard else { return }
@@ -2424,6 +2474,106 @@ final class CanvasView: NSView, NodeViewDelegate {
         relayout()
         delegate?.canvasViewDidChange(self)
         onDirty?()
+    }
+}
+
+// MARK: - 虚拟选集
+
+extension CanvasView: CollectionCardDelegate {
+    func collectionCardDidChange(_ view: CollectionCardView) {
+        guard let idx = workspace.collections.firstIndex(where: { $0.id == view.collection.id }) else { return }
+        workspace.collections[idx] = view.collection
+        syncCollectionCardFrames()
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+    }
+
+    func collectionCard(_ view: CollectionCardView, revealInCanvas url: URL) {
+        reveal(url: url)
+    }
+
+    func collectionCardDidRequestDelete(_ view: CollectionCardView) {
+        let col = view.collection
+        let alert = NSAlert()
+        alert.messageText = "删除选集".localized
+        alert.informativeText = L10n.fmt("确认删除选集“%@”？仅移除选集引用，不改动原文件。", col.name)
+        alert.addButton(withTitle: "删除".localized)
+        alert.addButton(withTitle: "取消".localized)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        removeCollection(id: col.id)
+    }
+
+    func availableCollections() -> [(id: UUID, name: String)] {
+        workspace.collections.map { ($0.id, $0.name) }
+    }
+
+    func removeCollection(id: UUID) {
+        workspace.collections.removeAll { $0.id == id }
+        syncCollectionCards()
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+    }
+
+    func createCollection(name: String, urls: [URL] = []) -> UUID {
+        let center = logicalPoint(for: NSPoint(x: bounds.width / 2 - CollectionCardView.cardWidth / 2,
+                                               y: bounds.height / 2 - 120))
+        var col = VirtualCollection(name: name, items: [], x: Double(center.x), y: Double(center.y))
+        for url in urls where FileManager.default.fileExists(atPath: url.path) {
+            if ArchiveBrowser.archiveURL(forCachedPath: url.path) != nil { continue }
+            if !col.items.contains(where: { $0.sourcePath == url.path }) {
+                col.items.append(CollectionItem(sourcePath: url.path))
+            }
+        }
+        workspace.collections.append(col)
+        syncCollectionCards()
+        if let frame = collectionCards[col.id]?.frame {
+            adjustPanToReveal(screenFrame(fromLogical: frame))
+        }
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+        return col.id
+    }
+
+    /// 弹出命名对话框新建选集，可同时登记初始文件引用
+    func promptNewCollection(urls: [URL] = []) {
+        let alert = NSAlert()
+        alert.messageText = "新建虚拟选集".localized
+        alert.informativeText = "只保存路径引用，不移动、不复制原文件。".localized
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        let base = "选集".localized
+        field.stringValue = "\(base) \(workspace.collections.count + 1)"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "创建".localized)
+        alert.addButton(withTitle: "取消".localized)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let typed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        _ = createCollection(name: typed.isEmpty ? "\(base) \(workspace.collections.count + 1)" : typed, urls: urls)
+    }
+
+    /// 文件右键菜单入口：collectionID 为 nil 时新建选集并登记
+    func addURLsToCollection(_ urls: [URL], collectionID: UUID?) {
+        guard let id = collectionID else {
+            promptNewCollection(urls: urls)
+            return
+        }
+        guard let idx = workspace.collections.firstIndex(where: { $0.id == id }) else { return }
+        if let card = collectionCards[id] {
+            card.add(urls: urls)
+        } else {
+            for url in urls where FileManager.default.fileExists(atPath: url.path) {
+                if ArchiveBrowser.archiveURL(forCachedPath: url.path) != nil { continue }
+                guard !workspace.collections[idx].items.contains(where: { $0.sourcePath == url.path }) else { continue }
+                workspace.collections[idx].items.append(CollectionItem(sourcePath: url.path))
+            }
+            syncCollectionCards()
+            delegate?.canvasViewDidChange(self)
+            onDirty?()
+        }
+    }
+
+    func focusCollection(id: UUID) {
+        guard let card = collectionCards[id] else { return }
+        adjustPanToReveal(screenFrame(fromLogical: card.frame))
     }
 }
 

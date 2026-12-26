@@ -15,6 +15,8 @@ protocol NodeViewDelegate: AnyObject {
     func nodeView(_ view: NodeView, didDropFiles urls: [URL], into directory: URL,
                   from sourceNodeID: UUID?, stagedIDs: [UUID], copy: Bool)
     func nodeView(_ view: NodeView, didStageURLs urls: [URL])
+    func nodeViewAvailableCollections(_ view: NodeView) -> [(id: UUID, name: String)]
+    func nodeView(_ view: NodeView, didRequestAddToCollection urls: [URL], collectionID: UUID?)
     func nodeViewDidChange(_ view: NodeView)
     func nodeViewDidScroll(_ view: NodeView)
     func nodeView(_ view: NodeView, didSelect urls: [URL])
@@ -941,6 +943,14 @@ final class NodeView: NSView, FileListViewDelegate {
 
     func fileListView(_ view: FileListView, didStageURLs urls: [URL]) {
         delegate?.nodeView(self, didStageURLs: urls)
+    }
+
+    func fileListViewAvailableCollections(_ view: FileListView) -> [(id: UUID, name: String)] {
+        delegate?.nodeViewAvailableCollections(self) ?? []
+    }
+
+    func fileListView(_ view: FileListView, didRequestAddToCollection urls: [URL], collectionID: UUID?) {
+        delegate?.nodeView(self, didRequestAddToCollection: urls, collectionID: collectionID)
     }
 
     func fileListView(_ view: FileListView, didRenamePaths changes: [(String, String)]) {

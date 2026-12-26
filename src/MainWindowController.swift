@@ -555,6 +555,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             ("搜索语法".localized, "ext:pdf  kind:image  size:>10mb  dm:7d  -关键词".localized),
             ("搜索结果右键 / ⌥回车".localized, "在画布中显示所在目录并选中该行".localized),
             ("导线上的「展开 N 层」胶囊".localized, "展开祖先卡与当前卡之间的全部目录层级".localized),
+            ("文件右键「加入选集 ▸」".localized, "把跨目录文件登记为路径引用，不移动、不复制原文件".localized),
             ("⌘ 1 / 2 / 3 / 4", "向右 / 向下 / 星形 / 手动排布".localized),
             ("⌘ 0", "缩放至适合全部节点".localized),
             ("⌘ ＋ / －", "放大 / 缩小画布".localized),
@@ -1300,6 +1301,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         viewMenu.addItem(hiddenFilesItem)
         hiddenFilesMenuItem = hiddenFilesItem
         viewMenu.addItem(NSMenuItem.separator())
+        viewMenu.addItem(menuItem("新建虚拟选集…".localized, #selector(createVirtualCollection)))
         let snapshotSub = NSMenu(title: "画布快照".localized)
         snapshotSubmenu = snapshotSub
         let snapshotItem = NSMenuItem(title: "画布快照".localized, action: nil, keyEquivalent: "")
@@ -1565,6 +1567,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         add("框选模式".localized, "画布".localized, "", toggleSelectionMode)
         add("最小化所选卡片".localized, "画布".localized, "", minimizeSelectedCards)
         add("关闭所选卡片".localized, "画布".localized, "Delete", closeSelectedCards)
+        add("新建虚拟选集…".localized, "选集".localized, "", createVirtualCollection)
+        for col in canvas.availableCollections() {
+            let id = col.id
+            add(L10n.fmt("在画布中显示选集“%@”", col.name), "选集".localized, "", { [weak self] in
+                self?.canvas.focusCollection(id: id)
+            })
+        }
         add("保存当前快照".localized, "快照".localized, "", saveSnapshot)
         for snap in collection.snapshots {
             let id = snap.id
@@ -1605,6 +1614,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             add(L10n.fmt("重做：%@", String(label)), "编辑".localized, "⇧⌘Z", redoFileOperation)
         }
         CommandPaletteWindowController.shared.show(commands: cmds, anchor: window)
+    }
+
+    @objc private func createVirtualCollection() {
+        canvas.promptNewCollection()
     }
 
     @objc private func toggleOperationLog(_ sender: NSMenuItem) {
