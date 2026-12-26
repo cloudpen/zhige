@@ -202,20 +202,26 @@ final class UpdateChecker {
         DispatchQueue.global(qos: .userInitiated).async {
             let attach = Process()
             attach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
-            attach.arguments = ["attach", "-nobrowse", "-readonly", dmgURL.path]
-            let pipe = Pipe()
-            attach.standardOutput = pipe
-            attach.standardError = pipe
+            attach.arguments = ["attach", "-nobrowse", "-readonly", "-plist", dmgURL.path]
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            attach.standardOutput = outPipe
+            attach.standardError = errPipe
             do { try attach.run() } catch {
                 DispatchQueue.main.async { completion(.failure(UpdateError.mountFailed(error.localizedDescription))); return }
             }
             attach.waitUntilExit()
-            let raw = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let diagnostic = errText.split(separator: "\n")
+                .filter { !$0.contains("WARNING:") && !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .joined(separator: "\n")
+            let mountPath = Self.mountPoint(fromAttachOutput: outData)
             guard attach.terminationStatus == 0,
-                  let mountLine = raw.split(separator: "\n").first(where: { $0.contains("/Volumes/") }),
-                  let mountPath = mountLine.split(separator: "\t").first.map(String.init),
+                  let mountPath,
                   FileManager.default.fileExists(atPath: mountPath) else {
-                DispatchQueue.main.async { completion(.failure(UpdateError.mountFailed(raw))) }
+                let detail = diagnostic.isEmpty ? "hdiutil 退出码 \(attach.terminationStatus)" : diagnostic
+                DispatchQueue.main.async { completion(.failure(UpdateError.mountFailed(detail))) }
                 return
             }
             let volume = URL(fileURLWithPath: mountPath)
@@ -260,6 +266,25 @@ final class UpdateChecker {
         }
     }
 
+    /// 从 `hdiutil attach -plist` 输出解析挂载点；兼容旧版纯文本输出
+    private static func mountPoint(fromAttachOutput data: Data) -> String? {
+        if let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+           let entities = plist["system-entities"] as? [[String: Any]] {
+            for entity in entities {
+                if let path = entity["mount-point"] as? String, path.hasPrefix("/Volumes/") {
+                    return path
+                }
+            }
+        }
+        let text = String(data: data, encoding: .utf8) ?? ""
+        for line in text.split(separator: "\n") where line.contains("/Volumes/") && !line.contains("WARNING:") {
+            if let field = line.split(separator: "\t").last(where: { $0.hasPrefix("/Volumes/") }) {
+                return String(field)
+            }
+        }
+        return nil
+    }
+
     private static func shellQuote(_ path: String) -> String {
         "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
@@ -294,6 +319,8 @@ private extension FileManager {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
         p.arguments = ["detach", volume.path]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
         try p.run()
         p.waitUntilExit()
     }
