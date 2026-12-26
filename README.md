@@ -1,5 +1,7 @@
 # 枝格 Zhige
 
+[English](README.en.md) | 中文
+
 > 层屉既启，摊卷以披。
 > 目录分枝，一纸无歧。
 >
