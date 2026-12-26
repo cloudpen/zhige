@@ -520,6 +520,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             switch action {
             case .open: self?.openSelectedSearchHit()
             case .quickLook: self?.quickLookSelectedSearchHit()
+            case .revealInCanvas: self?.revealSearchHitParentInCanvas()
             case .close: self?.closeSearchPanel()
             }
         }
@@ -552,6 +553,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             ("卡片标题栏右键".localized, "批量最小化、关闭、改分支色；一键整理画布".localized),
             ("⇧⌘ F", "聚焦文件搜索（当前卡片 / 已打开目录 / 全盘 Spotlight）".localized),
             ("搜索语法".localized, "ext:pdf  kind:image  size:>10mb  dm:7d  -关键词".localized),
+            ("搜索结果右键 / ⌥回车".localized, "在画布中显示所在目录并选中该行".localized),
             ("⌘ 1 / 2 / 3 / 4", "向右 / 向下 / 星形 / 手动排布".localized),
             ("⌘ 0", "缩放至适合全部节点".localized),
             ("⌘ ＋ / －", "放大 / 缩小画布".localized),
@@ -2029,6 +2031,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         closeSearchPanel()
     }
 
+    /// 在画布中显示命中文件所在目录并选中该文件行，不调用系统默认程序打开
+    @objc private func revealSearchHitParentInCanvas() {
+        guard let hit = selectedSearchHit(), !hit.isDirectory else { return }
+        closeSearchPanel()
+        canvas.reveal(url: hit.url)
+    }
+
     /// 将当前检索结果固定为画布上的独立卡片
     @objc private func pinSearchResults() {
         let q = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2237,6 +2246,10 @@ extension MainWindowController: NSTableViewDataSource, NSTableViewDelegate {
         let menu = NSMenu()
         menu.addItem(withTitle: hit.isDirectory ? "在画布中展开".localized : "打开并定位到卡片".localized,
                      action: #selector(openSelectedSearchHit), keyEquivalent: "")
+        if !hit.isDirectory {
+            menu.addItem(withTitle: "在画布中显示所在目录".localized,
+                         action: #selector(revealSearchHitParentInCanvas), keyEquivalent: "")
+        }
         menu.addItem(withTitle: "快速查看".localized, action: #selector(quickLookSelectedSearchHit), keyEquivalent: "")
         menu.addItem(withTitle: "在 Finder 中显示".localized, action: #selector(revealSearchHitInFinder), keyEquivalent: "")
         menu.addItem(NSMenuItem.separator())

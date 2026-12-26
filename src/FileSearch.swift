@@ -636,7 +636,7 @@ final class SearchResultCellView: NSTableCellView {
 }
 
 final class SearchPanelTableView: NSTableView {
-    enum Action { case open, quickLook, close }
+    enum Action { case open, quickLook, revealInCanvas, close }
     var onCommand: ((Action) -> Void)?
     private(set) var contextRow: Int = -1
 
@@ -658,7 +658,9 @@ final class SearchPanelTableView: NSTableView {
 
     override func keyDown(with event: NSEvent) {
         switch event.keyCode {
-        case 36, 76: onCommand?(.open); return      // Return / Enter
+        case 36, 76:
+            onCommand?(event.modifierFlags.contains(.option) ? .revealInCanvas : .open)
+            return                                  // ⌥ Return / Enter 显示所在目录，否则打开
         case 49: onCommand?(.quickLook); return     // Space
         case 53: onCommand?(.close); return         // Escape
         default: break

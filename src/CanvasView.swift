@@ -1568,14 +1568,25 @@ final class CanvasView: NSView, NodeViewDelegate {
         addSubview(panel)
     }
 
+    /// 在画布中定位到文件所在目录卡片并选中该文件行；父目录未打开时补开卡片并接入已有祖先分支
     func reveal(url: URL) {
+        if maximizedNodeID != nil { restoreMaximized(animated: false) }
         let parentPath = url.deletingLastPathComponent().path
-        guard let hit = workspace.nodes.first(where: { $0.path == parentPath })
-                ?? workspace.nodes.first(where: { url.path.hasPrefix($0.path) && $0.path != url.path }) else {
-            let node = addNode(at: parentPath, parentID: nil)
-            focus(on: node.id)
-            _ = nodeViews[node.id]?.fileList.selectAndScroll(to: url)
-            return
+        let hit: CanvasNode
+        if let exact = workspace.nodes.first(where: { $0.path == parentPath && !$0.isSearchCard }) {
+            hit = exact
+        } else {
+            // 只在真正包含父目录的已打开卡片中取最深一层作为父节点，避免落到祖先卡而选不中文件行
+            let ancestors = workspace.nodes.filter { node in
+                guard !node.isSearchCard else { return false }
+                let base = node.path.hasSuffix("/") ? node.path : node.path + "/"
+                return parentPath.hasPrefix(base) && parentPath != node.path
+            }
+            let parentID = ancestors.max(by: { $0.path.count < $1.path.count })?.id
+            hit = addNode(at: parentPath, parentID: parentID)
+        }
+        if workspace.nodes.first(where: { $0.id == hit.id })?.minimized == true {
+            restoreMinimized(nodeID: hit.id)
         }
         focus(on: hit.id)
         let nodeView = nodeViews[hit.id]
