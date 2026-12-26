@@ -576,15 +576,22 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         ]
         let grid = NSGridView(numberOfColumns: 2, rows: 0)
         grid.translatesAutoresizingMaskIntoConstraints = false
-        grid.columnSpacing = 20
+        grid.columnSpacing = 18
         grid.rowSpacing = 7
         for (key, desc) in items {
-            let k = NSTextField(labelWithString: key)
+            let k = NSTextField(wrappingLabelWithString: key)
             k.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
             k.textColor = NSColor(srgbRed: 0.78, green: 0.66, blue: 0.56, alpha: 1)
-            let d = NSTextField(labelWithString: desc)
+            k.maximumNumberOfLines = 0
+            k.lineBreakMode = .byWordWrapping
+            k.widthAnchor.constraint(equalToConstant: 268).isActive = true
+            let d = NSTextField(wrappingLabelWithString: desc)
             d.font = .systemFont(ofSize: 12)
             d.textColor = NSColor(white: 0.88, alpha: 1)
+            d.maximumNumberOfLines = 0
+            d.lineBreakMode = .byWordWrapping
+            d.preferredMaxLayoutWidth = 560
+            d.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             grid.addRow(with: [k, d])
         }
 
@@ -593,15 +600,33 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         box.alignment = .leading
         box.spacing = 14
         box.translatesAutoresizingMaskIntoConstraints = false
-        shortcutOverlay.addSubview(box)
+
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.documentView = box
+        shortcutOverlay.addSubview(scroll)
+
+        let widthConstraint = shortcutOverlay.widthAnchor.constraint(equalToConstant: 900)
+        widthConstraint.priority = .defaultHigh
+        let heightConstraint = shortcutOverlay.heightAnchor.constraint(equalToConstant: 760)
+        heightConstraint.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            box.topAnchor.constraint(equalTo: shortcutOverlay.topAnchor, constant: 20),
-            box.leadingAnchor.constraint(equalTo: shortcutOverlay.leadingAnchor, constant: 24),
-            box.trailingAnchor.constraint(equalTo: shortcutOverlay.trailingAnchor, constant: -24),
-            box.bottomAnchor.constraint(equalTo: shortcutOverlay.bottomAnchor, constant: -20),
+            scroll.topAnchor.constraint(equalTo: shortcutOverlay.topAnchor, constant: 20),
+            scroll.leadingAnchor.constraint(equalTo: shortcutOverlay.leadingAnchor, constant: 24),
+            scroll.trailingAnchor.constraint(equalTo: shortcutOverlay.trailingAnchor, constant: -24),
+            scroll.bottomAnchor.constraint(equalTo: shortcutOverlay.bottomAnchor, constant: -20),
+            box.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+            box.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+            box.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor),
+            grid.widthAnchor.constraint(equalTo: box.widthAnchor),
             shortcutOverlay.centerXAnchor.constraint(equalTo: canvas.centerXAnchor),
             shortcutOverlay.centerYAnchor.constraint(equalTo: canvas.centerYAnchor),
-            shortcutOverlay.widthAnchor.constraint(equalToConstant: 480)
+            widthConstraint,
+            heightConstraint,
+            shortcutOverlay.widthAnchor.constraint(lessThanOrEqualTo: canvas.widthAnchor, constant: -32),
+            shortcutOverlay.heightAnchor.constraint(lessThanOrEqualTo: canvas.heightAnchor, constant: -32)
         ])
     }
 

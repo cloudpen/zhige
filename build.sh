@@ -91,9 +91,13 @@ fi
 codesign --verify --deep --strict "$APP"
 
 if [ "$SKIP_DMG" != "1" ]; then
-    echo "==> 生成 DMG：$DMG"
+    echo "==> 生成 DMG：$DMG（含 Applications 快捷方式）"
     rm -f "$DMG"
-    hdiutil create -volname "枝格" -srcfolder "$APP" -ov -format UDZO "$DMG" >/dev/null
+    DMG_ROOT="$TMP/dmg-root"
+    mkdir -p "$DMG_ROOT"
+    ditto "$APP" "$DMG_ROOT/枝格.app"
+    ln -s /Applications "$DMG_ROOT/Applications"
+    hdiutil create -volname "枝格" -srcfolder "$DMG_ROOT" -ov -format UDZO "$DMG" >/dev/null
 fi
 
 if [ "$NOTARIZE" = "1" ]; then
