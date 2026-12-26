@@ -23,8 +23,8 @@ enum L10n {
         isChinese ? chinesePoem : englishPoem
     }
 
-    private static let chinesePoem = "从层层抽屉里，把文件取出来，\n摊在画布上。\n看目录一点点分枝，\n长成一棵树。\n\n一格是一间小屋，\n一缕细线，牵着来处：\n从家到书桌，从书桌到音乐。\n颜色替它们记着名字，\n也替我们认出彼此。\n\n把一页文稿拖过留白，\n像穿过院子，递一封信。\n放错了，就退回原处；\n摆妥了，就留一张快照，\n把这一刻的整齐收好。\n\n找不到时，搜索是一盏灯。\n一个词，一次按键，\n散落的格子，\n便重新有了方向。\n\n没有多余的边框。\n窗口轻而通透，\n像有风从里面经过。\n枝生枝，格连格——\n那些散落的文件，\n终于有了看得见的亲缘。"
-    private static let englishPoem = "From layered drawers, take the files out,\nlay them on the canvas.\nWatch the folders branch, bit by bit,\ninto a tree.\n\nEach cell a little room,\na fine thread tracing where it came from:\nfrom Home to Desktop, from Desktop to Music.\nColors keep their names,\nand help us recognize one another.\n\nDrag a page across the whitespace,\nlike crossing the yard to hand over a letter.\nSet it down wrong, and it returns;\nset it right, and leave a snapshot,\nto keep this moment of order.\n\nWhen something is lost, Search is a lamp.\nOne word, one keystroke,\nand the scattered cells\nfind their direction again.\n\nNo extra borders.\nThe window is light and clear,\nas if a breeze passed through.\nBranch begets branch, cell joins cell —\nthose scattered files\nfinally have kin you can see."
+    private static let chinesePoem = "层屉既启，摊卷以披。\n目录分枝，一纸无歧。\n\n枝生别条，同色为丝。\n线牵来处，本末可知。\n\n一格一隅，各安其宜。\n拖过留白，落点无疑。\n\n一帧存局，可以复追。\n一辞索隐，散格可窥。\n\n《史记·律书》曰：“角者，言万物皆有枝格如角也。”\n\n枝格相交，一脉相随。"
+    private static let englishPoem = "Drawers unseal; the scroll lies spread.\nFolders branch; one sheet, and none misread.\n\nA bough puts forth; one hue becomes a thread.\nIt leads back to the root, and root and tip are known.\n\nEach cell its corner, each in its place.\nDrag across the blank; the landing holds.\n\nOne frame keeps the layout, to return to.\nOne word seeks what is hidden; scattered cells appear.\n\nThe Book of History, Treatise on Pitch-pipes, says:\n\"Jiao: all things put forth branches and prongs like horns.\"\n\nBranches and cells interlace; one thread follows through."
 
     private static let english: [String: String] = [
         "无法创建终端会话": "Unable to create a terminal session",
