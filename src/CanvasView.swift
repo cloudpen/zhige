@@ -746,7 +746,7 @@ final class CanvasView: NSView, NodeViewDelegate {
             mv.frame = maximizedFrame()
             mv.alphaValue = 1
         }
-        bringMaximizedCollectionToFront()
+        bringCollectionsToFront()
         syncSelectionVisuals()
         updateDragAids()
         updateConnections()
@@ -828,12 +828,16 @@ final class CanvasView: NSView, NodeViewDelegate {
             let f = collectionFrame(for: col, view: view)
             if view.frame != f { view.frame = f }
         }
-        bringMaximizedCollectionToFront()
+        bringCollectionsToFront()
         syncCollectionMinimizedIcons()
     }
 
-    /// 最大化的选集卡始终置顶：启动时目录卡晚于选集卡加入，或运行中新建目录卡，都会压到它上面
-    private func bringMaximizedCollectionToFront() {
+    /// 选集卡始终处在卡片最高层级：以 zPosition 压过后续新建的目录卡，最大化选集再置于选集之上
+    private func bringCollectionsToFront() {
+        for col in workspace.collections {
+            guard let view = collectionCards[col.id], !view.isHidden else { continue }
+            view.layer?.zPosition = 10
+        }
         guard let idx = workspace.collections.lastIndex(where: { $0.maximized }),
               let view = collectionCards[workspace.collections[idx].id], !view.isHidden else { return }
         if cardStage.subviews.last !== view {
@@ -1314,7 +1318,7 @@ final class CanvasView: NSView, NodeViewDelegate {
                                                    removeOnFinish: false)
             }
         }
-        bringMaximizedCollectionToFront()
+        bringCollectionsToFront()
         needsDisplay = true
         updateConnections()
         if animationTimer == nil {
@@ -1434,7 +1438,8 @@ final class CanvasView: NSView, NodeViewDelegate {
     @discardableResult
     func addNode(at path: String, parentID: UUID?, focusNew: Bool = true, archivePath: String? = nil) -> CanvasNode {
         if maximizedNodeID != nil { restoreMaximized(animated: false) }
-        if let existing = workspace.nodes.first(where: { $0.path == path && $0.parentID == parentID }) {
+        // 从外部打开目录时按路径复用任意层级的已有卡片（启动修复可能已把它挂到父卡片下），不重复建卡
+        if let existing = workspace.nodes.first(where: { $0.path == path && ($0.parentID == parentID || parentID == nil) }) {
             if focusNew { focus(on: existing.id) }
             return existing
         }
@@ -1637,8 +1642,11 @@ final class CanvasView: NSView, NodeViewDelegate {
         guard maximizedNodeID == nil, let node = workspace.nodes.first(where: { $0.id == id }) else { return }
         relayout()
         let r = nodeFrame(for: node)
-        workspace.panX = Double(bounds.width / 2 - r.midX)
-        workspace.panY = Double(bounds.height / 2 - r.midY)
+        // nodeFrame 已含当前平移量，先换算回逻辑坐标再求视口中心，保证重复调用不会来回漂移
+        let logicalMidX = r.midX - CGFloat(workspace.panX)
+        let logicalMidY = r.midY - CGFloat(workspace.panY)
+        workspace.panX = Double(bounds.width / 2 - logicalMidX)
+        workspace.panY = Double(bounds.height / 2 - logicalMidY)
         relayout()
         onDirty?()
     }

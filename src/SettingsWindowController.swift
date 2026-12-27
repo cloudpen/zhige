@@ -5,7 +5,9 @@ protocol SettingsHost: AnyObject {
     var settingsCollection: WorkspaceCollection { get }
     var settingsWorkspace: Workspace { get }
     var settingsAutoCheckUpdates: Bool { get }
+    var settingsFinderContextMenu: Bool { get }
 
+    func settingsSetFinderContextMenu(_ on: Bool)
     func settingsSetAutoCheckUpdates(_ on: Bool)
     func settingsApplyFontSize(_ size: Double)
     func settingsSetTheme(_ raw: String)
@@ -186,6 +188,16 @@ final class SettingsWindowController: NSWindowController {
         stack.addArrangedSubview(actionButton("操作记录…".localized) {
             host.settingsShowOperationLog()
         })
+
+        stack.addArrangedSubview(sectionTitle("Finder 集成".localized))
+        stack.addArrangedSubview(checkRow("在 Finder 右键菜单中显示「在枝格中打开」".localized,
+                                          on: host.settingsFinderContextMenu) { on in
+            host.settingsSetFinderContextMenu(on)
+        })
+        let finderHint = NSTextField(wrappingLabelWithString: "开启后，在 Finder 窗口空白处或文件夹上右击，可直接打开当前目录并在画布上定位到对应卡片。".localized)
+        finderHint.font = AppFonts.font(11)
+        finderHint.textColor = .secondaryLabelColor
+        stack.addArrangedSubview(finderHint)
 
         stack.addArrangedSubview(sectionTitle("更新"))
         stack.addArrangedSubview(checkRow("启动时自动检查更新".localized, on: host.settingsAutoCheckUpdates) { on in

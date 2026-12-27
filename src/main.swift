@@ -2,11 +2,19 @@ import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var mainController: MainWindowController?
+    /// 启动早期（窗口控制器尚未就绪）从 Finder 或 URL 收到的路径先缓存，待主窗口建好后再统一打开
+    private var pendingPaths: [String] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.servicesProvider = self
         NSUpdateDynamicServices()
+        startFinderRequestListener()
+        // 启动时按「设置 → 通用」中的开关状态同步 Finder 右键扩展
+        let finderEnabled = Store.shared.loadCollection().finderContextMenu
+        DispatchQueue.global(qos: .utility).async {
+            FinderSyncBridge.apply(enabled: finderEnabled)
+        }
         mainController = MainWindowController()
         mainController?.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -17,7 +25,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let h = min(win.frame.height, f.height - 40)
             win.setFrame(NSRect(x: f.minX + (f.width - w) / 2, y: f.minY + (f.height - h) / 2, width: w, height: h), display: true)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+        flushPendingPaths()
+        DispatchQueue.main.async { [weak self] in
+            self?.flushPendingPaths()
             self?.mainController?.window?.orderFrontRegardless()
             NSApp.activate(ignoringOtherApps: true)
         }
@@ -26,6 +36,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     // MARK: - Finder 服务与 URL Scheme / 打开方式
+
+    /// 接收 Finder 右键扩展发来的当前目录请求（沙盒扩展经容器文件与分布式通知传递）
+    private var finderRequestURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Containers/local.zhige.canvas.FinderSync/Data/Library/Application Support/BranchCanvas/finder-open-request.txt")
+    }
+    private var lastFinderRequestAt: Date?
+
+    private func consumeFinderRequest() {
+        let url = finderRequestURL
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let mtime = attrs[.modificationDate] as? Date,
+              mtime > (lastFinderRequestAt ?? .distantPast),
+              let path = try? String(contentsOf: url, encoding: .utf8), !path.isEmpty else { return }
+        lastFinderRequestAt = mtime
+        try? FileManager.default.removeItem(at: url)
+        guard FinderSyncBridge.isEnabled else { return }
+        handleIncomingPaths([path])
+    }
+
+    private func startFinderRequestListener() {
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("local.zhige.canvas.finderOpenRequest"),
+            object: nil, queue: .main) { [weak self] _ in
+            self?.consumeFinderRequest()
+        }
+        consumeFinderRequest()
+        Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            self?.consumeFinderRequest()
+        }
+    }
 
     /// Finder 右键 → 服务 →「在枝格中展开」
     @objc func openInZhige(_ pboard: NSPasteboard, userData: String,
@@ -71,8 +112,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func handleIncomingPaths(_ paths: [String]) {
         guard !paths.isEmpty else { return }
+        guard let controller = mainController else {
+            pendingPaths.append(contentsOf: paths)
+            return
+        }
         NSApp.activate(ignoringOtherApps: true)
-        mainController?.openPathsInCanvas(paths)
+        controller.openPathsInCanvas(paths)
+    }
+
+    private func flushPendingPaths() {
+        guard !pendingPaths.isEmpty, mainController != nil else { return }
+        let paths = pendingPaths
+        pendingPaths.removeAll()
+        handleIncomingPaths(paths)
     }
 }
 

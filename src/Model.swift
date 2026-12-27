@@ -591,12 +591,14 @@ struct WorkspaceCollection: Codable {
     var newFileMenuExpanded: Bool = false
     /// 是否显示以点开头的隐藏文件与文件夹（工具栏按钮控制，应用级偏好）
     var showsHiddenFiles: Bool = false
+    /// 是否开启 Finder 右键「在枝格中打开」（设置 → 通用）
+    var finderContextMenu: Bool = true
 
     enum CodingKeys: String, CodingKey {
         case workspaces, activeIndex, fontSize, sidebarVisible, sidebarItems, logFileOperations
         case autoCardHeight, snapshots, remoteConnections
         case newFileTemplates, newFileNameRule, newFolderNameRule, newFileMenuShowsIcons, newFileMenuExpanded
-        case showsHiddenFiles
+        case showsHiddenFiles, finderContextMenu
     }
 
     init() {}
@@ -627,6 +629,7 @@ struct WorkspaceCollection: Codable {
         newFileMenuShowsIcons = try c.decodeIfPresent(Bool.self, forKey: .newFileMenuShowsIcons) ?? true
         newFileMenuExpanded = try c.decodeIfPresent(Bool.self, forKey: .newFileMenuExpanded) ?? false
         showsHiddenFiles = try c.decodeIfPresent(Bool.self, forKey: .showsHiddenFiles) ?? false
+        finderContextMenu = try c.decodeIfPresent(Bool.self, forKey: .finderContextMenu) ?? true
     }
 }
 

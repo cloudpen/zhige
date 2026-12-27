@@ -34,7 +34,7 @@
 
 **检索与定位**　⇧⌘F 检索文件名、目录名、文件内容与 `tag:` 标签，支持 `ext:`、`kind:`、`size:`、`dm:` 等操作符，结果可固定为独立卡片。检索面板与固定搜索卡均支持「在画布中显示所在目录」（⌥回车），补开父目录卡片并选中命中行，跨级连线上以胶囊提示省略层数。
 
-**外观与侧栏**　主题跟随系统明暗，提供经典、悬浮、嵌合、清爽四种卡片样式与分支继承配色；卡片可最小化、贴便签、切换缩略图视图。侧栏按工作区、收藏、位置、远程服务器与标签分区组织，支持 SMB / SSH·SFTP 连接、隐藏文件开关（⌘.）、Finder 右键「在枝格中展开」与 `zhige://` 链接。
+**外观与侧栏**　主题跟随系统明暗，提供经典、悬浮、嵌合、清爽四种卡片样式与分支继承配色；卡片可最小化、贴便签、切换缩略图视图。侧栏按工作区、收藏、位置、远程服务器与标签分区组织，支持 SMB / SSH·SFTP 连接、隐藏文件开关（⌘.）、Finder 右键「在枝格中展开」与 `zhige://` 链接。应用内置访达扩展：在 Finder 窗口空白处右击选择「在枝格中打开」，即可在当前目录打开枝格并把对应卡片居中显示；在文件夹图标上右击则打开该文件夹，已有卡片直接复用。该入口可在「设置 → 通用 → Finder 集成」中随时开启或关闭。
 
 ## 名字出处
 
@@ -89,13 +89,13 @@
 | 菜单与设置 | `MainWindowController.swift` 统一构建六组主菜单与分组图标化工具栏，`OpenPathWindowController.swift` 提供按路径直开卡片的输入与补全窗口，并通过 `SettingsHost` 协议桥接设置动作；`SettingsWindowController.swift` 提供「通用 / 外观 / 侧栏 / 画布与快照 / 新建文件」五页选项卡设置窗口；`SidebarView.swift` 自绘侧栏并支持自定义收藏行尾删除与右键菜单（`.inVisibleRect` 跟踪区域 + SF Symbols `xmark`） |
 | 自动更新 | `Updater.swift` 查询 GitHub Releases API 比较版本号，下载 DMG 后经 `hdiutil` 挂载、`ditto` 暂存并由独立脚本替换安装重启；可关闭自动检查 |
 | 本地化 | `L10n.swift` 读取系统首选语言，中文显示中文、其他语言显示英文；界面文案以键表统一查表并支持格式化插值，枚举与分支色显示名本地化而持久化原始值不变 |
-| 构建打包 | `build.sh` 分别为 arm64 与 x86_64 指定 `-target <arch>-apple-macosx13.0` 编译 `src/*.swift`，经 `lipo -create` 合成 Universal 二进制，生成 `枝格.app` 与含 `Applications` 软链接的 `Zhige.dmg`；校验 `vtool` 最低版本与 `codesign`，并预留 Developer ID 签名与 Apple 公证接口；`make_icon.py` 生成 `AppIcon.icns` |
+| 构建打包 | `build.sh` 分别为 arm64 与 x86_64 指定 `-target <arch>-apple-macosx13.0` 编译 `src/*.swift` 与访达扩展，经 `lipo -create` 合成 Universal 二进制并嵌入 `Contents/PlugIns`，生成 `枝格.app` 与含 `Applications` 软链接的 `Zhige.dmg`；校验 `vtool` 最低版本与 `codesign`，并预留 Developer ID 签名与 Apple 公证接口；`make_icon.py` 生成 `AppIcon.icns` |
 
 ## 下载与安装
 
 从 [Releases](https://github.com/cloudpen/zhige/releases) 下载 `Zhige.dmg`。镜像内含 `枝格.app` 与指向「应用程序」的 `Applications` 快捷方式：打开镜像后，将 `枝格.app` 拖入 `Applications` 即可；若系统提示无法验证开发者，可在 Finder 中按住 Control 点击应用并选择「打开」。已安装版本会在启动时自动检查 GitHub 新版本，也可在「枝格 → 检查更新…」手动检查并直接下载安装。
 
-需要 macOS 13.0 及以上。应用为本地运行，所有文件操作均在你本机完成，不上传任何数据。
+需要 macOS 13.0 及以上。应用为本地运行，所有文件操作均在你本机完成，不上传任何数据。首次启动会自动登记并启用内置的访达扩展；如果右键菜单中暂时没有「在枝格中打开」，可在系统设置中手动启用（新版系统位于「通用 → 登录项与扩展」，旧版位于「隐私与安全性 → 扩展」）。
 
 ## 构建与运行
 
@@ -126,6 +126,7 @@ NOTARY_PROFILE="ZHIGE_NOTARY" \
 
 ```text
 src/             Swift 源码（33 个文件）
+finder-extension/ 访达扩展源码（Finder 右键「在枝格中打开」）
 Resources/       应用资源（内置空白 Office 模板）
 Info.plist       应用元数据
 AppIcon.icns     应用图标

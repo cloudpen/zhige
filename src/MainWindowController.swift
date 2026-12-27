@@ -1758,7 +1758,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
                 _ = canvas.nodeView(for: node.id)?.fileList.selectAndScroll(to: URL(fileURLWithPath: path))
             }
         }
-        if let id = lastID { canvas.focus(on: id) }
+        if let id = lastID {
+            canvas.focus(on: id)
+            // 冷启动时窗口与约束尚未完成布局，待首轮布局后再对一次中心
+            DispatchQueue.main.async { [weak self] in self?.canvas.focus(on: id) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.canvas.focus(on: id) }
+        }
         syncControls()
         persist()
     }
@@ -2135,6 +2140,15 @@ extension MainWindowController: SettingsHost {
     var settingsCollection: WorkspaceCollection { collection }
     var settingsWorkspace: Workspace { canvas.workspace }
     var settingsAutoCheckUpdates: Bool { UpdateChecker.shared.autoCheckEnabled }
+    var settingsFinderContextMenu: Bool { collection.finderContextMenu }
+
+    func settingsSetFinderContextMenu(_ on: Bool) {
+        collection.finderContextMenu = on
+        persist()
+        DispatchQueue.global(qos: .utility).async {
+            FinderSyncBridge.apply(enabled: on)
+        }
+    }
 
     func settingsSetAutoCheckUpdates(_ on: Bool) {
         UpdateChecker.shared.autoCheckEnabled = on

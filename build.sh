@@ -19,6 +19,9 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 BUILD="$ROOT/build"
 APP="$BUILD/枝格.app"
 BIN="$APP/Contents/MacOS/Zhige"
+EXT_ROOT="$ROOT/finder-extension"
+EXT_APP="$APP/Contents/PlugIns/Zhige Finder.appex"
+EXT_BIN="$EXT_APP/Contents/MacOS/ZhigeFinderSync"
 MIN_MACOS="${MIN_MACOS_VERSION:-13.0}"
 ARCHS="${ARCHS:-arm64 x86_64}"
 DMG_NAME="${DMG_NAME:-Zhige.dmg}"
@@ -46,27 +49,40 @@ trap 'rm -rf "$TMP"' EXIT
 
 echo "==> 准备应用包：$APP"
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$EXT_APP/Contents/MacOS"
 
 # 逐个架构编译；显式 -target 保证 LC_BUILD_VERSION 的 minos 与 Info.plist 一致
 SLICES=()
+EXT_SLICES=()
 for arch in ${=ARCHS}; do
     out="$TMP/Zhige-$arch"
     echo "==> 编译 $arch（macOS $MIN_MACOS+）"
     swiftc -O -target "$arch-apple-macosx$MIN_MACOS" "$ROOT"/src/*.swift \
         -o "$out" "${FRAMEWORKS[@]}"
     SLICES+=("$out")
+    ext_out="$TMP/ZhigeFinderSync-$arch"
+    echo "==> 编译 Finder 扩展 $arch"
+    swiftc -O -target "$arch-apple-macosx$MIN_MACOS" "$EXT_ROOT/FinderSyncController.swift" \
+        -o "$ext_out" -framework FinderSync -framework AppKit
+    EXT_SLICES+=("$ext_out")
 done
 
 if (( ${#SLICES[@]} == 1 )); then
     cp "${SLICES[1]}" "$BIN"
+    cp "${EXT_SLICES[1]}" "$EXT_BIN"
 else
     echo "==> 合成 Universal 二进制：${ARCHS}"
     lipo -create "${SLICES[@]}" -output "$BIN"
+    lipo -create "${EXT_SLICES[@]}" -output "$EXT_BIN"
 fi
-chmod +x "$BIN"
+chmod +x "$BIN" "$EXT_BIN"
 
 cp "$ROOT/Info.plist" "$APP/Contents/Info.plist"
+cp "$EXT_ROOT/Info.plist" "$EXT_APP/Contents/Info.plist"
+VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ROOT/Info.plist")"
+BUILD_NO="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$ROOT/Info.plist")"
+plutil -replace CFBundleShortVersionString -string "$VER" "$EXT_APP/Contents/Info.plist"
+plutil -replace CFBundleVersion -string "$BUILD_NO" "$EXT_APP/Contents/Info.plist"
 cp "$ROOT/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 if [ -d "$ROOT/Resources" ]; then
     cp -R "$ROOT/Resources/." "$APP/Contents/Resources/"
@@ -79,14 +95,16 @@ vtool -show-build "$BIN" | grep -E "platform|minos|sdk"
 # 签名：有 Developer ID 时启用 hardened runtime 与时间戳；否则 ad-hoc 签名以保证资源封条完整
 if [ -n "$SIGN_IDENTITY" ]; then
     echo "==> 使用 Developer ID 签名：$SIGN_IDENTITY"
-    SIGN_ARGS=(--force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY")
+    APP_SIGN_ARGS=(--force --options runtime --timestamp --sign "$SIGN_IDENTITY")
     if [ -n "$ENTITLEMENTS" ]; then
-        SIGN_ARGS+=(--entitlements "$ENTITLEMENTS")
+        APP_SIGN_ARGS+=(--entitlements "$ENTITLEMENTS")
     fi
-    codesign "${SIGN_ARGS[@]}" "$APP"
+    codesign --force --options runtime --timestamp --entitlements "$EXT_ROOT/ZhigeFinderSync.entitlements" --sign "$SIGN_IDENTITY" "$EXT_APP"
+    codesign "${APP_SIGN_ARGS[@]}" "$APP"
 else
     echo "==> 未指定 SIGN_IDENTITY，使用 ad-hoc 签名（仅本机运行，无法通过 Gatekeeper）"
-    codesign --force --deep --sign - "$APP"
+    codesign --force --entitlements "$EXT_ROOT/ZhigeFinderSync.entitlements" --sign - "$EXT_APP"
+    codesign --force --sign - "$APP"
 fi
 codesign --verify --deep --strict "$APP"
 
