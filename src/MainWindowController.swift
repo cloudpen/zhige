@@ -104,6 +104,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     private var appearanceObserver: NSObjectProtocol?
     private var volumeObservers: [NSObjectProtocol] = []
     private var activeNodeID: UUID?
+    private var activeCollectionID: UUID?
 
     init() {
         let loaded = Store.shared.loadCollection()
@@ -807,6 +808,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             }
         }
 
+        // 选集分区仅负责「找到选集」：尚无选集时收起，避免空界面噪声
+        if show["collections"], !canvas.workspace.collections.isEmpty {
+            rows.append(.collectionSection)
+            for col in canvas.workspace.collections {
+                rows.append(.collection(col.id, col.name, col.items.count))
+            }
+        }
+
         if show["locations"] {
             var group: [SidebarRow] = []
             let cloud = home + "/Library/Mobile Documents/com~apple~CloudDocs"
@@ -855,7 +864,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             rows.append(.allTags)
         }
 
-        sidebar.refresh(rows: rows, activeWorkspaceIndex: collection.activeIndex, activeNodeID: activeNodeID)
+        sidebar.refresh(rows: rows, activeWorkspaceIndex: collection.activeIndex,
+                        activeNodeID: activeNodeID, activeCollectionID: activeCollectionID)
         syncSidebarScroller()
         DispatchQueue.main.async { [weak self] in self?.syncSidebarScroller() }
     }
@@ -878,6 +888,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         collection.workspaces[collection.activeIndex] = canvas.workspace
         collection.activeIndex = index
         activeNodeID = nil
+        activeCollectionID = nil
         canvas.replaceWorkspace(collection.workspaces[index])
         Store.shared.saveCollection(collection)
         syncControls()
@@ -892,6 +903,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         collection.workspaces.append(ws)
         collection.activeIndex = collection.workspaces.count - 1
         activeNodeID = nil
+        activeCollectionID = nil
         canvas.replaceWorkspace(ws)
         Store.shared.saveCollection(collection)
         syncControls()
@@ -920,8 +932,20 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
 
     func sidebarDidFocusNode(_ id: UUID) {
         activeNodeID = id
+        activeCollectionID = nil
         canvas.focus(on: id)
         refreshSidebar()
+    }
+
+    func sidebarDidSelectCollection(_ id: UUID) {
+        activeCollectionID = id
+        activeNodeID = nil
+        canvas.focusCollection(id: id)
+        refreshSidebar()
+    }
+
+    func sidebarDidCreateCollection() {
+        canvas.createQuickCollection()
     }
 
     func sidebarDidCloseNode(_ id: UUID) {
@@ -1435,6 +1459,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         guard !name.isEmpty else { return }
         let ws = canvas.workspace
         let snap = CanvasSnapshot(name: name, createdAt: Date(), nodes: ws.nodes,
+                                  collections: ws.collections,
                                   panX: ws.panX, panY: ws.panY, zoom: ws.zoom,
                                   layoutMode: ws.layoutMode)
         collection.snapshots.insert(snap, at: 0)
@@ -1456,6 +1481,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         guard alert.runModal() == .alertSecondButtonReturn else { return }
         var ws = canvas.workspace
         ws.nodes = snap.nodes
+        ws.collections = snap.collections
         for node in snap.nodes where !node.isSearchCard {
             if !node.note.isEmpty || !node.noteColor.isEmpty {
                 ws.cardNotes[node.path] = CardNoteData(text: node.note, colorHex: node.noteColor)

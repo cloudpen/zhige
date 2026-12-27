@@ -250,6 +250,11 @@ final class CanvasView: NSView, NodeViewDelegate {
     private var maximizedNodeID: UUID?
     private var maximizeSavedFrame: NSRect?
     private let dimOverlay = CanvasDimOverlay()
+    /// 选集来源关系：平时不画引用线，选中条目并主动展开时才浮现
+    private var selectedCollectionItem: (collectionID: UUID, item: CollectionItem)?
+    private var showSourceRelation = false
+    private let toastView = ToastBannerView()
+    private var toastTimer: Timer?
 
     override var isFlipped: Bool { true }
 
@@ -272,6 +277,8 @@ final class CanvasView: NSView, NodeViewDelegate {
         trashCapsule.delegate = self
         trashCapsule.isHidden = true
         addSubview(trashCapsule)
+        toastView.isHidden = true
+        addSubview(toastView)
         setupNodes()
         if workspace.nodes.isEmpty {
             addNode(at: NSHomeDirectory(), parentID: nil)
@@ -739,6 +746,7 @@ final class CanvasView: NSView, NodeViewDelegate {
             mv.frame = maximizedFrame()
             mv.alphaValue = 1
         }
+        bringMaximizedCollectionToFront()
         syncSelectionVisuals()
         updateDragAids()
         updateConnections()
@@ -820,7 +828,17 @@ final class CanvasView: NSView, NodeViewDelegate {
             let f = collectionFrame(for: col, view: view)
             if view.frame != f { view.frame = f }
         }
+        bringMaximizedCollectionToFront()
         syncCollectionMinimizedIcons()
+    }
+
+    /// 最大化的选集卡始终置顶：启动时目录卡晚于选集卡加入，或运行中新建目录卡，都会压到它上面
+    private func bringMaximizedCollectionToFront() {
+        guard let idx = workspace.collections.lastIndex(where: { $0.maximized }),
+              let view = collectionCards[workspace.collections[idx].id], !view.isHidden else { return }
+        if cardStage.subviews.last !== view {
+            cardStage.addSubview(view, positioned: .above, relativeTo: nil)
+        }
     }
 
     private func collectionFrame(for col: VirtualCollection, view: CollectionCardView) -> NSRect {
@@ -1296,6 +1314,7 @@ final class CanvasView: NSView, NodeViewDelegate {
                                                    removeOnFinish: false)
             }
         }
+        bringMaximizedCollectionToFront()
         needsDisplay = true
         updateConnections()
         if animationTimer == nil {
@@ -1910,6 +1929,7 @@ final class CanvasView: NSView, NodeViewDelegate {
             || collectionCards.values.contains { !$0.isHidden && screenFrame(fromLogical: $0.frame).contains(p) }
             || minimizedCollectionIcons.values.contains { $0.frame.contains(p) }
             || (!trashCapsule.isHidden && trashCapsule.frame.contains(p))
+            || (!toastView.isHidden && toastView.frame.contains(p))
             || levelCapsules.contains { $0.rect.contains(p) }
         if !onCard && !onOverlay {
             if selectionMode || event.modifierFlags.contains(.shift) {
@@ -2128,6 +2148,46 @@ final class CanvasView: NSView, NodeViewDelegate {
                            width: r.width, height: textSize.height),
                 withAttributes: [.font: font, .foregroundColor: colors.primary])
         }
+        drawCollectionSourceRelation()
+    }
+
+    /// 仅在用户主动点击「显示来源关系」后，才为当前选中的选集条目画一条细浅虚线
+    private func drawCollectionSourceRelation() {
+        guard showSourceRelation, let rel = selectedCollectionItem,
+              let card = collectionCards[rel.collectionID], !card.isHidden,
+              let node = sourceNode(for: rel.item) else { return }
+        let from = screenFrame(fromLogical: card.frame)
+        let to: NSRect
+        if let nv = nodeViews[node.id], !nv.isHidden { to = nodeFrame(for: node) }
+        else if let icon = minimizedIcons[node.id] { to = icon.frame }
+        else { return }
+        // 从选集卡左侧绕向来源卡右侧，控制点外扩，避免路径压在卡片下方被遮住
+        let start = NSPoint(x: from.minX, y: from.minY + 26)
+        let end = NSPoint(x: to.maxX, y: to.maxY - 26)
+        let dx = abs(end.x - start.x)
+        let dy = abs(end.y - start.y)
+        let outward = max(42, min(dx * 0.5 + 28, 120))
+        let path = NSBezierPath()
+        path.move(to: start)
+        path.curve(to: end,
+                   controlPoint1: NSPoint(x: start.x - outward, y: start.y + dy * 0.28),
+                   controlPoint2: NSPoint(x: end.x + outward, y: end.y - dy * 0.28))
+        path.setLineDash([5, 4], count: 2, phase: 0)
+        path.lineCapStyle = .round
+        Palette.color(0).withAlphaComponent(0.75).setStroke()
+        path.lineWidth = 1.5
+        path.stroke()
+    }
+
+    /// 来源文件对应的已打开卡片：优先精确匹配来源目录，其次取最深已打开祖先
+    private func sourceNode(for item: CollectionItem) -> CanvasNode? {
+        let dir = item.sourceDirectory
+        let opened = workspace.nodes.filter { !$0.isSearchCard }
+        if let exact = opened.first(where: { $0.path == dir }) { return exact }
+        return opened.filter { node in
+            let base = node.path.hasSuffix("/") ? node.path : node.path + "/"
+            return dir.hasPrefix(base) && dir != node.path
+        }.max(by: { $0.path.count < $1.path.count })
     }
 
     /// 祖先卡与子卡路径之间缺失的目录层级（不含子卡自身目录）
@@ -2564,12 +2624,114 @@ extension CanvasView: CollectionCardDelegate {
         workspace.collections[idx] = view.collection
         syncCollectionCardFrames()
         syncCollectionMinimizedIcons()
+        updateConnections()
         delegate?.canvasViewDidChange(self)
         onDirty?()
     }
 
+    /// 拖动选集卡片时实时刷新导线层，避免按需来源关系虚线滞留在旧位置
+    func collectionCardDidMove(_ view: CollectionCardView) {
+        updateConnections()
+    }
+
     func collectionCard(_ view: CollectionCardView, revealInCanvas url: URL) {
         reveal(url: url)
+    }
+
+    func collectionCard(_ view: CollectionCardView, didSelectItem item: CollectionItem?) {
+        selectedCollectionItem = item.map { (view.collection.id, $0) }
+        showSourceRelation = false
+        updateSourceHighlights(for: item)
+        updateConnections()
+    }
+
+    func collectionCard(_ view: CollectionCardView, didRequestRevealSourceFor item: CollectionItem) {
+        reveal(url: item.url)
+        updateSourceHighlights(for: item)
+        updateConnections()
+    }
+
+    func collectionCardDidToggleSourceRelations(_ view: CollectionCardView) {
+        showSourceRelation.toggle()
+        updateConnections()
+    }
+
+    func collectionCardIsSourceRelationShown(_ view: CollectionCardView) -> Bool { showSourceRelation }
+
+    private func updateSourceHighlights(for item: CollectionItem?) {
+        for view in nodeViews.values { view.isSourceHighlighted = false }
+        guard let item, let node = sourceNode(for: item) else { return }
+        nodeViews[node.id]?.isSourceHighlighted = true
+        nodeViews[node.id]?.fileList.flashHighlight(for: item.url)
+    }
+
+    /// 从选集移除仅删除路径引用，原文件不动；压入撤销栈并给出轻提示
+    func collectionCard(_ view: CollectionCardView, didRemoveItems items: [CollectionItem]) {
+        let ids = Set(items.map(\.id))
+        guard let idx = workspace.collections.firstIndex(where: { $0.id == view.collection.id }) else { return }
+        let removed = workspace.collections[idx].items.filter { ids.contains($0.id) }
+        guard !removed.isEmpty else { return }
+        let cid = view.collection.id
+        workspace.collections[idx].items.removeAll { ids.contains($0.id) }
+        if let sel = selectedCollectionItem, sel.collectionID == cid, ids.contains(sel.item.id) {
+            selectedCollectionItem = nil
+            showSourceRelation = false
+            updateSourceHighlights(for: nil)
+            updateConnections()
+        }
+        syncCollectionCards()
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+        UndoStack.shared.push(UndoEntry(
+            label: "从选集移除".localized,
+            undo: { [weak self] in
+                guard let self, let i = self.workspace.collections.firstIndex(where: { $0.id == cid }) else {
+                    return UndoResult()
+                }
+                for item in removed where !self.workspace.collections[i].items.contains(where: { $0.id == item.id }) {
+                    self.workspace.collections[i].items.append(item)
+                }
+                self.syncCollectionCards()
+                self.delegate?.canvasViewDidChange(self)
+                self.onDirty?()
+                return UndoResult()
+            },
+            redo: { [weak self] in
+                guard let self, let i = self.workspace.collections.firstIndex(where: { $0.id == cid }) else {
+                    return UndoResult()
+                }
+                self.workspace.collections[i].items.removeAll { ids.contains($0.id) }
+                self.syncCollectionCards()
+                self.delegate?.canvasViewDidChange(self)
+                self.onDirty?()
+                return UndoResult()
+            }))
+        showToast("已从选集移除，原文件未改动".localized)
+    }
+
+    /// 选集卡里的「移到废纸篓」才操作原文件，沿用统一确认与撤销机制
+    func collectionCard(_ view: CollectionCardView, didRequestTrashItems items: [CollectionItem]) {
+        let urls = items.filter(\.exists).map(\.url)
+        guard !urls.isEmpty else { return }
+        if confirmAndTrash(urls) {
+            for col in workspace.collections {
+                collectionCards[col.id]?.collection = col
+            }
+            delegate?.canvasViewDidChange(self)
+            onDirty?()
+        }
+    }
+
+    private func showToast(_ text: String) {
+        toastView.text = text
+        toastView.colors = colors
+        toastView.isHidden = false
+        toastView.frame = NSRect(x: (bounds.width - 340) / 2, y: bounds.height - 62,
+                                 width: 340, height: 34)
+        toastTimer?.invalidate()
+        toastTimer = Timer.scheduledTimer(withTimeInterval: 2.2, repeats: false) { [weak self] _ in
+            self?.toastView.isHidden = true
+        }
     }
 
     func collectionCardNote(for id: UUID) -> (text: String, colorHex: String) {
@@ -2607,9 +2769,8 @@ extension CanvasView: CollectionCardDelegate {
         workspace.collections[idx].restoreX = workspace.collections[idx].x
         workspace.collections[idx].restoreY = workspace.collections[idx].y
         workspace.collections[idx].maximized = true
+        // 最大化尺寸已按可见区扣边计算，无需再平移视口，避免每次最大化造成 4pt 漂移
         syncCollectionCards()
-        adjustPanToReveal(screenFrame(fromLogical: collectionFrame(for: workspace.collections[idx],
-                                                                   view: collectionCards[view.collection.id] ?? view)))
         delegate?.canvasViewDidChange(self)
         onDirty?()
     }
@@ -2654,8 +2815,19 @@ extension CanvasView: CollectionCardDelegate {
         removeCollection(id: col.id)
     }
 
+    /// 右键「加入选集 ▸」按最近使用排序，最多列出 8 个，再附「新建选集…」
     func availableCollections() -> [(id: UUID, name: String)] {
-        workspace.collections.map { ($0.id, $0.name) }
+        workspace.collections
+            .sorted { a, b in
+                switch (a.lastUsedAt, b.lastUsedAt) {
+                case let (x?, y?): return x > y
+                case (nil, _?): return false
+                case (_?, nil): return true
+                default: return false
+                }
+            }
+            .prefix(8)
+            .map { ($0.id, $0.name) }
     }
 
     func removeCollection(id: UUID) {
@@ -2744,6 +2916,7 @@ extension CanvasView: CollectionCardDelegate {
                 col.items.append(CollectionItem(sourcePath: url.path))
             }
         }
+        if !col.items.isEmpty { col.lastUsedAt = Date() }
         workspace.collections.append(col)
         syncCollectionCards()
         if let frame = collectionCards[col.id]?.frame {
@@ -2777,7 +2950,9 @@ extension CanvasView: CollectionCardDelegate {
             return
         }
         guard let idx = workspace.collections.firstIndex(where: { $0.id == id }) else { return }
+        workspace.collections[idx].lastUsedAt = Date()
         if let card = collectionCards[id] {
+            card.collection.lastUsedAt = Date()
             card.add(urls: urls)
         } else {
             for url in urls where FileManager.default.fileExists(atPath: url.path) {
@@ -2994,6 +3169,13 @@ extension CanvasView: StagingCardDelegate {
 
 extension CanvasView: TrashCapsuleDelegate {
     func trashCapsule(_ view: TrashCapsuleView, confirmTrash urls: [URL]) -> Bool {
+        confirmAndTrash(urls)
+    }
+}
+
+private extension CanvasView {
+    @discardableResult
+    func confirmAndTrash(_ urls: [URL]) -> Bool {
         guard !urls.isEmpty else { return false }
         let alert = NSAlert()
         alert.alertStyle = .warning
@@ -3021,6 +3203,32 @@ extension CanvasView: TrashCapsuleDelegate {
             fail.runModal()
         }
         return true
+    }
+}
+
+/// 选集引用变动后的轻量提示条，两秒后自动隐去
+final class ToastBannerView: NSView {
+    var text: String = ""
+    var colors: ThemeColors = Formatters.colorForTheme(.dark, palette: .paper, style: .classic)
+
+    override var isFlipped: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let r = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let pill = NSBezierPath(roundedRect: r, xRadius: r.height / 2, yRadius: r.height / 2)
+        colors.cardHeader.withAlphaComponent(0.97).setFill()
+        pill.fill()
+        capsuleBorderColor(for: colors, strong: false).setStroke()
+        pill.lineWidth = 1
+        pill.stroke()
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: AppFonts.font(11.5, weight: .medium),
+            .foregroundColor: colors.primary
+        ]
+        let ns = text as NSString
+        let sz = ns.size(withAttributes: attrs)
+        ns.draw(at: NSPoint(x: (bounds.width - sz.width) / 2, y: (bounds.height - sz.height) / 2),
+                withAttributes: attrs)
     }
 }
 

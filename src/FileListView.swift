@@ -57,6 +57,10 @@ final class FileListRowView: NSTableRowView {
     var isDropTarget: Bool = false {
         didSet { if oldValue != isDropTarget { needsDisplay = true } }
     }
+    /// 从选集追溯来源时短暂高亮对应文件行
+    var isSourceFlash: Bool = false {
+        didSet { if oldValue != isSourceFlash { needsDisplay = true } }
+    }
 
     override func drawSelection(in dirtyRect: NSRect) {
         guard let c = rowColors else { return }
@@ -85,6 +89,11 @@ final class FileListRowView: NSTableRowView {
         if let bc = branchColor {
             let alpha = isDarkTheme ? min(0.36, c.branchRowAlpha + 0.06) : c.branchRowAlpha
             bc.withAlphaComponent(alpha).setFill()
+            bounds.fill()
+        }
+        // 来源追溯：对应文件行短暂泛起一层淡色高亮
+        if isSourceFlash {
+            NSColor.controlAccentColor.withAlphaComponent(0.16).setFill()
             bounds.fill()
         }
         // 拖放指向此目录行时给出明确落点提示
@@ -621,6 +630,21 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         didSet { isHidden = compact }
     }
 
+    private var flashPath: String?
+    private var flashTimer: Timer?
+
+    /// 从选集追溯来源时短暂高亮对应文件行，随后自动淡出
+    func flashHighlight(for url: URL) {
+        flashPath = url.path
+        flashTimer?.invalidate()
+        flashTimer = Timer.scheduledTimer(withTimeInterval: 1.4, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.flashPath = nil
+            self.tableView.reloadData()
+        }
+        tableView.reloadData()
+    }
+
     private(set) var allEntries: [FileEntry] = []
     private(set) var entries: [FileEntry] = []
     /// 搜索结果卡片使用外部条目集合，不监听目录、不改写磁盘
@@ -1014,6 +1038,7 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         rv.isDarkTheme = isDarkTheme
         guard row < entries.count else { return rv }
         rv.branchColor = openBranchColors[entries[row].url.path]
+        rv.isSourceFlash = flashPath == entries[row].url.path
         return rv
     }
 

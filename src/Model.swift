@@ -361,6 +361,57 @@ struct VirtualCollection: Codable, Equatable, Identifiable {
     var filterStatus: CollectionFilterStatus = .all
     var filterExtension: String = ""
     var filterName: String = ""
+    /// 最近一次加入文件的时间，用于右键「加入选集」排序
+    var lastUsedAt: Date? = nil
+
+    init(id: UUID = UUID(), name: String, items: [CollectionItem] = [],
+         collapsed: Bool = false, x: Double = 80, y: Double = 120,
+         createdAt: Date = Date(), minimized: Bool = false, maximized: Bool = false,
+         restoreX: Double = 80, restoreY: Double = 120, thumbnailMode: Bool = false,
+         filterStatus: CollectionFilterStatus = .all, filterExtension: String = "",
+         filterName: String = "", lastUsedAt: Date? = nil) {
+        self.id = id
+        self.name = name
+        self.items = items
+        self.collapsed = collapsed
+        self.x = x
+        self.y = y
+        self.createdAt = createdAt
+        self.minimized = minimized
+        self.maximized = maximized
+        self.restoreX = restoreX
+        self.restoreY = restoreY
+        self.thumbnailMode = thumbnailMode
+        self.filterStatus = filterStatus
+        self.filterExtension = filterExtension
+        self.filterName = filterName
+        self.lastUsedAt = lastUsedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, items, collapsed, x, y, createdAt, minimized, maximized
+        case restoreX, restoreY, thumbnailMode, filterStatus, filterExtension, filterName, lastUsedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decode(String.self, forKey: .name)
+        items = try c.decodeIfPresent([CollectionItem].self, forKey: .items) ?? []
+        collapsed = try c.decodeIfPresent(Bool.self, forKey: .collapsed) ?? false
+        x = try c.decodeIfPresent(Double.self, forKey: .x) ?? 80
+        y = try c.decodeIfPresent(Double.self, forKey: .y) ?? 120
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        minimized = try c.decodeIfPresent(Bool.self, forKey: .minimized) ?? false
+        maximized = try c.decodeIfPresent(Bool.self, forKey: .maximized) ?? false
+        restoreX = try c.decodeIfPresent(Double.self, forKey: .restoreX) ?? 80
+        restoreY = try c.decodeIfPresent(Double.self, forKey: .restoreY) ?? 120
+        thumbnailMode = try c.decodeIfPresent(Bool.self, forKey: .thumbnailMode) ?? false
+        filterStatus = try c.decodeIfPresent(CollectionFilterStatus.self, forKey: .filterStatus) ?? .all
+        filterExtension = try c.decodeIfPresent(String.self, forKey: .filterExtension) ?? ""
+        filterName = try c.decodeIfPresent(String.self, forKey: .filterName) ?? ""
+        lastUsedAt = try c.decodeIfPresent(Date.self, forKey: .lastUsedAt)
+    }
 }
 
 struct Workspace: Codable {
@@ -448,7 +499,7 @@ struct Workspace: Codable {
 struct SidebarItems: Codable {
     static let defaults: [String: Bool] = [
         "workspaces": true, "folderViews": true, "shared": true,
-        "favorites": true, "locations": true, "tags": true,
+        "favorites": true, "collections": true, "locations": true, "tags": true,
         "recents": true, "favHome": true, "favDesktop": true, "favDocuments": true,
         "favDownloads": true, "favPictures": true, "favMovies": true,
         "favMusic": true, "favApplications": true, "customFavorites": true,
@@ -479,10 +530,42 @@ struct CanvasSnapshot: Codable, Identifiable {
     var name: String
     var createdAt: Date = Date()
     var nodes: [CanvasNode]
+    var collections: [VirtualCollection] = []
     var panX: Double
     var panY: Double
     var zoom: Double
     var layoutMode: LayoutMode
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, createdAt, nodes, collections, panX, panY, zoom, layoutMode
+    }
+
+    init(id: UUID = UUID(), name: String, createdAt: Date = Date(),
+         nodes: [CanvasNode], collections: [VirtualCollection] = [],
+         panX: Double, panY: Double, zoom: Double, layoutMode: LayoutMode) {
+        self.id = id
+        self.name = name
+        self.createdAt = createdAt
+        self.nodes = nodes
+        self.collections = collections
+        self.panX = panX
+        self.panY = panY
+        self.zoom = zoom
+        self.layoutMode = layoutMode
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decode(String.self, forKey: .name)
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        nodes = try c.decode([CanvasNode].self, forKey: .nodes)
+        collections = try c.decodeIfPresent([VirtualCollection].self, forKey: .collections) ?? []
+        panX = try c.decode(Double.self, forKey: .panX)
+        panY = try c.decode(Double.self, forKey: .panY)
+        zoom = try c.decode(Double.self, forKey: .zoom)
+        layoutMode = try c.decodeIfPresent(LayoutMode.self, forKey: .layoutMode) ?? .manual
+    }
 }
 
 struct WorkspaceCollection: Codable {

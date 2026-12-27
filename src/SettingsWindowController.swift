@@ -253,6 +253,7 @@ final class SettingsWindowController: NSWindowController {
             ("文件夹视图".localized, "folderViews"),
             ("共享".localized, "shared"),
             ("收藏".localized, "favorites"),
+            ("选集".localized, "collections"),
             ("位置".localized, "locations"),
             ("远程服务器".localized, "remoteServers"),
             ("标签".localized, "tags")

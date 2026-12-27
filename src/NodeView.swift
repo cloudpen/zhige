@@ -417,14 +417,16 @@ final class CardResizeHandleView: NSView {
 /// 拖拽悬停时的落点预览胶囊：显示「将移动 / 复制 / 放置 N 项到目标」
 final class DropPreviewView: NSView {
     private var text: String = ""
+    private var subtitle: String?
     private var warning = false
     private var colors: ThemeColors?
     private var accent: NSColor = .controlAccentColor
 
     override var isFlipped: Bool { true }
 
-    func present(text: String, warning: Bool, colors: ThemeColors, accent: NSColor) {
+    func present(text: String, warning: Bool, colors: ThemeColors, accent: NSColor, subtitle: String? = nil) {
         self.text = text
+        self.subtitle = subtitle
         self.warning = warning
         self.colors = colors
         self.accent = accent
@@ -447,8 +449,20 @@ final class DropPreviewView: NSView {
         ]
         let ns = text as NSString
         let size = ns.size(withAttributes: attrs)
-        ns.draw(at: NSPoint(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2),
-                withAttributes: attrs)
+        let sub = subtitle as NSString?
+        let subAttrs: [NSAttributedString.Key: Any] = [
+            .font: AppFonts.font(10),
+            .foregroundColor: colors.secondary
+        ]
+        let subSize = sub?.size(withAttributes: subAttrs) ?? .zero
+        let gap: CGFloat = sub == nil ? 0 : 3
+        let totalH = size.height + gap + subSize.height
+        let y0 = (bounds.height - totalH) / 2
+        ns.draw(at: NSPoint(x: (bounds.width - size.width) / 2, y: y0), withAttributes: attrs)
+        if let sub {
+            sub.draw(at: NSPoint(x: (bounds.width - subSize.width) / 2, y: y0 + size.height + gap),
+                     withAttributes: subAttrs)
+        }
     }
 }
 
@@ -468,11 +482,20 @@ final class NodeView: NSView, FileListViewDelegate {
     var highlighted: Bool = false {
         didSet { syncLayerBorder() }
     }
+    /// 从选集追溯来源时，已打开的来源卡片浮出一圈淡色高亮
+    var isSourceHighlighted: Bool = false {
+        didSet { syncLayerBorder() }
+    }
     var isCanvasSelected: Bool = false {
         didSet { syncLayerBorder() }
     }
     private func syncLayerBorder() {
         let crisp = style == .crisp
+        if isSourceHighlighted {
+            layer?.borderColor = Palette.color(0).withAlphaComponent(0.62).cgColor
+            layer?.borderWidth = crisp ? 2.8 : 3.4
+            return
+        }
         let active = highlighted || isCanvasSelected
         let color = highlighted ? branchColor : (isCanvasSelected ? NSColor.controlAccentColor : branchColor)
         let alpha: CGFloat = crisp ? (active ? 0.95 : 0.62) : (active ? 1 : 0.92)

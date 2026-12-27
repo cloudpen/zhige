@@ -3,8 +3,10 @@ import UniformTypeIdentifiers
 
 /// 虚拟选集卡片：登记跨目录文件的路径引用，不移动、不复制原文件。
 /// 与「待放置」分工：待放置解决「准备搬到哪里」，虚拟选集解决「这些文件属于同一件事」。
+
 protocol CollectionCardDelegate: AnyObject {
     func collectionCardDidChange(_ view: CollectionCardView)
+    func collectionCardDidMove(_ view: CollectionCardView)
     func collectionCard(_ view: CollectionCardView, revealInCanvas url: URL)
     func collectionCardDidRequestDelete(_ view: CollectionCardView)
     func collectionCardDidRequestMinimize(_ view: CollectionCardView)
@@ -12,6 +14,12 @@ protocol CollectionCardDelegate: AnyObject {
     func collectionCardDidRequestRestore(_ view: CollectionCardView)
     func collectionCard(_ view: CollectionCardView, didEditNote text: String, colorHex: String)
     func collectionCardNote(for id: UUID) -> (text: String, colorHex: String)
+    func collectionCard(_ view: CollectionCardView, didSelectItem item: CollectionItem?)
+    func collectionCard(_ view: CollectionCardView, didRequestRevealSourceFor item: CollectionItem)
+    func collectionCardDidToggleSourceRelations(_ view: CollectionCardView)
+    func collectionCardIsSourceRelationShown(_ view: CollectionCardView) -> Bool
+    func collectionCard(_ view: CollectionCardView, didRemoveItems items: [CollectionItem])
+    func collectionCard(_ view: CollectionCardView, didRequestTrashItems items: [CollectionItem])
 }
 
 private func collectionSoftFill(for colors: ThemeColors, alpha: CGFloat) -> NSColor {
@@ -25,6 +33,14 @@ private func collectionIsDark(_ colors: ThemeColors) -> Bool {
     var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
     (colors.card.usingColorSpace(.deviceRGB) ?? colors.card).getRed(&r, green: &g, blue: &b, alpha: &a)
     return (r * 0.299 + g * 0.587 + b * 0.114) < 0.45
+}
+
+/// 来源路径只显示末两级目录，避免长绝对路径破坏卡片的留白节奏
+private func shortSourceDirectory(_ path: String) -> String {
+    if path == "/" { return "Macintosh HD" }
+    let comps = path.split(separator: "/").map(String.init)
+    guard !comps.isEmpty else { return path }
+    return comps.suffix(2).joined(separator: " / ")
 }
 
 private final class CollectionPillButton: NSButton {
@@ -45,7 +61,7 @@ final class CollectionCardView: NSView,
                                 NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
     weak var delegate: CollectionCardDelegate?
 
-    static let defaultWidth: CGFloat = 340
+    static let defaultWidth: CGFloat = 380
     static let headerHeight: CGFloat = 40
     private let tableRowInset: CGFloat = 16
     private let compactRowHeight: CGFloat = 44
@@ -77,8 +93,9 @@ final class CollectionCardView: NSView,
     private let nameEditor = NSTextField(frame: .zero)
     private let noteBar = CardNoteBarView()
     private let scrollView = NSScrollView()
-    private let tableView = NSTableView()
+    private let tableView = CollectionTableView()
     private let divider = NSView()
+    private let dropPreview = DropPreviewView()
     private var dropHighlight = false
     private var dragStartWindow: NSPoint?
     private var dragStartOrigin: NSPoint?
@@ -174,6 +191,8 @@ final class CollectionCardView: NSView,
                   noteButton, thumbnailButton, filterButton, nameEditor, noteBar, divider] {
             addSubview(v)
         }
+        dropPreview.isHidden = true
+        addSubview(dropPreview)
 
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(rawValue: "CollectionColumn"))
         column.resizingMask = []
@@ -191,6 +210,7 @@ final class CollectionCardView: NSView,
         tableView.allowsMultipleSelection = true
         tableView.target = self
         tableView.doubleAction = #selector(openSelected)
+        tableView.onQuickLook = { [weak self] in self?.quickLookSelected() }
 
         scrollView.documentView = tableView
         scrollView.hasVerticalScroller = false
@@ -299,13 +319,27 @@ final class CollectionCardView: NSView,
             tableView.noteNumberOfRowsChanged()
         }
         scrollView.hasVerticalScroller = visibleItems.count > 7 && bodyH < CGFloat(visibleItems.count) * rowHeight
+        if !dropPreview.isHidden {
+            dropPreview.frame = NSRect(x: (w - dropPreview.frame.width) / 2,
+                                       y: Self.headerHeight + 8,
+                                       width: dropPreview.frame.width,
+                                       height: dropPreview.frame.height)
+        }
         needsDisplay = true
     }
 
     private func refreshUI() {
         tableView.reloadData()
         applyButtonStyles()
+        syncMaximizeState()
         needsLayout = true
+    }
+
+    /// 与普通卡片一致：最大化后隐藏绿色最大化按钮、显示还原按钮，二者同位重叠
+    private func syncMaximizeState() {
+        let maximized = collection.maximized
+        maximizeButton.isHidden = maximized
+        restoreButton.isHidden = !maximized
     }
 
     private func syncNoteBar() {
@@ -323,6 +357,8 @@ final class CollectionCardView: NSView,
             beginNameEditing()
             return
         }
+        // 最大化期间不参与拖动，避免把全幅位置写回普通坐标
+        guard !collection.maximized else { return }
         dragStartWindow = event.locationInWindow
         dragStartOrigin = frame.origin
         dragMoved = false
@@ -339,6 +375,7 @@ final class CollectionCardView: NSView,
         let scale = superview.bounds.width > 0 ? superview.bounds.width / max(1, superview.frame.width) : 1
         frame.origin = NSPoint(x: origin.x + (cur.x - start.x) / scale,
                                y: origin.y - (cur.y - start.y) / scale)
+        delegate?.collectionCardDidMove(self)
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -449,20 +486,28 @@ final class CollectionCardView: NSView,
         capsuleBorderColor(for: colors, strong: true).setFill()
         NSRect(x: 0, y: Self.headerHeight, width: bounds.width, height: 1).fill()
 
-        // 与普通卡片一致的居中「图标 + 名称 + 条目数」标题区
+        // 与普通卡片一致的居中「图标 + 名称 + 条目数与来源数」标题区
         let title = (collection.name.isEmpty ? "虚拟选集".localized : collection.name) as NSString
         let attrs: [NSAttributedString.Key: Any] = [
             .font: AppFonts.font(13, weight: .semibold),
             .foregroundColor: colors.primary
         ]
         let countAttrs: [NSAttributedString.Key: Any] = [
-            .font: AppFonts.font(11.5),
+            .font: AppFonts.font(10.5),
             .foregroundColor: colors.secondary
         ]
-        let count = "\(collection.items.count)" as NSString
-        let cw = count.size(withAttributes: countAttrs).width
+        let itemCount = collection.items.count
+        let sourceCount = Set(collection.items.map(\.sourceDirectory)).count
         let available = max(60, titleRect.width - 16)
-        let maxTitleW = max(40, available - 16 - 6 - 8 - cw)
+        let fullCount = L10n.fmt("%@ 项 · %@ 个来源", String(itemCount), String(sourceCount)) as NSString
+        let shortCount = L10n.fmt("%@ 项 · %@ 源", String(itemCount), String(sourceCount)) as NSString
+        let plainCount = L10n.fmt("%@ 项", String(itemCount)) as NSString
+        let countCandidates = [fullCount, shortCount, plainCount]
+        let count = countCandidates.first {
+            $0.size(withAttributes: countAttrs).width <= available * 0.50
+        } ?? plainCount
+        let cw = count.size(withAttributes: countAttrs).width
+        let maxTitleW = max(36, available - 16 - 6 - 8 - cw)
         var displayTitle = title
         var titleWidth = displayTitle.size(withAttributes: attrs).width
         if titleWidth > maxTitleW {
@@ -495,7 +540,7 @@ final class CollectionCardView: NSView,
         }
 
         if collection.items.isEmpty && !collection.collapsed {
-            let hint = "拖入文件，或在文件右键菜单中「加入选集」".localized
+            let hint = "将文件拖入此处，仅加入选集，不移动原文件".localized
             let hintAttrs: [NSAttributedString.Key: Any] = [
                 .font: AppFonts.font(10.5),
                 .foregroundColor: colors.secondary
@@ -602,16 +647,28 @@ final class CollectionCardView: NSView,
     }
 
     @objc private func removeSelected() {
-        let ids = selectedItems().map(\.id)
-        guard !ids.isEmpty else { return }
-        collection.items.removeAll { ids.contains($0.id) }
-        delegate?.collectionCardDidChange(self)
+        let items = selectedItems()
+        guard !items.isEmpty else { return }
+        delegate?.collectionCard(self, didRemoveItems: items)
+    }
+
+    @objc private func trashSelected() {
+        let items = selectedItems().filter(\.exists)
+        guard !items.isEmpty else { return }
+        delegate?.collectionCard(self, didRequestTrashItems: items)
     }
 
     @objc private func openSelected() {
         let urls = selectedItems().filter(\.exists).map(\.url)
         guard !urls.isEmpty else { return }
         for url in urls { NSWorkspace.shared.open(url) }
+    }
+
+    @objc private func quickLookSelected() {
+        let selected = selectedItems().filter(\.exists).map(\.url)
+        let urls = selected.isEmpty ? visibleItems.filter(\.exists).map(\.url) : selected
+        guard !urls.isEmpty else { return }
+        QuickLookCenter.shared.present(urls, toggle: true)
     }
 
     @objc private func revealSelectedInFinder() {
@@ -621,8 +678,12 @@ final class CollectionCardView: NSView,
     }
 
     @objc private func revealSelectedInCanvas() {
-        guard let url = selectedItems().first?.url else { return }
-        delegate?.collectionCard(self, revealInCanvas: url)
+        guard let item = selectedItems().first else { return }
+        delegate?.collectionCard(self, didRequestRevealSourceFor: item)
+    }
+
+    @objc private func toggleSourceRelations() {
+        delegate?.collectionCardDidToggleSourceRelations(self)
     }
 
     @objc private func shareSelected() {
@@ -666,11 +727,19 @@ final class CollectionCardView: NSView,
             menu.addItem(item)
         }
         if !sel.isEmpty {
-            add(sel.count > 1 ? L10n.fmt("分享选中的 %@ 项…", String(sel.count)) : "分享…".localized,
+            add("打开".localized, #selector(openSelected), validCount > 0)
+            add("快速查看".localized, #selector(quickLookSelected), validCount > 0)
+            add(sel.count > 1 ? L10n.fmt("打包并分享 %@ 项…", String(sel.count)) : "打包分享…".localized,
                 #selector(shareSelected), validCount > 0)
             add("在 Finder 中显示".localized, #selector(revealSelectedInFinder), validCount > 0)
-            add("在画布中显示所在目录".localized, #selector(revealSelectedInCanvas), sel.count == 1)
+            add("在来源卡片中显示".localized, #selector(revealSelectedInCanvas), sel.count == 1)
+            if sel.count == 1 {
+                let shown = delegate?.collectionCardIsSourceRelationShown(self) ?? false
+                add(shown ? "隐藏来源关系".localized : "显示来源关系".localized,
+                    #selector(toggleSourceRelations), true)
+            }
             add("从选集移除".localized, #selector(removeSelected), true)
+            add("移到废纸篓…".localized, #selector(trashSelected), validCount > 0)
             menu.addItem(NSMenuItem.separator())
         }
         add("重命名选集…".localized, #selector(renameFromMenu), true)
@@ -737,6 +806,10 @@ final class CollectionCardView: NSView,
 
     func numberOfRows(in tableView: NSTableView) -> Int { visibleItems.count }
 
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        delegate?.collectionCard(self, didSelectItem: selectedItems().first)
+    }
+
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard row < visibleItems.count else { return nil }
         let item = visibleItems[row]
@@ -746,8 +819,7 @@ final class CollectionCardView: NSView,
             c.identifier = id
             c.onRemove = { [weak self] in
                 guard let self else { return }
-                self.collection.items.removeAll { $0.id == item.id }
-                self.delegate?.collectionCardDidChange(self)
+                self.delegate?.collectionCard(self, didRemoveItems: [item])
             }
             return c
         }()
@@ -775,11 +847,13 @@ final class CollectionCardView: NSView,
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
         dropHighlight = false
+        hideDropPreview()
         needsDisplay = true
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         dropHighlight = false
+        hideDropPreview()
         needsDisplay = true
         let urls = extractDroppedURLs(from: sender)
         guard !urls.isEmpty else { return false }
@@ -788,12 +862,32 @@ final class CollectionCardView: NSView,
     }
 
     private func validateDrop(_ sender: NSDraggingInfo) -> NSDragOperation {
-        let ok = !extractDroppedURLs(from: sender).isEmpty
+        let urls = extractDroppedURLs(from: sender)
+        let ok = !urls.isEmpty
         if ok != dropHighlight {
             dropHighlight = ok
             needsDisplay = true
         }
+        if ok { showDropPreview(urls: urls) } else { hideDropPreview() }
         return ok ? .copy : []
+    }
+
+    private func showDropPreview(urls: [URL]) {
+        let count = urls.filter { FileManager.default.fileExists(atPath: $0.path) }.count
+        guard count > 0 else { hideDropPreview(); return }
+        let title = L10n.fmt("将 %@ 项加入选集“%@”", String(count), collection.name)
+        let sub = "仅添加引用，原文件保持不变".localized
+        let titleW = (title as NSString).size(withAttributes: [.font: AppFonts.font(11.5, weight: .medium)]).width
+        let subW = (sub as NSString).size(withAttributes: [.font: AppFonts.font(10)]).width
+        let w = max(240, min(360, max(titleW, subW) + 28))
+        let h: CGFloat = 46
+        dropPreview.frame = NSRect(x: (bounds.width - w) / 2, y: Self.headerHeight + 8, width: w, height: h)
+        dropPreview.present(text: title, warning: false, colors: colors, accent: accent, subtitle: sub)
+        dropPreview.isHidden = false
+    }
+
+    private func hideDropPreview() {
+        if !dropPreview.isHidden { dropPreview.isHidden = true }
     }
 
     /// 登记路径引用：只保存绝对路径，不移动、不复制原文件
@@ -808,7 +902,24 @@ final class CollectionCardView: NSView,
             added += 1
         }
         guard added > 0 else { return }
+        collection.lastUsedAt = Date()
         delegate?.collectionCardDidChange(self)
+    }
+}
+
+// MARK: - 支持空格快速查看的选集表格
+
+private final class CollectionTableView: NSTableView {
+    var onQuickLook: (() -> Void)?
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 49 { // 空格键：快速查看选中条目
+            onQuickLook?()
+            return
+        }
+        super.keyDown(with: event)
     }
 }
 
@@ -822,6 +933,7 @@ private final class CollectionRowView: NSView {
     private let removeButton = CollectionPillButton()
     private var colors: ThemeColors = Formatters.colorForTheme(.light, palette: .paper, style: .classic)
     private var thumbnailMode = false
+    private var currentPath: String?
     var onRemove: (() -> Void)?
 
     override init(frame frameRect: NSRect) {
@@ -865,12 +977,36 @@ private final class CollectionRowView: NSView {
     func configure(item: CollectionItem, colors: ThemeColors, accent: NSColor, thumbnailMode: Bool) {
         self.colors = colors
         self.thumbnailMode = thumbnailMode
+        currentPath = item.sourcePath
         let exists = item.exists
-        iconView.image = NSWorkspace.shared.icon(forFile: item.sourcePath)
-        iconView.alphaValue = exists ? 1 : 0.45
+        if thumbnailMode, exists {
+            // 缩略图预览：与目录卡片一致，用 Quick Look 生成真实内容缩略图，
+            // 生成完成前先显示文件图标，成功后替换。
+            iconView.imageScaling = .scaleProportionallyUpOrDown
+            iconView.wantsLayer = true
+            iconView.layer?.cornerRadius = 5
+            iconView.layer?.masksToBounds = true
+            iconView.layer?.backgroundColor = colors.rowHover.cgColor
+            iconView.alphaValue = 1
+            let fallback = ThumbnailCache.shared.icon(for: item.url, isDirectory: false, size: 44)
+            let cached = ThumbnailCache.shared.request(for: item.url, size: 56) { [weak self] image in
+                guard let self, let image, self.thumbnailMode,
+                      self.currentPath == item.sourcePath else { return }
+                self.iconView.image = image
+            }
+            iconView.image = cached ?? fallback
+        } else {
+            iconView.imageScaling = .scaleProportionallyDown
+            iconView.layer?.cornerRadius = 0
+            iconView.layer?.masksToBounds = false
+            iconView.layer?.backgroundColor = nil
+            iconView.image = NSWorkspace.shared.icon(forFile: item.sourcePath)
+            iconView.alphaValue = exists ? 1 : 0.45
+        }
         nameLabel.stringValue = item.name
         nameLabel.textColor = exists ? colors.primary : colors.secondary
-        sourceLabel.stringValue = item.sourceDirectory
+        sourceLabel.stringValue = shortSourceDirectory(item.sourceDirectory)
+        sourceLabel.toolTip = item.sourceDirectory
         sourceLabel.textColor = colors.secondary
         warningLabel.stringValue = "原位置已失效".localized
         warningLabel.isHidden = exists

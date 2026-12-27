@@ -24,6 +24,8 @@ protocol SidebarDelegate: AnyObject {
     func sidebarDidDeleteRemoteConnection(_ id: UUID)
     func sidebarDidSyncRemoteConnection(_ id: UUID)
     func sidebarDidPullRemoteConnection(_ id: UUID)
+    func sidebarDidSelectCollection(_ id: UUID)
+    func sidebarDidCreateCollection()
 }
 
 enum SidebarTrailingAction {
@@ -34,6 +36,8 @@ enum SidebarTrailingAction {
 
 enum SidebarRow {
     case section(String)
+    case collectionSection
+    case collection(UUID, String, Int)
     case workspace(Int, String, Bool)
     case newWorkspace
     case newFolderView
@@ -51,7 +55,7 @@ enum SidebarRow {
 
     var isSelectable: Bool {
         switch self {
-        case .section, .shared: return false
+        case .section, .collectionSection, .shared: return false
         default: return true
         }
     }
@@ -76,6 +80,7 @@ final class SidebarView: NSView {
     var rows: [SidebarRow] = []
     var activeWorkspaceIndex: Int = 0
     var activeNodeID: UUID?
+    var activeCollectionID: UUID?
     private var hoverRow: Int = -1
     private var pressedRow: Int = -1
     private let rowHeight: CGFloat = 30
@@ -92,10 +97,12 @@ final class SidebarView: NSView {
 
     override var isFlipped: Bool { true }
 
-    func refresh(rows: [SidebarRow], activeWorkspaceIndex: Int, activeNodeID: UUID?) {
+    func refresh(rows: [SidebarRow], activeWorkspaceIndex: Int, activeNodeID: UUID?,
+                 activeCollectionID: UUID? = nil) {
         self.rows = rows
         self.activeWorkspaceIndex = activeWorkspaceIndex
         self.activeNodeID = activeNodeID
+        self.activeCollectionID = activeCollectionID
         recalculateHeight()
         needsDisplay = true
     }
@@ -174,6 +181,13 @@ final class SidebarView: NSView {
         pressedRow = -1
         let row = rows[idx]
         let r = rowRect(idx)
+        if case .collectionSection = row {
+            // 避开侧栏右侧滚动条，与绘制的 ＋ 按钮位置对齐
+            if p.x >= r.maxX - 42 && p.x <= r.maxX - 14 {
+                delegate?.sidebarDidCreateCollection()
+            }
+            return
+        }
         if p.x > r.maxX - 26 {
             if row.trailingAction == .eject {
                 if case .ejectableVolume(_, let path, _) = row {
@@ -367,7 +381,9 @@ final class SidebarView: NSView {
             delegate?.sidebarDidSelectFinderTag(name)
         case .allTags:
             delegate?.sidebarDidOpenAllTags()
-        case .section, .shared:
+        case .collection(let id, _, _):
+            delegate?.sidebarDidSelectCollection(id)
+        case .section, .collectionSection, .shared:
             break
         }
     }
@@ -393,12 +409,24 @@ final class SidebarView: NSView {
 
         for (idx, row) in rows.enumerated() {
             let r = rowRect(idx)
+            let sectionAttrs: [NSAttributedString.Key: Any] = [
+                .font: AppFonts.font(11, weight: .semibold),
+                .foregroundColor: colors.secondary
+            ]
             if case .section(let title) = row {
-                let attrs: [NSAttributedString.Key: Any] = [
-                    .font: AppFonts.font(11, weight: .semibold),
-                    .foregroundColor: colors.secondary
-                ]
-                (title as NSString).draw(in: NSRect(x: 14, y: r.minY + 7, width: r.width - 20, height: 16), withAttributes: attrs)
+                (title as NSString).draw(in: NSRect(x: 14, y: r.minY + 7, width: r.width - 20, height: 16), withAttributes: sectionAttrs)
+                continue
+            }
+            if case .collectionSection = row {
+                ("选集".localized as NSString).draw(
+                    in: NSRect(x: 14, y: r.minY + 7, width: r.width - 42, height: 16),
+                    withAttributes: sectionAttrs)
+                let plusRect = NSRect(x: r.maxX - 32, y: r.minY + 5, width: 16, height: 16)
+                if hoverRow == idx {
+                    colors.rowHover.setFill()
+                    NSBezierPath(roundedRect: plusRect, xRadius: 4, yRadius: 4).fill()
+                }
+                drawIcon(symbol: "plus", tint: hoverRow == idx ? colors.primary : colors.secondary, in: plusRect)
                 continue
             }
 
@@ -424,8 +452,22 @@ final class SidebarView: NSView {
                 .font: AppFonts.font(13, weight: selected ? .medium : .regular),
                 .foregroundColor: colors.primary
             ]
-            let maxW = r.width - (row.trailingAction == .none ? 36 : 58)
+            let collectionCount: Int? = {
+                if case .collection(_, _, let count) = row { return count }
+                return nil
+            }()
+            let maxW = r.width - (row.trailingAction == .none ? 36 : 58) - (collectionCount == nil ? 0 : 26)
             (title as NSString).draw(in: NSRect(x: r.minX + 33, y: r.minY + 6, width: maxW, height: 18), withAttributes: textAttrs)
+            if let collectionCount {
+                let cnt = "\(collectionCount)" as NSString
+                let cattrs: [NSAttributedString.Key: Any] = [
+                    .font: AppFonts.font(11),
+                    .foregroundColor: colors.secondary
+                ]
+                let cw = cnt.size(withAttributes: cattrs).width
+                cnt.draw(in: NSRect(x: r.maxX - cw - 12, y: r.minY + 7, width: cw + 4, height: 16),
+                         withAttributes: cattrs)
+            }
 
             if row.trailingAction == .eject {
                 // 挂载卷的退出按钮常显，避免悬停才能发现
@@ -493,13 +535,15 @@ final class SidebarView: NSView {
         switch row {
         case .workspace(let idx, _, _): return idx == activeWorkspaceIndex
         case .folderView(let node, _): return node.id == activeNodeID
+        case .collection(let id, _, _): return id == activeCollectionID
         default: return false
         }
     }
 
     private func display(for row: SidebarRow) -> (String, String, NSColor?) {
         switch row {
-        case .section: return ("", "", nil)
+        case .section, .collectionSection: return ("", "", nil)
+        case .collection(_, let name, _): return (name, "square.stack", nil)
         case .workspace(_, let name, _): return (name, "square.grid.2x2", nil)
         case .newWorkspace: return ("新建工作区".localized, "plus", nil)
         case .newFolderView: return ("新建文件夹视图".localized, "plus", nil)
