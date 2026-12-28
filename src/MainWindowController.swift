@@ -4,6 +4,16 @@ final class FlippedContainerView: NSView {
     override var isFlipped: Bool { true }
 }
 
+/// 侧栏纯色容器：不使用 layer 与毛玻璃，避免系统更新周期每帧标脏侧栏子树
+final class SidebarBackdropView: NSView {
+    var fillColor: NSColor = .clear
+    override var isFlipped: Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+        fillColor.setFill()
+        bounds.fill()
+    }
+}
+
 /// 无可见标题栏窗口的内容视图：顶部留白区单击拖动、双击最大化/恢复
 final class MainWindowContentView: NSView {
     private var savedFrame: NSRect?
@@ -45,7 +55,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     private var collection: WorkspaceCollection
     private let canvas: CanvasView
     private let sidebar = SidebarView(colors: Formatters.colorForTheme(.dark))
-    private let sideContainer = NSVisualEffectView()
+    private let sideContainer = SidebarBackdropView()
     private let sideScroll = NSScrollView()
     private let toolbar = NSView()
     private let toolbarDivider = NSView()
@@ -229,13 +239,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
-        sideContainer.state = .active
         canvas.refitCardHeights()
         alignTrafficLights()
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        sideContainer.state = .inactive
         alignTrafficLights()
     }
 
@@ -255,10 +263,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     private func setupUI() {
         guard let content = window?.contentView else { return }
         sideContainer.translatesAutoresizingMaskIntoConstraints = false
-        sideContainer.material = .sidebar
-        sideContainer.blendingMode = .behindWindow
-        sideContainer.state = .active
-        sideContainer.isEmphasized = false
+        sideContainer.wantsLayer = false
+        sideContainer.fillColor = Formatters.colorForTheme(
+            canvas.workspace.theme, style: canvas.workspace.appearance).sidebar
         toolbar.translatesAutoresizingMaskIntoConstraints = false
         canvas.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(canvas)
@@ -734,7 +741,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         window?.appearance = theme == .system ? nil : NSAppearance(named: isDark ? .darkAqua : .aqua)
         toolbar.layer?.backgroundColor = c.cardHeader.cgColor
         toolbarDivider.layer?.backgroundColor = c.separator.cgColor
-        sideContainer.state = window?.isKeyWindow == true ? .active : .inactive
+        sideContainer.fillColor = c.sidebar
+        sideContainer.needsDisplay = true
         sidebar.colors = c
         searchResults.layer?.backgroundColor = c.card.cgColor
         searchResults.layer?.borderColor = Palette.color(0).withAlphaComponent(0.55).cgColor
@@ -747,7 +755,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
 
     private func refreshSidebar() {
         let c = Formatters.colorForTheme(canvas.workspace.theme, style: canvas.workspace.appearance)
-        sidebar.colors = c
+        if sidebar.colors != c { sidebar.colors = c }
         RemoteConnectionManager.shared.updateConfiguredConnections(collection.remoteConnections)
         let home = NSHomeDirectory()
         let show = collection.sidebarItems

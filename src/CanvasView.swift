@@ -255,12 +255,15 @@ final class CanvasView: NSView, NodeViewDelegate {
     private var showSourceRelation = false
     private let toastView = ToastBannerView()
     private var toastTimer: Timer?
+    /// 底纹按“样式＋步距＋颜色”缓存成 NSColor(patternImage:)，一次铺平替代逐点绘制
+    private let patternCache = NSCache<NSString, NSColor>()
 
     override var isFlipped: Bool { true }
 
     init(workspace: Workspace) {
         self.workspace = workspace
         super.init(frame: .zero)
+        patternCache.countLimit = 24
         wantsLayer = true
         layer?.masksToBounds = true
         cardStage.wantsLayer = true
@@ -1321,7 +1324,7 @@ final class CanvasView: NSView, NodeViewDelegate {
         bringCollectionsToFront()
         needsDisplay = true
         updateConnections()
-        if animationTimer == nil {
+        if !cardAnimations.isEmpty && animationTimer == nil {
             let timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
                 self?.tickAnimations()
             }
@@ -2019,46 +2022,44 @@ final class CanvasView: NSView, NodeViewDelegate {
     }
 
     private func drawPattern() {
-        let spacing: CGFloat = max(14, 26 * zoom)
+        let spacing = CGFloat(max(14, Int((26 * zoom).rounded())))
+        let half = spacing / 2
         let offsetX = pan.x.truncatingRemainder(dividingBy: spacing)
         let offsetY = pan.y.truncatingRemainder(dividingBy: spacing)
-        canvasDotColor.setFill()
-        canvasDotColor.setStroke()
-
-        switch workspace.pattern {
-        case .dots:
-            var x = offsetX
-            while x < bounds.width {
-                var y = offsetY
-                while y < bounds.height {
-                    NSBezierPath(ovalIn: NSRect(x: x - 1, y: y - 1, width: 2, height: 2)).fill()
-                    y += spacing
-                }
-                x += spacing
+        let dot = canvasDotColor
+        let rgb = dot.usingColorSpace(.deviceRGB) ?? dot
+        let colorKey = String(format: "%.2f,%.2f,%.2f,%.2f",
+                              rgb.redComponent, rgb.greenComponent, rgb.blueComponent, rgb.alphaComponent)
+        let key = "\(workspace.pattern)|\(Int(spacing))|\(colorKey)" as NSString
+        let patternColor: NSColor
+        if let cached = patternCache.object(forKey: key) {
+            patternColor = cached
+        } else {
+            let tile = NSImage(size: NSSize(width: spacing, height: spacing))
+            tile.lockFocus()
+            dot.setFill()
+            dot.setStroke()
+            switch workspace.pattern {
+            case .dots:
+                NSBezierPath(ovalIn: NSRect(x: half - 1, y: half - 1, width: 2, height: 2)).fill()
+            case .grid:
+                NSBezierPath(lineFrom: NSPoint(x: half, y: 0), to: NSPoint(x: half, y: spacing)).stroke()
+                NSBezierPath(lineFrom: NSPoint(x: 0, y: half), to: NSPoint(x: spacing, y: half)).stroke()
+            case .crosses:
+                NSBezierPath(lineFrom: NSPoint(x: half - 2.5, y: half),
+                             to: NSPoint(x: half + 2.5, y: half)).stroke()
+                NSBezierPath(lineFrom: NSPoint(x: half, y: half - 2.5),
+                             to: NSPoint(x: half, y: half + 2.5)).stroke()
             }
-        case .grid:
-            var x = offsetX
-            while x < bounds.width {
-                NSBezierPath(lineFrom: NSPoint(x: x, y: 0), to: NSPoint(x: x, y: bounds.height)).stroke()
-                x += spacing
-            }
-            var y = offsetY
-            while y < bounds.height {
-                NSBezierPath(lineFrom: NSPoint(x: 0, y: y), to: NSPoint(x: bounds.width, y: y)).stroke()
-                y += spacing
-            }
-        case .crosses:
-            var x = offsetX
-            while x < bounds.width {
-                var y = offsetY
-                while y < bounds.height {
-                    NSBezierPath(lineFrom: NSPoint(x: x - 2.5, y: y), to: NSPoint(x: x + 2.5, y: y)).stroke()
-                    NSBezierPath(lineFrom: NSPoint(x: x, y: y - 2.5), to: NSPoint(x: x, y: y + 2.5)).stroke()
-                    y += spacing
-                }
-                x += spacing
-            }
+            tile.unlockFocus()
+            patternColor = NSColor(patternImage: tile)
+            patternCache.setObject(patternColor, forKey: key)
         }
+        patternColor.setFill()
+        NSGraphicsContext.current?.patternPhase = NSPoint(
+            x: offsetX - half,
+            y: (bounds.height - offsetY).truncatingRemainder(dividingBy: spacing) - half)
+        bounds.fill()
     }
 
     /// 只标记轻量导线层重绘，不牵动画布点阵、小地图与卡片布局

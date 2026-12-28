@@ -305,10 +305,14 @@ final class RemoteConnectionManager {
     func updateConfiguredConnections(_ list: [RemoteConnection]) {
         configuredConnections = list
         let valid = Set(list.map(\.id))
-        for id in sessions.keys where !valid.contains(id) {
+        var removed = false
+        for id in Array(sessions.keys) where !valid.contains(id) {
             sessions.removeValue(forKey: id)
+            removed = true
         }
-        notify()
+        // 仅当会话被剔除时才通知；配置注入本身由调用方刷新界面，
+        // 若此处无条件通知会与 MainWindowController.refreshSidebar() 形成无限回调
+        if removed { notify() }
     }
 
     private func notify() {

@@ -76,7 +76,12 @@ enum SidebarRow {
 
 final class SidebarView: NSView {
     weak var delegate: SidebarDelegate?
-    var colors: ThemeColors
+    var colors: ThemeColors {
+        didSet {
+            iconCache.removeAllObjects()
+            invalidate()
+        }
+    }
     var rows: [SidebarRow] = []
     var activeWorkspaceIndex: Int = 0
     var activeNodeID: UUID?
@@ -85,17 +90,28 @@ final class SidebarView: NSView {
     private var pressedRow: Int = -1
     private let rowHeight: CGFloat = 30
     private let sectionHeight: CGFloat = 26
+    /// 侧栏图标按“符号名＋着色＋尺寸”缓存，避免每次重绘都做 CoreUI 符号查找与着色
+    private let iconCache = NSCache<NSString, NSImage>()
+    /// 侧栏整块渲染结果缓存：仅在行数据、选中态、悬停态或尺寸变化时重建
+    private var cachedSidebar: NSImage?
+    private var cachedSize: NSSize = .zero
+    private var cachedScale: CGFloat = 0
+    private var contentDirty = true
 
     init(colors: ThemeColors) {
         self.colors = colors
         super.init(frame: .zero)
+        iconCache.countLimit = 400
         wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+        layer?.isOpaque = true
         translatesAutoresizingMaskIntoConstraints = false
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
     override var isFlipped: Bool { true }
+    override var isOpaque: Bool { true }
 
     func refresh(rows: [SidebarRow], activeWorkspaceIndex: Int, activeNodeID: UUID?,
                  activeCollectionID: UUID? = nil) {
@@ -104,7 +120,35 @@ final class SidebarView: NSView {
         self.activeNodeID = activeNodeID
         self.activeCollectionID = activeCollectionID
         recalculateHeight()
+        invalidate()
+    }
+
+    /// 仅在行数据、选中态、悬停态、主题或尺寸变化时主动触发重绘
+    private func invalidate() {
+        contentDirty = true
         needsDisplay = true
+        layer?.setNeedsDisplay()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        if cachedSize != newSize { invalidate() }
+    }
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        NotificationCenter.default.removeObserver(self, name: NSView.frameDidChangeNotification, object: nil)
+        if let clip = superview {
+            clip.postsFrameChangedNotifications = true
+            NotificationCenter.default.addObserver(self, selector: #selector(clipFrameDidChange(_:)),
+                                                   name: NSView.frameDidChangeNotification, object: clip)
+        }
+        // 滚动容器完成布局后才有真实高度，补算一次，避免文档视图矮于可视区而被压到底部
+        DispatchQueue.main.async { [weak self] in self?.recalculateHeight() }
+    }
+
+    @objc private func clipFrameDidChange(_ note: Notification) {
+        recalculateHeight()
     }
 
     /// 按实际可见区域重算 documentView 高度；用 clipView 高度而非自身 bounds.height，
@@ -155,13 +199,13 @@ final class SidebarView: NSView {
         let idx = rowIndex(at: p.y)
         if idx != hoverRow {
             hoverRow = idx
-            needsDisplay = true
+            invalidate()
         }
     }
 
     override func mouseExited(with event: NSEvent) {
         hoverRow = -1
-        needsDisplay = true
+        invalidate()
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -391,12 +435,55 @@ final class SidebarView: NSView {
     // MARK: - 绘制
 
     override func draw(_ dirtyRect: NSRect) {
-        // 半透明叠加在 NSVisualEffectView 毛玻璃上：降低遮挡让桌面与背后窗口的色彩透出来
+        let scale = window?.backingScaleFactor ?? 2
+        if contentDirty || cachedSidebar == nil || cachedSize != bounds.size || cachedScale != scale {
+            if let img = renderSidebar(scale: scale) {
+                cachedSidebar = img
+                cachedSize = bounds.size
+                cachedScale = scale
+                contentDirty = false
+            }
+        }
+        cachedSidebar?.draw(in: bounds, from: .zero, operation: .sourceOver, fraction: 1,
+                            respectFlipped: true, hints: nil)
+    }
+
+    /// 把整块侧栏渲染进一张位图。
+    /// 关键：用 NSGraphicsContext(cgContext:flipped:true) 明确告知 AppKit 为翻转坐标系，
+    /// 文本与 SF Symbol 才会按正立方向绘制；直接翻 CGContext 会让 NSGraphicsContext 仍以为未翻转，字和图标上下颠倒。
+    private func renderSidebar(scale: CGFloat) -> NSImage? {
+        let size = bounds.size
+        let pw = Int((size.width * scale).rounded())
+        let ph = Int((size.height * scale).rounded())
+        guard pw > 0, ph > 0,
+              let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pw, pixelsHigh: ph,
+                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                         isPlanar: false, colorSpaceName: .deviceRGB,
+                                         bytesPerRow: 0, bitsPerPixel: 0),
+              let base = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+        rep.size = size
+        let cg = base.cgContext
+        // 位图上下文默认按像素计量，先放大到点位再翻转 y，内容才会铺满 Retina 位图并贴顶
+        cg.scaleBy(x: scale, y: scale)
+        cg.translateBy(x: 0, y: size.height)
+        cg.scaleBy(x: 1, y: -1)
+        let flippedCtx = NSGraphicsContext(cgContext: cg, flipped: true)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = flippedCtx
+        drawContent(in: NSRect(origin: .zero, size: size))
+        NSGraphicsContext.restoreGraphicsState()
+        let img = NSImage(size: size)
+        img.addRepresentation(rep)
+        return img
+    }
+
+    private func drawContent(in bounds: NSRect) {
+        // 不透明底色：侧栏只在行数据、选中态或悬停态变化时重建缓存，不参与毛玻璃实时合成
         let isDarkSidebar = colors.sidebar.brightnessComponent < 0.5
-        colors.sidebar.withAlphaComponent(isDarkSidebar ? 0.26 : 0.14).setFill()
+        colors.sidebar.setFill()
         bounds.fill()
 
-        // 顶部薄薄一层高光，营造 Trellis 那样通透的玻璃质感
+        // 顶部薄薄一层高光，保留通透的玻璃质感
         let sheen = isDarkSidebar ? 0.06 : 0.24
         if let gradient = NSGradient(starting: NSColor.white.withAlphaComponent(sheen),
                                      ending: NSColor.white.withAlphaComponent(0)) {
@@ -471,11 +558,9 @@ final class SidebarView: NSView {
 
             if row.trailingAction == .eject {
                 // 挂载卷的退出按钮常显，避免悬停才能发现
-                if let img = NSImage(systemSymbolName: "eject", accessibilityDescription: nil) {
-                    let tint = hoverRow == idx ? Palette.color(0) : colors.primary.withAlphaComponent(0.55)
-                    let icon = img.withSymbolConfiguration(
-                        NSImage.SymbolConfiguration(paletteColors: [tint])) ?? img
-                    let er = NSRect(x: r.maxX - 23, y: r.minY + 7, width: 16, height: 16)
+                let tint = hoverRow == idx ? Palette.color(0) : colors.primary.withAlphaComponent(0.55)
+                let er = NSRect(x: r.maxX - 23, y: r.minY + 7, width: 16, height: 16)
+                if let icon = cachedIcon(symbol: "eject", palette: [tint], size: er.size) {
                     NSGraphicsContext.saveGraphicsState()
                     icon.draw(in: er, from: .zero, operation: .sourceOver, fraction: 1,
                               respectFlipped: true, hints: nil)
@@ -488,17 +573,16 @@ final class SidebarView: NSView {
                     return false
                 }()
                 let emphasized = selected || hoverRow == idx
-                if (customFavorite || emphasized),
-                   let img = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil) {
+                if customFavorite || emphasized {
                     let tint = colors.secondary.withAlphaComponent(emphasized ? 1 : 0.72)
-                    let cfg = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
-                        .applying(NSImage.SymbolConfiguration(paletteColors: [tint]))
-                    let icon = img.withSymbolConfiguration(cfg) ?? img
                     let xr = NSRect(x: r.maxX - 22, y: r.minY + 7, width: 14, height: 14)
-                    NSGraphicsContext.saveGraphicsState()
-                    icon.draw(in: xr, from: .zero, operation: .sourceOver, fraction: 1,
-                              respectFlipped: true, hints: nil)
-                    NSGraphicsContext.restoreGraphicsState()
+                    if let icon = cachedIcon(symbol: "xmark", palette: [tint], size: xr.size,
+                                             pointSize: 10, weight: .semibold) {
+                        NSGraphicsContext.saveGraphicsState()
+                        icon.draw(in: xr, from: .zero, operation: .sourceOver, fraction: 1,
+                                  respectFlipped: true, hints: nil)
+                        NSGraphicsContext.restoreGraphicsState()
+                    }
                 }
             }
         }
@@ -521,14 +605,37 @@ final class SidebarView: NSView {
         case "checkmark.circle.fill": palette = [.white, NSColor.controlAccentColor]
         default: palette = [tint ?? outline]
         }
-        guard let img = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) else { return }
-        let cfg = NSImage.SymbolConfiguration(paletteColors: palette)
-        let colored = img.withSymbolConfiguration(cfg) ?? img
-        colored.size = rect.size
+        guard let icon = cachedIcon(symbol: symbol, palette: palette, size: rect.size) else { return }
         NSGraphicsContext.saveGraphicsState()
-        colored.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1,
-                     respectFlipped: true, hints: nil)
+        icon.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1,
+                  respectFlipped: true, hints: nil)
         NSGraphicsContext.restoreGraphicsState()
+    }
+
+    private func colorKey(_ color: NSColor) -> String {
+        let rgb = color.usingColorSpace(.deviceRGB) ?? color
+        return String(format: "%.2f,%.2f,%.2f,%.2f",
+                      rgb.redComponent, rgb.greenComponent, rgb.blueComponent, rgb.alphaComponent)
+    }
+
+    private func cachedIcon(symbol: String, palette: [NSColor], size: NSSize,
+                            pointSize: CGFloat? = nil,
+                            weight: NSFont.Weight = .regular) -> NSImage? {
+        let w = Int(size.width.rounded()), h = Int(size.height.rounded())
+        let key = "\(symbol)|\(palette.map(colorKey).joined(separator: ";"))|\(w)x\(h)|\(pointSize ?? -1)|\(weight.rawValue)" as NSString
+        if let cached = iconCache.object(forKey: key) { return cached }
+        guard let img = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) else { return nil }
+        let cfg: NSImage.SymbolConfiguration
+        if let pointSize {
+            cfg = NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
+                .applying(NSImage.SymbolConfiguration(paletteColors: palette))
+        } else {
+            cfg = NSImage.SymbolConfiguration(paletteColors: palette)
+        }
+        let colored = img.withSymbolConfiguration(cfg) ?? img
+        colored.size = size
+        iconCache.setObject(colored, forKey: key)
+        return colored
     }
 
     private func isSelected(_ row: SidebarRow) -> Bool {

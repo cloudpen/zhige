@@ -43,8 +43,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .appendingPathComponent("Library/Containers/local.zhige.canvas.FinderSync/Data/Library/Application Support/BranchCanvas/finder-open-request.txt")
     }
     private var lastFinderRequestAt: Date?
+    private var finderPollTimer: Timer?
 
     private func consumeFinderRequest() {
+        guard FinderSyncBridge.isEnabled else { return }
         let url = finderRequestURL
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               let mtime = attrs[.modificationDate] as? Date,
@@ -52,7 +54,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               let path = try? String(contentsOf: url, encoding: .utf8), !path.isEmpty else { return }
         lastFinderRequestAt = mtime
         try? FileManager.default.removeItem(at: url)
-        guard FinderSyncBridge.isEnabled else { return }
         handleIncomingPaths([path])
     }
 
@@ -60,10 +61,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("local.zhige.canvas.finderOpenRequest"),
             object: nil, queue: .main) { [weak self] _ in
-            self?.consumeFinderRequest()
+            // 通知可能早于扩展写入请求文件，稍延时消费；以事件驱动为主
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                self?.consumeFinderRequest()
+            }
         }
         consumeFinderRequest()
-        Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+        // 低频兜底轮询，覆盖通知丢失或扩展未及时写入的情况
+        finderPollTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             self?.consumeFinderRequest()
         }
     }

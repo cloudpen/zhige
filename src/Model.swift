@@ -862,7 +862,7 @@ enum Formatters {
     }
 }
 
-struct ThemeColors {
+struct ThemeColors: Equatable {
     let canvas: NSColor
     let sidebar: NSColor
     let card: NSColor
