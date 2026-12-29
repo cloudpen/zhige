@@ -301,6 +301,32 @@ struct CanvasNode: Codable, Identifiable {
 struct CardNoteData: Codable {
     var text: String = ""
     var colorHex: String = ""
+    /// 最近编辑时间；旧版本工作区没有该字段，解码时回退为 distantPast
+    var updatedAt: Date = .distantPast
+
+    enum CodingKeys: String, CodingKey {
+        case text, colorHex, updatedAt
+    }
+
+    init(text: String = "", colorHex: String = "", updatedAt: Date = .distantPast) {
+        self.text = text
+        self.colorHex = colorHex
+        self.updatedAt = updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        colorHex = try c.decodeIfPresent(String.self, forKey: .colorHex) ?? ""
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .distantPast
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(text, forKey: .text)
+        try c.encode(colorHex, forKey: .colorHex)
+        try c.encode(updatedAt, forKey: .updatedAt)
+    }
 }
 
 /// 「待放置」中转项：仅保存源路径引用，不创建真实中转目录、不改动磁盘
@@ -593,12 +619,16 @@ struct WorkspaceCollection: Codable {
     var showsHiddenFiles: Bool = false
     /// 是否开启 Finder 右键「在枝格中打开」（设置 → 通用）
     var finderContextMenu: Bool = true
+    /// 是否显示底部状态栏（显示菜单 → 显示状态栏）
+    var statusBarVisible: Bool = true
+    /// 文件列表：选中条目时在行首显示复选框，便于多选（设置 → 通用）
+    var checkboxSelection: Bool = true
 
     enum CodingKeys: String, CodingKey {
         case workspaces, activeIndex, fontSize, sidebarVisible, sidebarItems, logFileOperations
         case autoCardHeight, snapshots, remoteConnections
         case newFileTemplates, newFileNameRule, newFolderNameRule, newFileMenuShowsIcons, newFileMenuExpanded
-        case showsHiddenFiles, finderContextMenu
+        case showsHiddenFiles, finderContextMenu, statusBarVisible, checkboxSelection
     }
 
     init() {}
@@ -630,6 +660,8 @@ struct WorkspaceCollection: Codable {
         newFileMenuExpanded = try c.decodeIfPresent(Bool.self, forKey: .newFileMenuExpanded) ?? false
         showsHiddenFiles = try c.decodeIfPresent(Bool.self, forKey: .showsHiddenFiles) ?? false
         finderContextMenu = try c.decodeIfPresent(Bool.self, forKey: .finderContextMenu) ?? true
+        statusBarVisible = try c.decodeIfPresent(Bool.self, forKey: .statusBarVisible) ?? true
+        checkboxSelection = try c.decodeIfPresent(Bool.self, forKey: .checkboxSelection) ?? true
     }
 }
 

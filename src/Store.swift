@@ -156,13 +156,18 @@ final class Store {
     }
 
     func move(urls: [URL], into directory: URL) -> [(URL, Error)] {
+        guard !urls.isEmpty else { return [] }
         var failures: [(URL, Error)] = []
         let fm = FileManager.default
-        for url in urls {
+        var moved = 0
+        OperationProgressCenter.shared.begin()
+        for (index, url) in urls.enumerated() {
             if url.deletingLastPathComponent().path == directory.path { continue }
+            OperationProgressCenter.shared.step(.move, index: index + 1, total: urls.count, name: url.lastPathComponent)
             let dest = uniqueDestination(for: url, in: directory)
             do {
                 try fm.moveItem(at: url, to: dest)
+                moved += 1
                 OperationLog.shared.record(.move, sources: [url], destination: dest)
                 var backURL = url
                 UndoStack.shared.push(UndoEntry(
@@ -178,7 +183,11 @@ final class Store {
                 failures.append((url, error))
                 OperationLog.shared.record(.move, sources: [url], destination: dest, succeeded: false)
             }
+            FolderSizeCache.shared.invalidate(url.deletingLastPathComponent().path)
         }
+        FolderSizeCache.shared.invalidate(directory.path)
+        OperationProgressCenter.shared.finish(.move, succeeded: moved, failed: failures.count,
+                                              singleName: urls.count == 1 ? urls[0].lastPathComponent : nil)
         return failures
     }
 
@@ -190,18 +199,25 @@ final class Store {
         var failures: [(URL, Error)] = []
         var pairs: [(from: URL, to: URL)] = []
         let fm = FileManager.default
-        for url in urls {
+        guard !urls.isEmpty else { return (failures, []) }
+        OperationProgressCenter.shared.begin()
+        for (index, url) in urls.enumerated() {
             if url.deletingLastPathComponent().path == directory.path { continue }
+            OperationProgressCenter.shared.step(.move, index: index + 1, total: urls.count, name: url.lastPathComponent)
             let dest = uniqueDestination(for: url, in: directory)
             do {
                 try fm.moveItem(at: url, to: dest)
                 OperationLog.shared.record(.move, sources: [url], destination: dest)
                 pairs.append((url, dest))
+                FolderSizeCache.shared.invalidate(url.deletingLastPathComponent().path)
             } catch {
                 failures.append((url, error))
                 OperationLog.shared.record(.move, sources: [url], destination: dest, succeeded: false)
             }
         }
+        FolderSizeCache.shared.invalidate(directory.path)
+        OperationProgressCenter.shared.finish(.move, succeeded: pairs.count, failed: failures.count,
+                                              singleName: urls.count == 1 ? urls[0].lastPathComponent : nil)
         if !pairs.isEmpty {
             let label = L10n.fmt("批量放置 %@ 项", String(pairs.count))
             UndoStack.shared.push(UndoEntry(
@@ -232,9 +248,12 @@ final class Store {
     }
 
     func copy(urls: [URL], into directory: URL) -> [(URL, Error)] {
+        guard !urls.isEmpty else { return [] }
         var failures: [(URL, Error)] = []
         let fm = FileManager.default
-        for url in urls {
+        OperationProgressCenter.shared.begin()
+        for (index, url) in urls.enumerated() {
+            OperationProgressCenter.shared.step(.copy, index: index + 1, total: urls.count, name: url.lastPathComponent)
             let dest = uniqueDestination(for: url, in: directory)
             do {
                 try fm.copyItem(at: url, to: dest)
@@ -245,6 +264,9 @@ final class Store {
                 OperationLog.shared.record(.copy, sources: [url], destination: dest, succeeded: false)
             }
         }
+        FolderSizeCache.shared.invalidate(directory.path)
+        OperationProgressCenter.shared.finish(.copy, succeeded: urls.count - failures.count, failed: failures.count,
+                                              singleName: urls.count == 1 ? urls[0].lastPathComponent : nil)
         return failures
     }
 
@@ -383,7 +405,9 @@ final class Store {
         guard !urls.isEmpty else { return true }
         let fm = FileManager.default
         var allOK = true
-        for url in urls {
+        OperationProgressCenter.shared.begin()
+        for (index, url) in urls.enumerated() {
+            OperationProgressCenter.shared.step(.trash, index: index + 1, total: urls.count, name: url.lastPathComponent)
             var resulting: NSURL?
             do {
                 // 同步移入废纸篓，保证返回时文件已从原目录消失
@@ -396,7 +420,10 @@ final class Store {
                 NSWorkspace.shared.recycle([url])
                 OperationLog.shared.record(.trash, sources: [url])
             }
+            FolderSizeCache.shared.invalidate(url.deletingLastPathComponent().path)
         }
+        OperationProgressCenter.shared.finish(.trash, succeeded: urls.count, failed: 0,
+                                              singleName: urls.count == 1 ? urls[0].lastPathComponent : nil)
         return allOK
     }
 

@@ -112,6 +112,52 @@ final class FileListRowView: NSTableRowView {
     }
 }
 
+// MARK: - 行首复选框（选中条目时出现，勾选后移开焦点仍保留）
+
+final class FileCheckboxView: NSView {
+    var isChecked = false {
+        didSet { if oldValue != isChecked { needsDisplay = true } }
+    }
+    var themeColors: ThemeColors? {
+        didSet { needsDisplay = true }
+    }
+    var onToggle: (() -> Void)?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onToggle?()
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let side: CGFloat = 14
+        let box = NSRect(x: (bounds.width - side) / 2, y: (bounds.height - side) / 2, width: side, height: side)
+        let path = NSBezierPath(roundedRect: box, xRadius: 3.5, yRadius: 3.5)
+        if isChecked {
+            NSColor.controlAccentColor.setFill()
+            path.fill()
+            let check = NSBezierPath()
+            check.lineWidth = 1.8
+            check.lineCapStyle = .round
+            check.lineJoinStyle = .round
+            check.move(to: NSPoint(x: box.minX + 3.1, y: box.minY + 7.0))
+            check.line(to: NSPoint(x: box.minX + 5.8, y: box.minY + 4.3))
+            check.line(to: NSPoint(x: box.minX + 10.9, y: box.minY + 9.8))
+            NSColor.white.setStroke()
+            check.stroke()
+        } else {
+            let stroke = themeColors?.secondary ?? NSColor.secondaryLabelColor
+            stroke.withAlphaComponent(0.65).setStroke()
+            path.lineWidth = 1.4
+            path.stroke()
+        }
+    }
+}
+
 // MARK: - 单元格（单列三段式，与表头对齐）
 
 final class FileListCellView: NSTableCellView {
@@ -122,6 +168,12 @@ final class FileListCellView: NSTableCellView {
     let nameLabel = NSTextField(labelWithString: "")
     let sizeLabel = NSTextField(labelWithString: "")
     let dateLabel = NSTextField(labelWithString: "")
+    let checkboxView = FileCheckboxView()
+    var onToggleCheckbox: (() -> Void)?
+    /// 启用复选框功能时行首预留 22pt 放置复选框，避免出现/消失时整行文字跳动
+    var checkboxGutter = false {
+        didSet { if oldValue != checkboxGutter { needsLayout = true } }
+    }
     var sizeWidth: CGFloat?
     var dateWidth: CGFloat?
     var thumbnailMode = false
@@ -148,7 +200,10 @@ final class FileListCellView: NSTableCellView {
         markDot.wantsLayer = true
         markDot.layer?.cornerRadius = 4
         markDot.isHidden = true
+        checkboxView.isHidden = true
+        checkboxView.onToggle = { [weak self] in self?.onToggleCheckbox?() }
 
+        addSubview(checkboxView)
         addSubview(iconView)
         addSubview(thumbnailView)
         addSubview(tagDot)
@@ -164,12 +219,15 @@ final class FileListCellView: NSTableCellView {
         super.layout()
         let w = bounds.width
         let h = bounds.height
+        let inset: CGFloat = checkboxGutter ? 22 : 0
+        checkboxView.frame = NSRect(x: 0, y: 0, width: 28, height: h)
         if thumbnailMode {
             let side = min(Self.thumbnailSide, max(28, h - 14))
             let ty = (h - side) / 2
-            thumbnailView.frame = NSRect(x: 10, y: ty, width: side, height: side)
-            markDot.frame = NSRect(x: 10 + side - 9, y: ty + 2, width: 8, height: 8)
-            let textX = 10 + side + 11
+            let thumbX = 10 + inset
+            thumbnailView.frame = NSRect(x: thumbX, y: ty, width: side, height: side)
+            markDot.frame = NSRect(x: thumbX + side - 9, y: ty + 2, width: 8, height: 8)
+            let textX = thumbX + side + 11
             let textW = max(40, w - textX - 10)
             nameLabel.frame = NSRect(x: textX, y: h / 2 + 2, width: textW, height: 19)
             let sizeW = min(64, max(28, textW * 0.34))
@@ -182,9 +240,9 @@ final class FileListCellView: NSTableCellView {
         } else {
             let y = (h - 18) / 2
             let (nameEnd, sizeEnd) = FileListColumns.boundaries(for: w, sizeWidth: sizeWidth, dateWidth: dateWidth)
-            iconView.frame = NSRect(x: 10, y: y, width: 18, height: 18)
-            tagDot.frame = NSRect(x: 30, y: (h - 7) / 2, width: 7, height: 7)
-            nameLabel.frame = NSRect(x: 41, y: y - 1, width: max(40, nameEnd - 47), height: 20)
+            iconView.frame = NSRect(x: 10 + inset, y: y, width: 18, height: 18)
+            tagDot.frame = NSRect(x: 30 + inset, y: (h - 7) / 2, width: 7, height: 7)
+            nameLabel.frame = NSRect(x: 41 + inset, y: y - 1, width: max(40, nameEnd - 47 - inset), height: 20)
             sizeLabel.frame = NSRect(x: nameEnd + 4, y: y - 1, width: max(30, sizeEnd - nameEnd - 8), height: 20)
             sizeLabel.alignment = .right
             dateLabel.frame = NSRect(x: sizeEnd + 6, y: y - 1, width: max(40, w - sizeEnd - 12), height: 20)
@@ -194,11 +252,16 @@ final class FileListCellView: NSTableCellView {
     }
 
     func apply(_ entry: FileEntry, colors: ThemeColors, selected: Bool,
-               thumbnailMode: Bool = false, mark: String? = nil) {
+               thumbnailMode: Bool = false, mark: String? = nil,
+               checkboxGutter: Bool = false, showCheckbox: Bool = false, checked: Bool = false) {
         if self.thumbnailMode != thumbnailMode {
             self.thumbnailMode = thumbnailMode
             needsLayout = true
         }
+        self.checkboxGutter = checkboxGutter
+        checkboxView.themeColors = colors
+        checkboxView.isChecked = checked
+        checkboxView.isHidden = !showCheckbox
         currentURL = entry.url
         let markColor: NSColor? = mark == "todo" ? .systemOrange : (mark == "done" ? .systemGreen : nil)
         let nameFont = AppFonts.font(thumbnailMode ? 12.5 : 13.5, weight: .regular)
@@ -299,6 +362,8 @@ final class FileListHeaderView: NSView {
     var ascending: Bool = false
     var sizeWidth: CGFloat?
     var dateWidth: CGFloat?
+    /// 行首预留复选框位置时同步右移列头文字
+    var checkboxGutter: Bool = false
     var onSort: ((SortField) -> Void)?
     var onColumnResize: ((CGFloat?, CGFloat?) -> Void)?
     var onColumnResizeEnd: (() -> Void)?
@@ -403,7 +468,8 @@ final class FileListHeaderView: NSView {
         ]
         let (nameEnd, sizeEnd) = FileListColumns.boundaries(for: bounds.width, sizeWidth: sizeWidth, dateWidth: dateWidth)
 
-        ("Name" as NSString).draw(in: NSRect(x: 37, y: 8, width: max(20, nameEnd - 43), height: 18), withAttributes: base)
+        let nameX: CGFloat = checkboxGutter ? 59 : 37
+        ("Name" as NSString).draw(in: NSRect(x: nameX, y: 8, width: max(20, nameEnd - nameX - 6), height: 18), withAttributes: base)
         let sizeTitle = "Size" as NSString
         let sizeTitleWidth = sizeTitle.size(withAttributes: base).width
         sizeTitle.draw(in: NSRect(x: sizeEnd - 4 - sizeTitleWidth, y: 8, width: sizeTitleWidth + 2, height: 18), withAttributes: base)
@@ -429,6 +495,13 @@ final class FileListTableView: NSTableView {
     var onPaste: (() -> Void)?
     var onRename: (() -> Void)?
     var onDragEnd: (() -> Void)?
+    /// 普通点击行后回调（行号，-1 表示空白处），供复选框多选模型同步聚焦行
+    var onMouseDownRow: ((Int, NSEvent.ModifierFlags) -> Void)?
+    var onRightMouseDownRow: ((Int) -> Void)?
+    var onResignFirstResponder: (() -> Void)?
+    /// 方向键上下移动聚焦行；返回 true 表示已处理（复选框模式）
+    var onMoveFocus: ((Int) -> Bool)?
+    private(set) var isTrackingMouseDown = false
     var dragHoverHandler: ((Bool) -> Void)?
     var resolveDropRow: ((NSPoint) -> Int)?
     var validateDropHandler: ((NSDraggingInfo, Int) -> NSDragOperation)?
@@ -442,11 +515,14 @@ final class FileListTableView: NSTableView {
     private var customDragStarted = false
 
     override func mouseDown(with event: NSEvent) {
+        isTrackingMouseDown = true
         super.mouseDown(with: event)
+        isTrackingMouseDown = false
         dragStartWindow = event.locationInWindow
         dragOriginRow = row(at: convert(event.locationInWindow, from: nil))
         dragInitialSelection = selectedRowIndexes
         customDragStarted = false
+        onMouseDownRow?(dragOriginRow, event.modifierFlags)
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -490,18 +566,20 @@ final class FileListTableView: NSTableView {
     override func rightMouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         contextRow = row(at: p)
-        if contextRow >= 0 {
-            if !selectedRowIndexes.contains(contextRow) {
-                selectRowIndexes(IndexSet(integer: contextRow), byExtendingSelection: false)
-            }
-        } else {
-            // 空白处右键：取消既有选中，避免沿用上次选中的文件菜单
-            deselectAll(nil)
-        }
+        onRightMouseDownRow?(contextRow)
         super.rightMouseDown(with: event)
     }
 
+    override func resignFirstResponder() -> Bool {
+        let ok = super.resignFirstResponder()
+        if ok { onResignFirstResponder?() }
+        return ok
+    }
+
     override func keyDown(with event: NSEvent) {
+        if event.keyCode == 125 || event.keyCode == 126, event.modifierFlags.intersection([.command, .option, .control]).isEmpty {
+            if onMoveFocus?(event.keyCode == 125 ? 1 : -1) == true { return }
+        }
         if event.keyCode == 36, event.modifierFlags.contains(.option), onRevealInCanvas != nil {
             onRevealInCanvas?()
             return
@@ -630,6 +708,42 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         didSet { isHidden = compact }
     }
 
+    /// 文件列表复选框多选：选中条目时行首出现复选框，勾选后移开焦点仍保留
+    var checkboxSelectionEnabled: Bool = true {
+        didSet {
+            guard oldValue != checkboxSelectionEnabled else { return }
+            if checkboxSelectionEnabled {
+                // 从原生多选切入复选框模式：当前多选行转为复选，单选行作为聚焦行
+                let sel = tableView.selectedRowIndexes
+                checkedPaths.removeAll()
+                focusedPath = nil
+                if sel.count == 1, let r = sel.first, r < entries.count {
+                    focusedPath = entries[r].url.path
+                } else {
+                    for r in sel where r < entries.count { checkedPaths.insert(entries[r].url.path) }
+                }
+            } else {
+                // 退出复选框模式时保留当前已选中的行（表格选区已是“聚焦行 + 已复选行”的并集）
+                checkedPaths.removeAll()
+                focusedPath = nil
+            }
+            headerBar.checkboxGutter = checkboxSelectionEnabled
+            headerBar.needsDisplay = true
+            tableView.reloadData()
+            refreshCheckboxState()
+            tableView.needsDisplay = true
+        }
+    }
+    /// 已勾选的条目路径
+    private var checkedPaths: Set<String> = []
+    /// 当前聚焦（最后一次点击/键盘选中）的条目路径
+    private var focusedPath: String?
+    private var syncingSelection = false
+
+    private func isCheckboxActiveEntry(_ entry: FileEntry) -> Bool {
+        checkedPaths.contains(entry.url.path) || focusedPath == entry.url.path
+    }
+
     private var flashPath: String?
     private var flashTimer: Timer?
 
@@ -687,6 +801,7 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         headerBar.translatesAutoresizingMaskIntoConstraints = false
         headerBar.sizeWidth = sizeWidth
         headerBar.dateWidth = dateWidth
+        headerBar.checkboxGutter = checkboxSelectionEnabled
         headerBar.onSort = { [weak self] field in self?.delegate?.fileListView(self!, didRequestSort: field) }
         headerBar.onColumnResize = { [weak self] size, date in
             guard let self = self else { return }
@@ -775,8 +890,26 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         tableView.onPaste = { [weak self] in self?.pasteHere() }
         tableView.onRename = { [weak self] in
             guard let self else { return }
-            let row = self.tableView.selectedRow
-            if row >= 0 { self.startInlineRename(row: row) }
+            if let row = self.focusedRowIndex { self.startInlineRename(row: row) }
+        }
+        tableView.onMouseDownRow = { [weak self] row, modifiers in
+            self?.handleMouseDown(row: row, modifiers: modifiers)
+        }
+        tableView.onRightMouseDownRow = { [weak self] row in
+            self?.handleRightMouseDown(row: row)
+        }
+        tableView.onResignFirstResponder = { [weak self] in
+            self?.handleResignFirstResponder()
+        }
+        tableView.onMoveFocus = { [weak self] delta in
+            guard let self, self.checkboxSelectionEnabled, !self.entries.isEmpty else { return false }
+            let currentRow = self.focusedPath.flatMap { f in self.entries.firstIndex { $0.url.path == f } }
+            let base = currentRow ?? (delta > 0 ? -1 : self.entries.count)
+            let next = max(0, min(self.entries.count - 1, base + delta))
+            self.focusedPath = self.entries[next].url.path
+            self.syncSelection(notify: true)
+            self.tableView.scrollRowToVisible(next)
+            return true
         }
         tableView.onDragEnd = { [weak self] in
             self?.setDropTargetRow(-1)
@@ -820,12 +953,20 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     /// 外部删除、新建、重命名后刷新，尽量保留原有选中项
     private func reloadPreservingSelection() {
         let selectedPaths = Set(selectedURLs().map { $0.path })
+        let oldFocused = focusedPath
         reload()
-        guard !selectedPaths.isEmpty else { return }
-        let indexes = IndexSet(entries.enumerated().filter { selectedPaths.contains($0.element.url.path) }.map { $0.offset })
-        if !indexes.isEmpty {
-            tableView.selectRowIndexes(indexes, byExtendingSelection: false)
+        guard checkboxSelectionEnabled else {
+            guard !selectedPaths.isEmpty else { return }
+            let indexes = IndexSet(entries.enumerated().filter { selectedPaths.contains($0.element.url.path) }.map { $0.offset })
+            if !indexes.isEmpty {
+                tableView.selectRowIndexes(indexes, byExtendingSelection: false)
+            }
+            return
         }
+        let existing = Set(entries.map { $0.url.path })
+        checkedPaths.formIntersection(existing)
+        if let oldFocused, existing.contains(oldFocused) { focusedPath = oldFocused }
+        syncSelection(notify: true)
     }
 
     override func layout() {
@@ -896,7 +1037,15 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             list = list.filter { $0.name.localizedCaseInsensitiveContains(nameQuery) }
         }
         entries = list
-        tableView.reloadData()
+        if checkboxSelectionEnabled {
+            pruneSelectionState()
+            syncingSelection = true
+            tableView.reloadData()
+            syncingSelection = false
+            syncSelection(notify: true)
+        } else {
+            tableView.reloadData()
+        }
         delegate?.fileListViewDidChange(self)
     }
 
@@ -1011,16 +1160,131 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     }
 
     func selectedURLs() -> [URL] {
-        tableView.selectedRowIndexes.compactMap { row in
+        if checkboxSelectionEnabled, !checkedPaths.isEmpty || focusedPath != nil {
+            return entries.filter { isCheckboxActiveEntry($0) }.map { $0.url }
+        }
+        return tableView.selectedRowIndexes.compactMap { row in
             row < entries.count ? entries[row].url : nil
         }
     }
 
+    private var focusedRowIndex: Int? {
+        if checkboxSelectionEnabled, let f = focusedPath,
+           let idx = entries.firstIndex(where: { $0.url.path == f }) {
+            return idx
+        }
+        let row = tableView.selectedRow
+        return row >= 0 && row < entries.count ? row : nil
+    }
+
     func selectAndScroll(to url: URL) -> Bool {
         guard let idx = entries.firstIndex(where: { $0.url.path == url.path }) else { return false }
-        tableView.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+        if checkboxSelectionEnabled {
+            focusedPath = url.path
+            syncSelection(notify: true)
+        } else {
+            tableView.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+        }
         tableView.scrollRowToVisible(idx)
         return true
+    }
+
+    // MARK: - 复选框多选与聚焦行
+
+    private func pruneSelectionState() {
+        let paths = Set(entries.map { $0.url.path })
+        checkedPaths.formIntersection(paths)
+        if let f = focusedPath, !paths.contains(f) { focusedPath = nil }
+    }
+
+    /// 把“已复选行 + 当前聚焦行”的并集写回表格选区，并刷新复选框显示
+    private func syncSelection(notify: Bool) {
+        var indexes = IndexSet()
+        for (i, entry) in entries.enumerated() where isCheckboxActiveEntry(entry) {
+            indexes.insert(i)
+        }
+        syncingSelection = true
+        tableView.selectRowIndexes(indexes, byExtendingSelection: false)
+        syncingSelection = false
+        refreshCheckboxState()
+        if notify { delegate?.fileListView(self, didSelect: selectedURLs()) }
+    }
+
+    private func refreshCheckboxState() {
+        guard checkboxSelectionEnabled else { return }
+        for row in 0..<entries.count {
+            guard let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) as? FileListCellView else { continue }
+            let path = entries[row].url.path
+            let checked = checkedPaths.contains(path)
+            let focused = focusedPath == path
+            cell.checkboxView.themeColors = colors
+            cell.checkboxView.isChecked = checked
+            cell.checkboxView.isHidden = !(checked || focused)
+        }
+    }
+
+    private func toggleChecked(path: String) {
+        guard checkboxSelectionEnabled else { return }
+        if checkedPaths.contains(path) {
+            checkedPaths.remove(path)
+        } else {
+            checkedPaths.insert(path)
+        }
+        syncSelection(notify: true)
+    }
+
+    private func handleMouseDown(row: Int, modifiers: NSEvent.ModifierFlags) {
+        guard checkboxSelectionEnabled else {
+            delegate?.fileListView(self, didSelect: selectedURLs())
+            return
+        }
+        guard row >= 0, row < entries.count else {
+            // 点击空白处：聚焦离开，未复选的条目复选框消失，已复选条目保留
+            focusedPath = nil
+            syncSelection(notify: true)
+            return
+        }
+        let path = entries[row].url.path
+        if modifiers.contains(.command) || modifiers.contains(.shift) {
+            // 沿用系统多选手势：除点击行外的选中行转为复选
+            var newChecked = Set<String>()
+            for r in tableView.selectedRowIndexes where r < entries.count && r != row {
+                newChecked.insert(entries[r].url.path)
+            }
+            checkedPaths = newChecked
+            focusedPath = tableView.selectedRowIndexes.contains(row) ? path : nil
+        } else {
+            focusedPath = path
+        }
+        syncSelection(notify: true)
+    }
+
+    private func handleRightMouseDown(row: Int) {
+        if checkboxSelectionEnabled {
+            if row >= 0, row < entries.count {
+                focusedPath = entries[row].url.path
+            } else {
+                focusedPath = nil
+            }
+            syncSelection(notify: true)
+            return
+        }
+        if row >= 0, row < entries.count {
+            if !tableView.selectedRowIndexes.contains(row) {
+                tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            }
+        } else {
+            // 空白处右键：取消既有选中，避免沿用上次选中的文件菜单
+            tableView.deselectAll(nil)
+        }
+    }
+
+    private func handleResignFirstResponder() {
+        guard checkboxSelectionEnabled, focusedPath != nil else { return }
+        // 行内重命名会把焦点交给编辑框，此时保持当前行不变
+        if renameState != nil { return }
+        focusedPath = nil
+        syncSelection(notify: true)
     }
 
     // MARK: - 表格数据
@@ -1061,8 +1325,16 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         }()
         cell.sizeWidth = sizeWidth
         cell.dateWidth = dateWidth
-        cell.apply(entries[row], colors: colors, selected: tableView.selectedRowIndexes.contains(row),
-                   thumbnailMode: thumbnailMode, mark: fileMarks[entries[row].url.path])
+        let entry = entries[row]
+        let path = entry.url.path
+        let checked = checkboxSelectionEnabled && checkedPaths.contains(path)
+        let focused = checkboxSelectionEnabled && focusedPath == path
+        cell.onToggleCheckbox = { [weak self] in self?.toggleChecked(path: path) }
+        cell.apply(entry, colors: colors, selected: tableView.selectedRowIndexes.contains(row),
+                   thumbnailMode: thumbnailMode, mark: fileMarks[path],
+                   checkboxGutter: checkboxSelectionEnabled,
+                   showCheckbox: checkboxSelectionEnabled && (checked || focused),
+                   checked: checked)
         return cell
     }
 
@@ -1087,6 +1359,25 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
+        if syncingSelection { return }
+        if checkboxSelectionEnabled {
+            // 鼠标按下的选区变化由 handleMouseDown 统一收口，避免覆盖已复选行
+            if tableView.isTrackingMouseDown { return }
+            let sel = tableView.selectedRowIndexes
+            if sel.count > 1 {
+                // ⌘A 等全选或多选：全部记为复选
+                var paths = Set<String>()
+                for r in sel where r < entries.count { paths.insert(entries[r].url.path) }
+                checkedPaths = paths
+                focusedPath = nil
+            } else if let r = sel.first, r < entries.count {
+                focusedPath = entries[r].url.path
+            } else {
+                focusedPath = nil
+            }
+            syncSelection(notify: true)
+            return
+        }
         delegate?.fileListView(self, didSelect: selectedURLs())
     }
 
@@ -1543,7 +1834,12 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     @objc private func renameSelected() {
         guard let url = targetURLs().first else { return }
         guard let idx = entries.firstIndex(where: { $0.url.path == url.path }) else { return }
-        tableView.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+        if checkboxSelectionEnabled {
+            focusedPath = url.path
+            syncSelection(notify: true)
+        } else {
+            tableView.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+        }
         tableView.scrollRowToVisible(idx)
         startInlineRename(row: idx)
     }
@@ -1613,10 +1909,17 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         }
         if Store.shared.rename(state.url, to: newName) {
             let newPath = state.url.deletingLastPathComponent().appendingPathComponent(newName).path
+            if focusedPath == state.url.path { focusedPath = newPath }
+            if checkedPaths.remove(state.url.path) != nil { checkedPaths.insert(newPath) }
             reload()
             delegate?.fileListView(self, didRenamePaths: [(state.url.path, newPath)])
             if let idx = entries.firstIndex(where: { $0.url.path == newPath }) {
-                tableView.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+                if checkboxSelectionEnabled {
+                    focusedPath = newPath
+                    syncSelection(notify: true)
+                } else {
+                    tableView.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+                }
                 tableView.scrollRowToVisible(idx)
             }
         } else {
@@ -1746,22 +2049,31 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             ? urls[0].appendingPathExtension("zip")
             : directoryURL.appendingPathComponent("归档.zip".localized))
 
+        OperationProgressCenter.shared.begin()
         if urls.count == 1 {
+            OperationProgressCenter.shared.step(.compress, index: 1, total: 1, name: urls[0].lastPathComponent)
             let (ok, msg) = runTool("/usr/bin/ditto",
                                     ["-c", "-k", "--sequesterRsrc", "--keepParent", urls[0].path, zipURL.path])
-            if !ok { showError("压缩失败".localized, msg); return }
+            if !ok {
+                OperationProgressCenter.shared.cancel()
+                showError("压缩失败".localized, msg)
+                return
+            }
         } else {
             let tmp = fm.temporaryDirectory.appendingPathComponent("zhige-archive-" + UUID().uuidString, isDirectory: true)
             do {
                 try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
-                for url in urls {
+                for (index, url) in urls.enumerated() {
+                    OperationProgressCenter.shared.step(.compress, index: index + 1, total: urls.count, name: url.lastPathComponent)
                     let (ok, msg) = runTool("/usr/bin/ditto", [url.path, tmp.appendingPathComponent(url.lastPathComponent).path])
                     if !ok { throw NSError(domain: "Archive", code: 1, userInfo: [NSLocalizedDescriptionKey: msg]) }
                 }
+                OperationProgressCenter.shared.step(.compress, index: urls.count, total: urls.count, name: nil)
                 let (ok, msg) = runTool("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", ".", zipURL.path],
                                         workingDirectory: tmp)
                 if !ok { throw NSError(domain: "Archive", code: 1, userInfo: [NSLocalizedDescriptionKey: msg]) }
             } catch {
+                OperationProgressCenter.shared.cancel()
                 showError("压缩失败".localized, error.localizedDescription)
                 try? fm.removeItem(at: tmp)
                 return
@@ -1769,6 +2081,8 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             try? fm.removeItem(at: tmp)
         }
         OperationLog.shared.record(.compress, sources: urls, destination: zipURL)
+        FolderSizeCache.shared.invalidate(directoryURL.path)
+        OperationProgressCenter.shared.finish(message: L10n.fmt("已压缩为“%@”", String(zipURL.lastPathComponent)))
         reload()
         _ = selectAndScroll(to: zipURL)
     }
@@ -1777,7 +2091,11 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         let archives = targetURLs().filter { ArchiveBrowser.isArchive($0) }
         guard !archives.isEmpty else { return }
         let fm = FileManager.default
-        for archive in archives {
+        OperationProgressCenter.shared.begin()
+        var succeeded = 0
+        var failed = 0
+        for (index, archive) in archives.enumerated() {
+            OperationProgressCenter.shared.step(.extract, index: index + 1, total: archives.count, name: archive.lastPathComponent)
             let dest = uniqueURL(for: archive.deletingPathExtension())
             do {
                 try fm.createDirectory(at: dest, withIntermediateDirectories: true)
@@ -1787,18 +2105,26 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
                     : runTool("/usr/bin/tar", ["-xf", archive.path, "-C", dest.path])
                 if result.0 {
                     OperationLog.shared.record(.extract, sources: [archive], destination: dest)
+                    succeeded += 1
                 } else {
                     try? fm.removeItem(at: dest)
                     NSWorkspace.shared.open(archive)
                     OperationLog.shared.record(.extract, sources: [archive], destination: dest, succeeded: false)
+                    failed += 1
+                    OperationProgressCenter.shared.cancel()
                     showError("无法解压缩".localized, L10n.fmt("%@：%@\n已交给系统默认应用尝试打开。", String(archive.lastPathComponent), String(result.1)))
                 }
             } catch {
                 OperationLog.shared.record(.extract, sources: [archive], succeeded: false)
+                failed += 1
+                OperationProgressCenter.shared.cancel()
                 showError("解压缩失败".localized, error.localizedDescription)
                 break
             }
         }
+        FolderSizeCache.shared.invalidate(directoryURL.path)
+        OperationProgressCenter.shared.finish(.extract, succeeded: succeeded, failed: failed,
+                                              singleName: archives.count == 1 ? archives[0].lastPathComponent : nil)
         reload()
     }
 

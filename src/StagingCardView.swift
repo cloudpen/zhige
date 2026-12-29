@@ -89,6 +89,8 @@ final class StagingCardView: NSView,
     private var emptyExpanded: Bool = false {
         didSet { needsLayout = true; layoutSubtreeIfNeeded() }
     }
+    /// 折叠 / 展开动画进行中：以当前 bounds 为准重排内容，不把 frame 拉回目标尺寸
+    var isAnimatingFrame: Bool = false
     var colors: ThemeColors = Formatters.colorForTheme(.light, palette: .paper, style: .classic) {
         didSet { applyButtonStyles(); needsDisplay = true; tableView.reloadData() }
     }
@@ -205,9 +207,9 @@ final class StagingCardView: NSView,
 
     override func layout() {
         super.layout()
-        let w = desiredWidth
-        let h = desiredHeight
-        if abs(frame.width - w) > 0.5 || abs(frame.height - h) > 0.5 {
+        let w = isAnimatingFrame ? bounds.width : desiredWidth
+        let h = isAnimatingFrame ? bounds.height : desiredHeight
+        if !isAnimatingFrame && (abs(frame.width - w) > 0.5 || abs(frame.height - h) > 0.5) {
             frame.size = NSSize(width: w, height: h)
         }
         let showActions = !items.isEmpty

@@ -82,6 +82,8 @@ final class CollectionCardView: NSView,
     var noteColorHex: String = "" { didSet { syncNoteBar(); needsDisplay = true } }
     var cardWidth: CGFloat = defaultWidth
     var maximizedSize: NSSize?
+    /// 最大化 / 还原动画期间：按当前 bounds 重排内容，不强行把 frame 拉回目标尺寸
+    var suppressFrameAutosize = false
 
     private let closeButton = NSButton()
     private let minimizeButton = NSButton()
@@ -271,9 +273,9 @@ final class CollectionCardView: NSView,
 
     override func layout() {
         super.layout()
-        let w = cardWidth
-        let h = desiredHeight
-        if abs(frame.width - w) > 0.5 || abs(frame.height - h) > 0.5 {
+        let w = suppressFrameAutosize ? bounds.width : cardWidth
+        let h = suppressFrameAutosize ? bounds.height : desiredHeight
+        if !suppressFrameAutosize && (abs(frame.width - w) > 0.5 || abs(frame.height - h) > 0.5) {
             frame.size = NSSize(width: w, height: h)
         }
         let btnY = (Self.headerHeight - 22) / 2

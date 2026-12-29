@@ -26,6 +26,7 @@ protocol SidebarDelegate: AnyObject {
     func sidebarDidPullRemoteConnection(_ id: UUID)
     func sidebarDidSelectCollection(_ id: UUID)
     func sidebarDidCreateCollection()
+    func sidebarDidToggleCardNotes()
 }
 
 enum SidebarTrailingAction {
@@ -42,6 +43,7 @@ enum SidebarRow {
     case newWorkspace
     case newFolderView
     case folderView(CanvasNode, Bool)
+    case cardNotes(Int, Bool)
     case shared
     case favorite(String, String, UUID?, String, Bool) // title, path, openedNodeID, symbol, isCustom
     case locations(String, String, String)       // title, path, symbol
@@ -427,6 +429,8 @@ final class SidebarView: NSView {
             delegate?.sidebarDidOpenAllTags()
         case .collection(let id, _, _):
             delegate?.sidebarDidSelectCollection(id)
+        case .cardNotes:
+            delegate?.sidebarDidToggleCardNotes()
         case .section, .collectionSection, .shared:
             break
         }
@@ -539,14 +543,15 @@ final class SidebarView: NSView {
                 .font: AppFonts.font(13, weight: selected ? .medium : .regular),
                 .foregroundColor: colors.primary
             ]
-            let collectionCount: Int? = {
+            let badgeCount: Int? = {
                 if case .collection(_, _, let count) = row { return count }
+                if case .cardNotes(let count, _) = row, count > 0 { return count }
                 return nil
             }()
-            let maxW = r.width - (row.trailingAction == .none ? 36 : 58) - (collectionCount == nil ? 0 : 26)
+            let maxW = r.width - (row.trailingAction == .none ? 36 : 58) - (badgeCount == nil ? 0 : 26)
             (title as NSString).draw(in: NSRect(x: r.minX + 33, y: r.minY + 6, width: maxW, height: 18), withAttributes: textAttrs)
-            if let collectionCount {
-                let cnt = "\(collectionCount)" as NSString
+            if let badgeCount {
+                let cnt = "\(badgeCount)" as NSString
                 let cattrs: [NSAttributedString.Key: Any] = [
                     .font: AppFonts.font(11),
                     .foregroundColor: colors.secondary
@@ -643,6 +648,7 @@ final class SidebarView: NSView {
         case .workspace(let idx, _, _): return idx == activeWorkspaceIndex
         case .folderView(let node, _): return node.id == activeNodeID
         case .collection(let id, _, _): return id == activeCollectionID
+        case .cardNotes(_, let open): return open
         default: return false
         }
     }
@@ -655,6 +661,7 @@ final class SidebarView: NSView {
         case .newWorkspace: return ("新建工作区".localized, "plus", nil)
         case .newFolderView: return ("新建文件夹视图".localized, "plus", nil)
         case .folderView(let node, _): return (node.name, "folder", nil)
+        case .cardNotes: return ("卡片便签".localized, "note.text", nil)
         case .shared: return ("共享".localized, "person.2", nil)
         case .favorite(let title, _, _, let symbol, _): return (title, symbol, nil)
         case .locations(let title, _, let symbol): return (title, symbol, nil)

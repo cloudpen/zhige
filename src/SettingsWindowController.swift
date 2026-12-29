@@ -6,8 +6,10 @@ protocol SettingsHost: AnyObject {
     var settingsWorkspace: Workspace { get }
     var settingsAutoCheckUpdates: Bool { get }
     var settingsFinderContextMenu: Bool { get }
+    var settingsCheckboxSelection: Bool { get }
 
     func settingsSetFinderContextMenu(_ on: Bool)
+    func settingsSetCheckboxSelection(_ on: Bool)
     func settingsSetAutoCheckUpdates(_ on: Bool)
     func settingsApplyFontSize(_ size: Double)
     func settingsSetTheme(_ raw: String)
@@ -182,6 +184,13 @@ final class SettingsWindowController: NSWindowController {
         stack.addArrangedSubview(checkRow("自动调整卡片高度".localized, on: c.autoCardHeight) { on in
             host.settingsSetAutoCardHeight(on)
         })
+        stack.addArrangedSubview(checkRow("显示复选框以便多选".localized, on: host.settingsCheckboxSelection) { on in
+            host.settingsSetCheckboxSelection(on)
+        })
+        let checkboxHint = NSTextField(wrappingLabelWithString: "选中文件或文件夹时在行首显示复选框，复选后移开焦点仍保留选中状态。".localized)
+        checkboxHint.font = AppFonts.font(11)
+        checkboxHint.textColor = .secondaryLabelColor
+        stack.addArrangedSubview(checkboxHint)
         stack.addArrangedSubview(checkRow("记录文件操作".localized, on: c.logFileOperations) { on in
             host.settingsSetLogFileOperations(on)
         })

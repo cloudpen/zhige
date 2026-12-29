@@ -55,6 +55,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     private var collection: WorkspaceCollection
     private let canvas: CanvasView
     private let sidebar = SidebarView(colors: Formatters.colorForTheme(.dark))
+    private let statusBar = StatusBarView(colors: Formatters.colorForTheme(.dark))
     private let sideContainer = SidebarBackdropView()
     private let sideScroll = NSScrollView()
     private let toolbar = NSView()
@@ -84,6 +85,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     private var helpBtn = NSButton()
     private var sideWidthConstraint: NSLayoutConstraint?
     private var sidebarMenuItem: NSMenuItem?
+    private var statusBarMenuItem: NSMenuItem?
+    private var statusBarHeightConstraint: NSLayoutConstraint?
+    private var statusBarMouseMonitor: Any?
+    private var notesDrawer: CardNotesDrawer?
+    private var cardNotesMenuItem: NSMenuItem?
+    private var isCardNotesDrawerOpen = false
     private var hiddenFilesMenuItem: NSMenuItem?
     private var operationLogMenuItem: NSMenuItem?
     private var undoMenuItem: NSMenuItem?
@@ -124,6 +131,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         self.collection = loaded
         let canvas = CanvasView(workspace: loaded.workspaces[loaded.activeIndex])
         canvas.autoCardHeightEnabled = loaded.autoCardHeight
+        canvas.checkboxSelectionEnabled = loaded.checkboxSelection
         self.canvas = canvas
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1400, height: 860),
@@ -156,6 +164,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         }
         canvas.repairNodeRelations()
         setupUI()
+        setupStatusBarMonitor()
         DispatchQueue.main.async { [weak self] in self?.alignTrafficLights() }
         setupMenus()
         SettingsWindowController.shared.host = self
@@ -189,6 +198,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             self?.canvas.refitCardHeights()
             self?.canvas.ensureVisible()
             self?.refreshSidebar()
+            self?.updateStatusBar()
         }
     }
 
@@ -196,9 +206,35 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         persistDebounce?.invalidate()
         if let monitor = controlMonitor { NSEvent.removeMonitor(monitor) }
         if let monitor = keyMonitor { NSEvent.removeMonitor(monitor) }
+        if let monitor = statusBarMouseMonitor { NSEvent.removeMonitor(monitor) }
         if let observer = appearanceObserver { DistributedNotificationCenter.default.removeObserver(observer) }
         for observer in volumeObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         if let observer = remoteStatusObserver { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    /// 点击任意卡片时切换状态栏的“当前卡片”；点击后的选中项由下一轮事件循环再刷新
+    private func setupStatusBarMonitor() {
+        statusBarMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] event in
+            guard let self = self else { return event }
+            self.canvas.updateFocusedCard(for: event)
+            DispatchQueue.main.async { [weak self] in self?.updateStatusBar() }
+            return event
+        }
+    }
+
+    private func updateStatusBar() {
+        guard collection.statusBarVisible else { return }
+        let info = canvas.statusBarPath()
+        if statusBar.pathInfo != info { statusBar.pathInfo = info }
+    }
+
+    private func applyStatusBarVisibility() {
+        let on = collection.statusBarVisible
+        statusBar.isHidden = !on
+        statusBarHeightConstraint?.constant = on ? StatusBarView.height : 0
+        window?.contentView?.layoutSubtreeIfNeeded()
+        if on { updateStatusBar() }
+        canvas.needsDisplay = true
     }
 
     private func setupRemoteMonitor() {
@@ -271,6 +307,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         content.addSubview(canvas)
         content.addSubview(toolbar)
         content.addSubview(sideContainer)
+        content.addSubview(statusBar)
+        statusBar.colors = Formatters.colorForTheme(
+            canvas.workspace.theme, style: canvas.workspace.appearance)
+        statusBar.isHidden = !collection.statusBarVisible
 
         sideScroll.translatesAutoresizingMaskIntoConstraints = false
         sideScroll.drawsBackground = false
@@ -284,6 +324,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
 
         let sideWidth = sideContainer.widthAnchor.constraint(equalToConstant: collection.sidebarVisible ? 218 : 0)
         sideWidthConstraint = sideWidth
+        let sbHeight = statusBar.heightAnchor.constraint(
+            equalToConstant: collection.statusBarVisible ? StatusBarView.height : 0)
+        statusBarHeightConstraint = sbHeight
         NSLayoutConstraint.activate([
             sideContainer.topAnchor.constraint(equalTo: content.topAnchor),
             sideContainer.leadingAnchor.constraint(equalTo: content.leadingAnchor),
@@ -305,14 +348,125 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             canvas.topAnchor.constraint(equalTo: toolbar.bottomAnchor),
             canvas.leadingAnchor.constraint(equalTo: sideContainer.trailingAnchor),
             canvas.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            canvas.bottomAnchor.constraint(equalTo: content.bottomAnchor)
+            canvas.bottomAnchor.constraint(equalTo: statusBar.topAnchor),
+
+            // 状态栏只铺在画布下方，不占用左侧边栏底部
+            statusBar.leadingAnchor.constraint(equalTo: sideContainer.trailingAnchor),
+            statusBar.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            statusBar.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            sbHeight
         ])
         buildToolbar()
         buildSearchResults()
         buildShortcutOverlay()
         canvas.searchResultsOverlay = searchResults
         canvas.shortcutOverlayView = shortcutOverlay
+        setupNotesDrawer(in: content)
         applySidebarVisibility()
+    }
+
+    /// 右侧浮动便签抽屉：默认隐藏，不参与画布约束，不影响卡片排布
+    private func setupNotesDrawer(in content: NSView) {
+        let drawer = CardNotesDrawer()
+        drawer.translatesAutoresizingMaskIntoConstraints = false
+        drawer.isHidden = true
+        content.addSubview(drawer)
+        NSLayoutConstraint.activate([
+            drawer.topAnchor.constraint(equalTo: toolbar.bottomAnchor),
+            drawer.bottomAnchor.constraint(equalTo: statusBar.topAnchor),
+            drawer.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            drawer.widthAnchor.constraint(equalToConstant: 360)
+        ])
+        drawer.onClose = { [weak self] in self?.setCardNotesDrawer(visible: false) }
+        drawer.onLocate = { [weak self] key in
+            guard let self = self else { return }
+            self.window?.makeKeyAndOrderFront(nil)
+            self.canvas.locateCardNote(key: key)
+            self.refreshSidebar()
+        }
+        drawer.onUpdateNote = { [weak self] key, text, colorHex in
+            self?.canvas.updateCardNote(key: key, text: text, colorHex: colorHex)
+        }
+        drawer.onClearNote = { [weak self] key in
+            guard let self = self else { return }
+            self.canvas.updateCardNote(key: key, text: "", colorHex: "")
+            self.refreshSidebar()
+        }
+        drawer.onClearInvalid = { [weak self] in
+            guard let self = self else { return }
+            self.canvas.clearInvalidCardNotes()
+            self.refreshSidebar()
+        }
+        drawer.onEditingEnded = { [weak self] in
+            // 延后一拍重载，避免点击定位/清除按钮时同步重建行导致按钮动作丢失
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.refreshSidebar()
+                if self.isCardNotesDrawerOpen { self.reloadNotesDrawer(force: false) }
+            }
+        }
+        notesDrawer = drawer
+    }
+
+    @objc private func toggleCardNotesDrawer() {
+        setCardNotesDrawer(visible: !isCardNotesDrawerOpen)
+    }
+
+    private func setCardNotesDrawer(visible: Bool) {
+        guard let drawer = notesDrawer, visible != isCardNotesDrawerOpen else {
+            if visible { reloadNotesDrawer(force: true) }
+            return
+        }
+        isCardNotesDrawerOpen = visible
+        canvas.trailingOverlayInset = visible ? 360 : 0
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if visible {
+            drawer.isHidden = false
+            reloadNotesDrawer(force: true)
+            drawer.layer?.removeAnimation(forKey: "drawerSlideIn")
+            if reduceMotion {
+                drawer.alphaValue = 1
+            } else {
+                drawer.alphaValue = 0
+                let slide = CABasicAnimation(keyPath: "transform.translation.x")
+                slide.fromValue = 26
+                slide.toValue = 0
+                slide.duration = 0.2
+                slide.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                drawer.layer?.add(slide, forKey: "drawerSlideIn")
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.2
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    drawer.animator().alphaValue = 1
+                }
+            }
+        } else {
+            drawer.endEditing()
+            if reduceMotion {
+                drawer.alphaValue = 1
+                drawer.isHidden = true
+            } else {
+                NSAnimationContext.runAnimationGroup({ ctx in
+                    ctx.duration = 0.14
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                    drawer.animator().alphaValue = 0
+                }, completionHandler: { [weak self] in
+                    guard let self = self, !self.isCardNotesDrawerOpen else { return }
+                    self.notesDrawer?.isHidden = true
+                    self.notesDrawer?.alphaValue = 1
+                })
+            }
+        }
+        refreshSidebar()
+    }
+
+    private func reloadNotesDrawer(force: Bool) {
+        guard let drawer = notesDrawer, isCardNotesDrawerOpen else { return }
+        if !force && drawer.isEditingText { return }
+        let c = Formatters.colorForTheme(canvas.workspace.theme, style: canvas.workspace.appearance)
+        drawer.reload(entries: canvas.cardNoteEntries(),
+                      colors: c,
+                      invalidCount: canvas.invalidCardNoteCount())
     }
 
     /// 统一图标按钮：无边框，使用 SF Symbols 渲染
@@ -744,11 +898,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         sideContainer.fillColor = c.sidebar
         sideContainer.needsDisplay = true
         sidebar.colors = c
+        if statusBar.colors != c { statusBar.colors = c }
+        statusBar.refresh()
+        statusBarMenuItem?.state = collection.statusBarVisible ? .on : .off
         searchResults.layer?.backgroundColor = c.card.cgColor
         searchResults.layer?.borderColor = Palette.color(0).withAlphaComponent(0.55).cgColor
         searchHeader.layer?.backgroundColor = c.cardHeader.cgColor
         searchStatusLabel.textColor = c.secondary
         searchTableView.reloadData()
+        updateStatusBar()
     }
 
     // MARK: - 侧边栏数据
@@ -870,12 +1028,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
                 }
             }
             rows.append(.allTags)
+            rows.append(.cardNotes(canvas.workspace.cardNotes.count, isCardNotesDrawerOpen))
         }
 
         sidebar.refresh(rows: rows, activeWorkspaceIndex: collection.activeIndex,
                         activeNodeID: activeNodeID, activeCollectionID: activeCollectionID)
         syncSidebarScroller()
         DispatchQueue.main.async { [weak self] in self?.syncSidebarScroller() }
+        cardNotesMenuItem?.state = isCardNotesDrawerOpen ? .on : .off
+        reloadNotesDrawer(force: false)
     }
 
     /// 内容足以滚动时才显示侧栏滚动条，并清除不再需要滚动时的残留偏移
@@ -954,6 +1115,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
 
     func sidebarDidCreateCollection() {
         canvas.createQuickCollection()
+    }
+
+    func sidebarDidToggleCardNotes() {
+        setCardNotesDrawer(visible: !isCardNotesDrawerOpen)
     }
 
     func sidebarDidCloseNode(_ id: UUID) {
@@ -1341,6 +1506,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         hiddenFilesItem.state = collection.showsHiddenFiles ? .on : .off
         viewMenu.addItem(hiddenFilesItem)
         hiddenFilesMenuItem = hiddenFilesItem
+        let statusItem = menuItem("显示状态栏".localized, #selector(toggleStatusBar))
+        statusItem.state = collection.statusBarVisible ? .on : .off
+        viewMenu.addItem(statusItem)
+        statusBarMenuItem = statusItem
+        let cardNotesItem = menuItem("卡片便签…".localized, #selector(toggleCardNotesDrawer))
+        cardNotesItem.state = .off
+        viewMenu.addItem(cardNotesItem)
+        cardNotesMenuItem = cardNotesItem
         viewMenu.addItem(NSMenuItem.separator())
         viewMenu.addItem(menuItem("新建虚拟选集…".localized, #selector(createVirtualCollection)))
         let snapshotSub = NSMenu(title: "画布快照".localized)
@@ -1867,6 +2040,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
 
     @objc private func toggleShortcuts() { shortcutOverlay.isHidden.toggle() }
 
+    @objc private func toggleStatusBar() {
+        collection.statusBarVisible.toggle()
+        applyStatusBarVisibility()
+        statusBarMenuItem?.state = collection.statusBarVisible ? .on : .off
+        Store.shared.saveCollection(collection)
+    }
+
     private func applySidebarVisibility() {
         sideWidthConstraint?.constant = collection.sidebarVisible ? 218 : 0
         sideContainer.isHidden = !collection.sidebarVisible
@@ -2137,9 +2317,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     func canvasViewDidChange(_ canvas: CanvasView) {
         syncControls()
         refreshSidebar()
+        // 卡片内容或条目数量变化后刷新状态栏统计
+        updateStatusBar()
     }
 
-    func canvasViewDidSelect(_ urls: [URL]) {}
+    func canvasViewDidSelect(_ urls: [URL]) {
+        updateStatusBar()
+    }
+
+    func canvasViewStatusPathDidChange(_ canvas: CanvasView) {
+        updateStatusBar()
+    }
 }
 
 // MARK: - 设置窗口桥接
@@ -2149,6 +2337,7 @@ extension MainWindowController: SettingsHost {
     var settingsWorkspace: Workspace { canvas.workspace }
     var settingsAutoCheckUpdates: Bool { UpdateChecker.shared.autoCheckEnabled }
     var settingsFinderContextMenu: Bool { collection.finderContextMenu }
+    var settingsCheckboxSelection: Bool { collection.checkboxSelection }
 
     func settingsSetFinderContextMenu(_ on: Bool) {
         collection.finderContextMenu = on
@@ -2156,6 +2345,12 @@ extension MainWindowController: SettingsHost {
         DispatchQueue.global(qos: .utility).async {
             FinderSyncBridge.apply(enabled: on)
         }
+    }
+
+    func settingsSetCheckboxSelection(_ on: Bool) {
+        collection.checkboxSelection = on
+        canvas.checkboxSelectionEnabled = on
+        persist()
     }
 
     func settingsSetAutoCheckUpdates(_ on: Bool) {
