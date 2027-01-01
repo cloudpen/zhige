@@ -27,13 +27,24 @@ final class CommandPaletteWindowController: NSWindowController,
         win.minSize = NSSize(width: 440, height: 280)
         super.init(window: win)
         win.contentView = buildContent()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(syncAppearance),
+            name: .zhigeThemeDidChange, object: nil
+        )
+        DistributedNotificationCenter.default.addObserver(
+            self, selector: #selector(syncAppearance),
+            name: NSNotification.Name("AppleInterfaceThemeChangedNotification"), object: nil
+        )
     }
 
     static let shared = CommandPaletteWindowController()
 
     required init?(coder: NSCoder) { fatalError() }
 
+    @objc private func syncAppearance() { ZhigeThemeSync.apply(to: window) }
+
     func show(commands: [Command], anchor: NSWindow?) {
+        syncAppearance()
         allCommands = commands
         searchField.stringValue = ""
         reload()
@@ -53,9 +64,7 @@ final class CommandPaletteWindowController: NSWindowController,
     }
 
     private func buildContent() -> NSView {
-        let root = FlippedContainerView()
-        root.wantsLayer = true
-        root.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        let root = ThemeWindowBackgroundView()
 
         searchField.translatesAutoresizingMaskIntoConstraints = false
         searchField.placeholderString = "搜索命令…（↑↓ 选择，回车执行，Esc 关闭）".localized

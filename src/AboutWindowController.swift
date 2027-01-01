@@ -31,20 +31,31 @@ final class AboutWindowController: NSWindowController {
         super.init(window: win)
         win.contentView = buildContent()
         win.center()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(syncAppearance),
+            name: .zhigeThemeDidChange, object: nil
+        )
+        DistributedNotificationCenter.default.addObserver(
+            self, selector: #selector(syncAppearance),
+            name: NSNotification.Name("AppleInterfaceThemeChangedNotification"), object: nil
+        )
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
+    @objc private func syncAppearance() {
+        ZhigeThemeSync.apply(to: window)
+    }
+
     func show() {
+        syncAppearance()
         window?.center()
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
     private func buildContent() -> NSView {
-        let root = FlippedContainerView()
-        root.wantsLayer = true
-        root.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        let root = ThemeWindowBackgroundView()
 
         let scroll = NSScrollView()
         scroll.translatesAutoresizingMaskIntoConstraints = false
@@ -199,10 +210,8 @@ final class AboutWindowController: NSWindowController {
     }
 
     private func separator() -> NSView {
-        let line = NSView()
+        let line = ThemeSeparatorView()
         line.translatesAutoresizingMaskIntoConstraints = false
-        line.wantsLayer = true
-        line.layer?.backgroundColor = NSColor.separatorColor.cgColor
         line.heightAnchor.constraint(equalToConstant: 1).isActive = true
         return line
     }

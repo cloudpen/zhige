@@ -119,6 +119,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     private var controlMonitor: Any?
     private var keyMonitor: Any?
     private var appearanceObserver: NSObjectProtocol?
+    private var lastSyncedDarkAppearance: Bool?
     private var volumeObservers: [NSObjectProtocol] = []
     private var activeNodeID: UUID?
     private var activeCollectionID: UUID?
@@ -132,6 +133,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         let canvas = CanvasView(workspace: loaded.workspaces[loaded.activeIndex])
         canvas.autoCardHeightEnabled = loaded.autoCardHeight
         canvas.checkboxSelectionEnabled = loaded.checkboxSelection
+        canvas.minimizeIncludesSubcardsEnabled = loaded.minimizeIncludesSubcards
         self.canvas = canvas
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1400, height: 860),
@@ -162,9 +164,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
                 self?.persist()
             }
         }
+        canvas.onUndoRequested = { [weak self] in self?.undoFromToast() }
         canvas.repairNodeRelations()
         setupUI()
         setupStatusBarMonitor()
+        statusBar.onSelectPath = { [weak self] segmentPath, fullPath in
+            self?.canvas.focus(onPathSegment: segmentPath, along: fullPath)
+        }
         DispatchQueue.main.async { [weak self] in self?.alignTrafficLights() }
         setupMenus()
         SettingsWindowController.shared.host = self
@@ -472,7 +478,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     /// 统一图标按钮：无边框，使用 SF Symbols 渲染
     private func makeIconButton(_ symbol: String, action: Selector, toolTip: String,
                                 isToggle: Bool = false, width: CGFloat = 26) -> NSButton {
-        let btn = NSButton()
+        let btn = HoldButton()
         btn.title = ""
         btn.setButtonType(isToggle ? .toggle : .momentaryPushIn)
         btn.bezelStyle = .inline
@@ -544,6 +550,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
                                      toolTip: "画布快照：保存或恢复".localized)
         undoBtn = makeIconButton("arrow.uturn.backward", action: #selector(undoFileOperation),
                                  toolTip: "撤销（⌘Z）".localized)
+        if let hold = undoBtn as? HoldButton {
+            hold.onLongPress = { [weak self] in self?.showUndoHistory() }
+        }
         redoBtn = makeIconButton("arrow.uturn.forward", action: #selector(redoFileOperation),
                                  toolTip: "重做（⇧⌘Z）".localized)
 
@@ -893,6 +902,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         hiddenFilesMenuItem?.state = collection.showsHiddenFiles ? .on : .off
         autoCardHeightMenuItem?.state = collection.autoCardHeight ? .on : .off
         window?.appearance = theme == .system ? nil : NSAppearance(named: isDark ? .darkAqua : .aqua)
+        ZhigeThemeSync.windowAppearance = window?.appearance
+        if lastSyncedDarkAppearance != isDark {
+            lastSyncedDarkAppearance = isDark
+            NotificationCenter.default.post(name: .zhigeThemeDidChange, object: nil)
+        }
         toolbar.layer?.backgroundColor = c.cardHeader.cgColor
         toolbarDivider.layer?.backgroundColor = c.separator.cgColor
         sideContainer.fillColor = c.sidebar
@@ -1054,6 +1068,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
 
     func sidebarDidSelectWorkspace(_ index: Int) {
         guard index != collection.activeIndex, index < collection.workspaces.count else { return }
+        UndoStack.shared.removeEntries(boundTo: canvas.workspace.id)
         collection.workspaces[collection.activeIndex] = canvas.workspace
         collection.activeIndex = index
         activeNodeID = nil
@@ -1065,6 +1080,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     }
 
     func sidebarDidCreateWorkspace() {
+        UndoStack.shared.removeEntries(boundTo: canvas.workspace.id)
         collection.workspaces[collection.activeIndex] = canvas.workspace
         var ws = Workspace()
         ws.name = "Workspace \(collection.workspaces.count + 1)"
@@ -1081,6 +1097,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
 
     func sidebarDidCloseWorkspace(_ index: Int) {
         guard collection.workspaces.count > 1, index < collection.workspaces.count else { return }
+        UndoStack.shared.removeEntries(boundTo: collection.workspaces[index].id)
         collection.workspaces.remove(at: index)
         if index < collection.activeIndex { collection.activeIndex -= 1 }
         else if index == collection.activeIndex { collection.activeIndex = max(0, index - 1) }
@@ -1583,12 +1600,69 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
 
     private func syncUndoMenu() {
         let stack = UndoStack.shared
+        canvas.dismissActionToast()
         undoMenuItem?.title = stack.undoLabel.map { L10n.fmt("撤销：%@", String($0)) } ?? "撤销".localized
         undoMenuItem?.isEnabled = stack.canUndo
         undoBtn.isEnabled = stack.canUndo
+        undoBtn.toolTip = stack.undoLabel.map { L10n.fmt("撤销：%@（⌘Z）", String($0)) } ?? "撤销（⌘Z）".localized
         redoMenuItem?.title = stack.redoLabel.map { L10n.fmt("重做：%@", String($0)) } ?? "重做".localized
         redoMenuItem?.isEnabled = stack.canRedo
         redoBtn.isEnabled = stack.canRedo
+        redoBtn.toolTip = stack.redoLabel.map { L10n.fmt("重做：%@（⇧⌘Z）", String($0)) } ?? "重做（⇧⌘Z）".localized
+    }
+
+    /// 长按或右键撤销按钮：列出最近可撤销的操作，点击某项可一次退到该步之前
+    private func showUndoHistory() {
+        let history = UndoStack.shared.undoHistory
+        let menu = NSMenu()
+        let header = NSMenuItem(title: "最近操作".localized, action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+        if history.isEmpty {
+            let empty = NSMenuItem(title: "暂无可撤销的操作".localized, action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.addItem(empty)
+        } else {
+            for item in history.prefix(10) {
+                let entry = NSMenuItem(title: item.label, action: #selector(undoToHistoryItem(_:)), keyEquivalent: "")
+                entry.target = self
+                entry.representedObject = item.index
+                menu.addItem(entry)
+            }
+            menu.addItem(NSMenuItem.separator())
+            let hint = NSMenuItem(title: "点击某项，撤销该操作及其后的全部操作".localized,
+                                  action: nil, keyEquivalent: "")
+            hint.isEnabled = false
+            menu.addItem(hint)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: undoBtn.bounds.height - 4), in: undoBtn)
+    }
+
+    @objc private func undoToHistoryItem(_ sender: NSMenuItem) {
+        guard let index = sender.representedObject as? Int else { return }
+        if isTextEditingActive {
+            NSApp.sendAction(NSSelectorFromString("undo:"), to: nil, from: nil)
+            return
+        }
+        let entries = UndoStack.shared.undo(downTo: index)
+        guard !entries.isEmpty else { return }
+        var errors: [String] = []
+        var relocations: [(from: String, to: String)] = []
+        for entry in entries {
+            let result = entry.undo()
+            errors.append(contentsOf: result.errors)
+            relocations.append(contentsOf: result.relocations)
+        }
+        canvas.applyPathRelocations(relocations)
+        showUndoErrors(errors)
+    }
+
+    /// 关闭提示条上的「撤销」：直接回退撤销栈顶一步，不受输入框焦点影响
+    private func undoFromToast() {
+        guard let entry = UndoStack.shared.popUndo() else { return }
+        let result = entry.undo()
+        canvas.applyPathRelocations(result.relocations)
+        showUndoErrors(result.errors)
     }
 
     private var isTextEditingActive: Bool {
@@ -1673,6 +1747,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         ws.zoom = snap.zoom
         ws.layoutMode = snap.layoutMode
         ws.updatedAt = Date()
+        UndoStack.shared.removeEntries(boundTo: canvas.workspace.id)
         canvas.replaceWorkspace(ws)
         persist()
     }
@@ -1950,7 +2025,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     }
 
     @objc private func clearCanvas() {
-        for node in canvas.workspace.nodes { canvas.removeNode(node.id) }
+        canvas.closeAllCards()
         activeNodeID = nil
         refreshSidebar()
     }
@@ -2401,6 +2476,12 @@ extension MainWindowController: SettingsHost {
 
     func settingsSetTintSubfolders(_ on: Bool) {
         canvas.workspace.tintSubfolders = on
+        persist()
+    }
+
+    func settingsSetMinimizeIncludesSubcards(_ on: Bool) {
+        collection.minimizeIncludesSubcards = on
+        canvas.minimizeIncludesSubcardsEnabled = on
         persist()
     }
 

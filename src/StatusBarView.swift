@@ -11,10 +11,13 @@ struct StatusBarPath: Equatable {
     let fullPath: String
     /// 右侧统计信息：选中文件的大小、类型、修改时间，或文件夹项目数与占用空间
     let stats: String?
+    /// 与 components 一一对应的磁盘路径；虚拟路径（搜索结果、虚拟选集）为空
+    let componentPaths: [String]
 
     init(path: String, trailing: String? = nil, stats: String? = nil) {
         let displayPath = (path as NSString).standardizingPath
         self.components = StatusBarPath.breadcrumb(for: displayPath)
+        self.componentPaths = StatusBarPath.componentPaths(for: displayPath, components: components)
         self.trailing = trailing
         self.fullPath = displayPath
         self.stats = stats
@@ -23,6 +26,7 @@ struct StatusBarPath: Equatable {
     /// 虚拟对象（搜索结果卡片、未选中条目的选集卡片）没有单一磁盘路径，以名称作两级面包屑
     init(virtualTitle: String, detail: String, trailing: String? = nil, stats: String? = nil) {
         self.components = detail.isEmpty ? [virtualTitle] : [virtualTitle, detail]
+        self.componentPaths = Array(repeating: "", count: components.count)
         self.trailing = trailing
         self.fullPath = detail.isEmpty ? virtualTitle : "\(virtualTitle)：\(detail)"
         self.stats = stats
@@ -42,6 +46,29 @@ struct StatusBarPath: Equatable {
         }
         if parts.isEmpty { return [rootVolumeName] }
         return [rootVolumeName] + parts
+    }
+
+    /// 把面包屑各分段还原为磁盘路径：根卷对应「/」，外接卷以 /Volumes/<卷名> 开头
+    static func componentPaths(for path: String, components: [String]) -> [String] {
+        guard !components.isEmpty else { return [] }
+        if path == "/" { return ["/"] }
+        var result: [String] = []
+        if path.hasPrefix("/Volumes/") {
+            var current = "/Volumes/" + components[0]
+            result.append(current)
+            for component in components.dropFirst() {
+                current = (current as NSString).appendingPathComponent(component)
+                result.append(current)
+            }
+        } else {
+            result.append("/")
+            var current = ""
+            for component in components.dropFirst() {
+                current = current.isEmpty ? "/" + component : (current as NSString).appendingPathComponent(component)
+                result.append(current)
+            }
+        }
+        return result.count == components.count ? result : Array(repeating: "", count: components.count)
     }
 }
 
@@ -146,6 +173,10 @@ final class StatusBarView: NSView {
     var pathInfo: StatusBarPath? {
         didSet { if pathInfo != oldValue { rebuild() } }
     }
+    /// 点击路径中某个文件夹分段时触发：参数为该分段的磁盘目录路径与当前展示的完整路径
+    var onSelectPath: ((String, String) -> Void)?
+    /// 最近一次绘制得到的路径分段点击区域（与文字位置一致）
+    private var segmentHitRects: [(rect: NSRect, path: String)] = []
     private var progressState: OperationProgressState?
     private var leftAttributed: NSAttributedString?
     private var rightAttributed: NSAttributedString?
@@ -288,13 +319,81 @@ final class StatusBarView: NSView {
             }
         }
 
-        guard let left = leftAttributed else { return }
+        guard let left = leftAttributed, let info = pathInfo else {
+            segmentHitRects = []
+            return
+        }
         let leftWidth = available - rightBlock - (rightBlock > 0 ? gap : 0)
-        guard leftWidth > 8 else { return }
+        guard leftWidth > 8 else {
+            segmentHitRects = []
+            return
+        }
         let lineHeight = ceil(left.size().height)
         let rect = NSRect(x: padding, y: max(0, (bounds.height - lineHeight) / 2),
                           width: leftWidth, height: lineHeight)
+        let hits = computeSegmentHitRects(for: info, in: rect)
+        let hitsChanged = hits.count != segmentHitRects.count
+            || zip(hits, segmentHitRects).contains { !$0.rect.equalTo($1.rect) || $0.path != $1.path }
+        if hitsChanged {
+            segmentHitRects = hits
+            window?.invalidateCursorRects(for: self)
+        }
         left.draw(with: rect, options: [.usesLineFragmentOrigin, .usesFontLeading])
+    }
+
+    /// 计算面包屑各分段（与 buildLeft 绘制顺序、字号、分隔符一致）的可点击区域
+    private func computeSegmentHitRects(for info: StatusBarPath, in rect: NSRect) -> [(rect: NSRect, path: String)] {
+        let font = AppFonts.font(11.5)
+        let lastFont = AppFonts.font(11.5, weight: .medium)
+        let separatorWidth = ceil(("  >  " as NSString).size(withAttributes: [.font: font]).width)
+        let widths: [CGFloat] = info.components.enumerated().map { idx, text in
+            let f = idx == info.components.count - 1 ? lastFont : font
+            return ceil((text as NSString).size(withAttributes: [.font: f]).width)
+        }
+        let trailingWidth: CGFloat = {
+            guard let trailing = info.trailing, !trailing.isEmpty else { return 0 }
+            return ceil(("  \(trailing)" as NSString).size(withAttributes: [.font: font]).width)
+        }()
+        let total = widths.reduce(0, +) + separatorWidth * CGFloat(max(0, widths.count - 1)) + trailingWidth
+        // 内容超宽时按尾部截断（与 .byTruncatingHead 一致）：末尾仍贴齐右侧边界
+        var x = total > rect.width ? rect.maxX - total : rect.minX
+        var hits: [(rect: NSRect, path: String)] = []
+        for (idx, width) in widths.enumerated() {
+            if idx > 0 { x += separatorWidth }
+            defer { x += width }
+            guard idx < info.componentPaths.count else { continue }
+            let path = info.componentPaths[idx]
+            guard !path.isEmpty else { continue }
+            let candidate = NSRect(x: x, y: rect.minY, width: width, height: rect.height)
+            let clipped = candidate.intersection(rect)
+            guard !clipped.isNull, clipped.width >= 4, clipped.height > 0 else { continue }
+            hits.append((NSRect(x: clipped.minX, y: clipped.minY - 3, width: clipped.width, height: clipped.height + 6), path))
+        }
+        return hits
+    }
+
+    private func directoryExists(at path: String) -> Bool {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        for hit in segmentHitRects where directoryExists(at: hit.path) {
+            addCursorRect(hit.rect, cursor: .pointingHand)
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        guard let hit = segmentHitRects.first(where: { $0.rect.contains(point) }),
+              directoryExists(at: hit.path) else {
+            super.mouseDown(with: event)
+            return
+        }
+        onSelectPath?(hit.path, pathInfo?.fullPath ?? "")
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {

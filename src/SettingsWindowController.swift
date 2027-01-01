@@ -20,6 +20,7 @@ protocol SettingsHost: AnyObject {
     func settingsChooseCanvasBackgroundColor()
     func settingsSetTintSubfolders(_ on: Bool)
     func settingsSetAutoCardHeight(_ on: Bool)
+    func settingsSetMinimizeIncludesSubcards(_ on: Bool)
     func settingsSetSidebarVisible(_ on: Bool)
     func settingsSetLayoutMode(_ raw: String)
     func settingsSetLogFileOperations(_ on: Bool)
@@ -78,14 +79,28 @@ final class SettingsWindowController: NSWindowController {
             ])
         }
         win.center()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(syncAppearance),
+            name: .zhigeThemeDidChange, object: nil
+        )
+        DistributedNotificationCenter.default.addObserver(
+            self, selector: #selector(syncAppearance),
+            name: NSNotification.Name("AppleInterfaceThemeChangedNotification"), object: nil
+        )
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    @objc private func syncAppearance() {
+        ZhigeThemeSync.apply(to: window)
+        refreshIfVisible()
+    }
 
     func show(tab: Tab = .general) {
         if host == nil {
             host = NSApplication.shared.windows.compactMap { $0.windowController as? SettingsHost }.first
         }
+        ZhigeThemeSync.apply(to: window)
         rebuildInterface()
         tabView.selectTabViewItem(at: tab.rawValue)
         window?.center()
@@ -351,6 +366,16 @@ final class SettingsWindowController: NSWindowController {
             guard let m = LayoutMode.allCases[safe: idx] else { return }
             host.settingsSetLayoutMode(m.rawValue)
         })
+
+        stack.addArrangedSubview(sectionTitle("卡片最小化".localized))
+        stack.addArrangedSubview(checkRow("最小化及还原应用到子卡片".localized,
+                                          on: host.settingsCollection.minimizeIncludesSubcards) { on in
+            host.settingsSetMinimizeIncludesSubcards(on)
+        })
+        let minimizeHint = NSTextField(wrappingLabelWithString: "开启后，点击卡片的最小化按钮时，该卡片及其分枝上的所有子卡片一并收为图标；点击最小化图标时一并还原为正常卡片。关闭时仅作用于当前卡片。".localized)
+        minimizeHint.font = AppFonts.font(11)
+        minimizeHint.textColor = .secondaryLabelColor
+        stack.addArrangedSubview(minimizeHint)
 
         stack.addArrangedSubview(sectionTitle("画布快照"))
         stack.addArrangedSubview(actionButton("保存当前快照…".localized) {

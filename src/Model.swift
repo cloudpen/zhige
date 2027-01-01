@@ -623,12 +623,14 @@ struct WorkspaceCollection: Codable {
     var statusBarVisible: Bool = true
     /// 文件列表：选中条目时在行首显示复选框，便于多选（设置 → 通用）
     var checkboxSelection: Bool = true
+    /// 最小化与还原是否同时应用到分枝上的所有子卡片（设置 → 画布与快照）
+    var minimizeIncludesSubcards: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case workspaces, activeIndex, fontSize, sidebarVisible, sidebarItems, logFileOperations
         case autoCardHeight, snapshots, remoteConnections
         case newFileTemplates, newFileNameRule, newFolderNameRule, newFileMenuShowsIcons, newFileMenuExpanded
-        case showsHiddenFiles, finderContextMenu, statusBarVisible, checkboxSelection
+        case showsHiddenFiles, finderContextMenu, statusBarVisible, checkboxSelection, minimizeIncludesSubcards
     }
 
     init() {}
@@ -662,6 +664,7 @@ struct WorkspaceCollection: Codable {
         finderContextMenu = try c.decodeIfPresent(Bool.self, forKey: .finderContextMenu) ?? true
         statusBarVisible = try c.decodeIfPresent(Bool.self, forKey: .statusBarVisible) ?? true
         checkboxSelection = try c.decodeIfPresent(Bool.self, forKey: .checkboxSelection) ?? true
+        minimizeIncludesSubcards = try c.decodeIfPresent(Bool.self, forKey: .minimizeIncludesSubcards) ?? false
     }
 }
 

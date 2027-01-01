@@ -202,9 +202,27 @@ final class MinimizedCardIconView: NSView {
     }
 }
 
+/// 一次卡片关闭前捕获的现场：节点、位置、父子关系、选中聚焦与视口，供统一撤销栈恢复
+private struct ClosedCardsSnapshot {
+    let workspaceID: UUID
+    let items: [(index: Int, node: CanvasNode)]
+    let selectedNodeIDs: Set<UUID>
+    let focusedNodeID: UUID?
+    let focusedCollectionID: UUID?
+    let panX: Double
+    let panY: Double
+    let zoom: Double
+    let label: String
+    let singleTitle: String?
+
+    var count: Int { items.count }
+}
+
 final class CanvasView: NSView, NodeViewDelegate {
     weak var delegate: CanvasViewDelegate?
     var onDirty: (() -> Void)?
+    /// 点击关闭提示条上的「撤销」时回调主窗口，走统一的撤销入口
+    var onUndoRequested: (() -> Void)?
     var workspace: Workspace {
         didSet { onDirty?() }
     }
@@ -232,6 +250,8 @@ final class CanvasView: NSView, NodeViewDelegate {
             for view in nodeViews.values { view.fileList.checkboxSelectionEnabled = checkboxSelectionEnabled }
         }
     }
+    /// 最小化与还原是否同时应用到分枝上所有子卡片（设置 → 画布与快照）
+    var minimizeIncludesSubcardsEnabled: Bool = false
     private var lastFitScreenHeight: CGFloat = 0
     /// 右侧浮层（便签抽屉）覆盖的宽度：定位与带入视口时将其视为不可用区域，避免卡片落在抽屉下方
     var trailingOverlayInset: CGFloat = 0
@@ -1095,15 +1115,40 @@ final class CanvasView: NSView, NodeViewDelegate {
         }
     }
 
+    /// 最小化 / 还原的作用范围：开启「应用到子卡片」时包含该卡片分枝上的所有后代
+    private func minimizeTargetIDs(for nodeID: UUID) -> [UUID] {
+        guard minimizeIncludesSubcardsEnabled else { return [nodeID] }
+        var result: [UUID] = [nodeID]
+        var seen: Set<UUID> = [nodeID]
+        var queue: [UUID] = [nodeID]
+        while !queue.isEmpty {
+            let current = queue.removeFirst()
+            for node in workspace.nodes where node.parentID == current && !seen.contains(node.id) {
+                seen.insert(node.id)
+                result.append(node.id)
+                queue.append(node.id)
+            }
+        }
+        return result
+    }
+
     private func minimize(nodeID: UUID) {
-        guard let idx = workspace.nodes.firstIndex(where: { $0.id == nodeID }) else { return }
+        guard workspace.nodes.contains(where: { $0.id == nodeID }) else { return }
         if maximizedNodeID != nil { restoreMaximized(animated: false) }
-        let from = nodeViews[nodeID]?.frame
-        let wasHidden = nodeViews[nodeID]?.isHidden ?? true
+        let targets = minimizeTargetIDs(for: nodeID)
+        let targetSet = Set(targets)
+        var froms: [UUID: NSRect] = [:]
+        for id in targets {
+            if let view = nodeViews[id], !view.isHidden { froms[id] = view.frame }
+        }
         cancelAnimations()
-        workspace.nodes[idx].minimized = true
+        for i in workspace.nodes.indices where targetSet.contains(workspace.nodes[i].id) {
+            workspace.nodes[i].minimized = true
+        }
         relayout()
-        if !wasHidden, let from { animateMinimize(nodeID: nodeID, from: from) }
+        for id in targets {
+            if let from = froms[id] { animateMinimize(nodeID: id, from: from) }
+        }
         needsDisplay = true
         delegate?.canvasViewDidChange(self)
         onDirty?()
@@ -1112,15 +1157,24 @@ final class CanvasView: NSView, NodeViewDelegate {
     private func restoreMinimized(nodeID: UUID) {
         guard let idx = workspace.nodes.firstIndex(where: { $0.id == nodeID }),
               workspace.nodes[idx].minimized else { return }
-        let iconFrame = minimizedIcons[nodeID]?.frame
+        let targets = minimizeTargetIDs(for: nodeID)
+        let targetSet = Set(targets)
+        let iconFrames = Dictionary(uniqueKeysWithValues: targets.compactMap { id -> (UUID, NSRect)? in
+            guard let frame = minimizedIcons[id]?.frame else { return nil }
+            return (id, frame)
+        })
         cancelAnimations()
-        workspace.nodes[idx].minimized = false
-        minimizedIcons[nodeID]?.removeFromSuperview()
-        minimizedIcons.removeValue(forKey: nodeID)
+        for i in workspace.nodes.indices where targetSet.contains(workspace.nodes[i].id) {
+            workspace.nodes[i].minimized = false
+        }
+        for id in targets {
+            minimizedIcons[id]?.removeFromSuperview()
+            minimizedIcons.removeValue(forKey: id)
+        }
         relayout()
         if let view = nodeViews[nodeID] {
             // 从图标所在位置舒展开来，形成图标到卡片的连续感
-            if let iconFrame {
+            if let iconFrame = iconFrames[nodeID] {
                 view.frame = logicalFrame(fromScreen: iconFrame)
             } else {
                 let target = view.frame
@@ -1989,21 +2043,38 @@ final class CanvasView: NSView, NodeViewDelegate {
     }
 
     func removeNode(_ id: UUID) {
-        guard workspace.nodes.contains(where: { $0.id == id }) else { return }
-        if maximizedNodeID != nil { restoreMaximized(animated: false) }
-        cancelAnimations()
-        // 递归收集所有后代节点，关闭父级时一并关闭已展开的子目录
-        var closing: Set<UUID> = [id]
-        var expanded = true
-        while expanded {
-            expanded = false
-            for node in workspace.nodes {
-                if let parent = node.parentID, closing.contains(parent), !closing.contains(node.id) {
-                    closing.insert(node.id)
-                    expanded = true
+        closeCards(rootIDs: [id], includeDescendants: true, registerUndo: true)
+    }
+
+    /// 清空画布：整批卡片合并为一条可撤销记录
+    func closeAllCards() {
+        guard !workspace.nodes.isEmpty else { return }
+        closeCards(rootIDs: Set(workspace.nodes.map(\.id)), includeDescendants: false,
+                   registerUndo: true, labelOverride: "清空画布".localized)
+    }
+
+    /// 关闭卡片（含可选后代），按需压入统一撤销栈；重做时复用同一入口但不重复记账
+    private func closeCards(rootIDs: Set<UUID>, includeDescendants: Bool, registerUndo: Bool,
+                            labelOverride: String? = nil, presentToast: Bool = true) {
+        let existingIDs = Set(workspace.nodes.map(\.id))
+        var closing = rootIDs.intersection(existingIDs)
+        guard !closing.isEmpty else { return }
+        if includeDescendants {
+            // 递归收集所有后代节点，关闭父级时一并关闭已展开的子目录
+            var expanded = true
+            while expanded {
+                expanded = false
+                for node in workspace.nodes {
+                    if let parent = node.parentID, closing.contains(parent), !closing.contains(node.id) {
+                        closing.insert(node.id)
+                        expanded = true
+                    }
                 }
             }
         }
+        if maximizedNodeID != nil { restoreMaximized(animated: false) }
+        cancelAnimations()
+        let snapshot = makeClosedSnapshot(closing: closing, labelOverride: labelOverride)
         let now = Date().timeIntervalSinceReferenceDate
         for nid in closing {
             minimizedIcons[nid]?.removeFromSuperview()
@@ -2045,7 +2116,142 @@ final class CanvasView: NSView, NodeViewDelegate {
         }
         suppressDoubleClicks()
         delegate?.canvasViewDidChange(self)
+        delegate?.canvasViewStatusPathDidChange(self)
         onDirty?()
+        if registerUndo {
+            UndoStack.shared.push(UndoEntry(
+                label: snapshot.label,
+                workspaceID: snapshot.workspaceID,
+                undo: { [weak self] in self?.restoreClosedCards(snapshot) ?? UndoResult() },
+                redo: { [weak self] in self?.redoClosedCards(snapshot) ?? UndoResult() }
+            ))
+        }
+        if presentToast {
+            let text = snapshot.singleTitle.map { L10n.fmt("已关闭“%@”", $0) }
+                ?? L10n.fmt("已关闭 %@ 张卡片", String(snapshot.count))
+            showToast(text, actionTitle: "撤销".localized, duration: 5.0) { [weak self] in
+                self?.dismissActionToast()
+                self?.onUndoRequested?()
+            }
+        }
+    }
+
+    private func makeClosedSnapshot(closing: Set<UUID>, labelOverride: String?) -> ClosedCardsSnapshot {
+        var items: [(index: Int, node: CanvasNode)] = []
+        for (idx, node) in workspace.nodes.enumerated() where closing.contains(node.id) {
+            items.append((idx, node))
+        }
+        let singleTitle = items.count == 1 ? cardTitle(for: items[0].node) : nil
+        let label: String
+        if let labelOverride {
+            label = labelOverride
+        } else if let singleTitle {
+            label = L10n.fmt("关闭“%@”", singleTitle)
+        } else {
+            label = L10n.fmt("关闭 %@ 张卡片", String(items.count))
+        }
+        return ClosedCardsSnapshot(workspaceID: workspace.id, items: items,
+                                   selectedNodeIDs: selectedNodeIDs,
+                                   focusedNodeID: focusedNodeID,
+                                   focusedCollectionID: focusedCollectionID,
+                                   panX: workspace.panX, panY: workspace.panY, zoom: workspace.zoom,
+                                   label: label, singleTitle: singleTitle)
+    }
+
+    private func cardTitle(for node: CanvasNode) -> String {
+        if node.isSearchCard {
+            let query = node.searchQuery ?? ""
+            return query.isEmpty ? "搜索".localized : query
+        }
+        let name = (node.path as NSString).lastPathComponent
+        return name.isEmpty ? node.path : name
+    }
+
+    /// 从关闭快照恢复卡片：按原顺序归位，保留位置、父子关系、收放状态、选中聚焦与视口
+    private func restoreClosedCards(_ snapshot: ClosedCardsSnapshot) -> UndoResult {
+        guard workspace.id == snapshot.workspaceID else {
+            return UndoResult(errors: ["该操作属于其他工作区，无法在当前画布恢复。".localized])
+        }
+        if maximizedNodeID != nil { restoreMaximized(animated: false) }
+        cancelAnimations()
+
+        var result = UndoResult()
+        let existingIDs = Set(workspace.nodes.map(\.id))
+        var restoredItems: [(index: Int, node: CanvasNode)] = []
+        for item in snapshot.items.sorted(by: { $0.index < $1.index }) where !existingIDs.contains(item.node.id) {
+            let node = item.node
+            // 搜索卡与压缩包内卡片不依赖磁盘路径；普通目录卡在磁盘上已不存在时跳过并提示
+            let pathAvailable = node.isSearchCard || node.archivePath != nil
+                || FileManager.default.fileExists(atPath: node.path)
+            if !pathAvailable {
+                result.errors.append(L10n.fmt("“%@”已不存在，未能恢复卡片。", cardTitle(for: node)))
+                continue
+            }
+            restoredItems.append(item)
+        }
+        guard !restoredItems.isEmpty else { return result }
+
+        workspace.panX = snapshot.panX
+        workspace.panY = snapshot.panY
+        workspace.zoom = snapshot.zoom
+        for item in restoredItems {
+            let idx = max(0, min(item.index, workspace.nodes.count))
+            workspace.nodes.insert(item.node, at: idx)
+            // 关闭动画尚未结束就撤销时可能残留旧视图，先回收再重建
+            if let old = nodeViews[item.node.id] {
+                old.removeFromSuperview()
+                nodeViews.removeValue(forKey: item.node.id)
+            }
+            minimizedIcons[item.node.id]?.removeFromSuperview()
+            minimizedIcons.removeValue(forKey: item.node.id)
+        }
+        syncNodeRelations()
+        let currentIDs = Set(workspace.nodes.map(\.id))
+        selectedNodeIDs = snapshot.selectedNodeIDs.intersection(currentIDs)
+        if let focused = snapshot.focusedNodeID, currentIDs.contains(focused) {
+            focusedNodeID = focused
+            focusedCollectionID = nil
+        } else if let focusedCollection = snapshot.focusedCollectionID {
+            focusedCollectionID = focusedCollection
+            focusedNodeID = nil
+        }
+        for item in restoredItems { makeNodeView(for: item.node) }
+        relayout()
+        let targetFrames = currentTargetFrames()
+        let visibleRestored = restoredItems.filter { !$0.node.minimized }
+        for item in visibleRestored {
+            guard let view = nodeViews[item.node.id] else { continue }
+            let target = view.frame
+            let side = max(24, min(target.width, target.height) * 0.18)
+            view.frame = NSRect(x: target.midX - side / 2, y: target.midY - side / 2,
+                                width: side, height: side)
+            view.alphaValue = 0
+            view.isHidden = false
+        }
+        if let primary = visibleRestored.first?.node.id {
+            startAnimation(to: targetFrames, duration: 0.36, primaryID: primary,
+                           primaryEase: .spring, glideEase: .easeOutCubic)
+        }
+        syncSelectionVisuals()
+        delegate?.canvasViewDidChange(self)
+        delegate?.canvasViewStatusPathDidChange(self)
+        onDirty?()
+
+        let count = restoredItems.count
+        if count == 1 {
+            showToast(L10n.fmt("已恢复“%@”", cardTitle(for: restoredItems[0].node)))
+        } else {
+            showToast(L10n.fmt("已恢复 %@ 张卡片", String(count)))
+        }
+        return result
+    }
+
+    /// 重做关闭：只关闭快照中的原卡片，不再压入新的撤销记录
+    private func redoClosedCards(_ snapshot: ClosedCardsSnapshot) -> UndoResult {
+        let ids = Set(snapshot.items.map { $0.node.id }).intersection(Set(workspace.nodes.map(\.id)))
+        guard !ids.isEmpty else { return UndoResult() }
+        closeCards(rootIDs: ids, includeDescendants: false, registerUndo: false)
+        return UndoResult()
     }
 
     /// 关闭卡片完全收起后将视口回正：按当前可见卡片的整体水平范围居中，消除一侧被裁切、另一侧留大片空白的情况；
@@ -2089,6 +2295,64 @@ final class CanvasView: NSView, NodeViewDelegate {
         workspace.panX = Double((bounds.width - trailingOverlayInset) / 2 - logicalMidX)
         workspace.panY = Double(bounds.height / 2 - logicalMidY)
         relayout()
+        onDirty?()
+    }
+
+    /// 归一化磁盘路径：去除末尾斜杠（根目录除外）
+    private func normalizedFS(_ path: String) -> String {
+        var result = (path as NSString).standardizingPath
+        while result.count > 1 && result.hasSuffix("/") { result.removeLast() }
+        return result
+    }
+
+    /// 沿当前展示路径，取得从点击目录到其末端目录的完整目录链（展示为文件时取所在目录）
+    private func directoryChain(from target: String, along displayed: String) -> [String] {
+        let shown = normalizedFS(displayed)
+        var isDir: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: shown, isDirectory: &isDir)
+        let endFolder = exists && isDir.boolValue ? shown : (shown as NSString).deletingLastPathComponent
+        let base = target == "/" ? "/" : target + "/"
+        guard endFolder == target || endFolder.hasPrefix(base) else { return [target] }
+        var chain: [String] = []
+        var cursor = endFolder
+        while true {
+            chain.append(cursor)
+            if cursor == target { break }
+            let parent = (cursor as NSString).deletingLastPathComponent
+            if parent == cursor { break }
+            cursor = parent
+        }
+        return chain.reversed()
+    }
+
+    /// 点击状态栏路径中的文件夹：已有卡片则聚焦；尚未展示则沿当前展示路径补全其上级目录卡片后聚焦
+    func focus(onPathSegment rawTarget: String, along rawDisplayed: String) {
+        let target = normalizedFS(rawTarget)
+        var targetIsDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: target, isDirectory: &targetIsDir), targetIsDir.boolValue else { return }
+        if maximizedNodeID != nil { restoreMaximized(animated: false) }
+        let chain = directoryChain(from: target, along: rawDisplayed)
+        var previousID: UUID?
+        var targetID: UUID?
+        for path in chain {
+            if let existing = workspace.nodes.first(where: { !$0.isSearchCard && normalizedFS($0.path) == path }) {
+                previousID = existing.id
+                if path == target { targetID = existing.id }
+                continue
+            }
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { continue }
+            let added = addNode(at: path, parentID: previousID, focusNew: false)
+            previousID = added.id
+            if path == target { targetID = added.id }
+        }
+        // 按磁盘层级重新串起父子关系，使补全的目录卡片与既有下级卡片连成一条分枝
+        syncNodeRelations()
+        guard let id = targetID, workspace.nodes.contains(where: { $0.id == id }) else { return }
+        let minimized = workspace.nodes.first(where: { $0.id == id })?.minimized ?? false
+        focus(on: id)
+        if minimized { restoreMinimized(nodeID: id) }
+        delegate?.canvasViewDidChange(self)
         onDirty?()
     }
 
@@ -2235,28 +2499,34 @@ final class CanvasView: NSView, NodeViewDelegate {
         let ids = selectedNodeIDs
         guard !ids.isEmpty else { return }
         if maximizedNodeID != nil { restoreMaximized(animated: false) }
-        var froms: [UUID: NSRect] = [:]
+        var targets: [UUID] = []
+        var targetSet: Set<UUID> = []
         for id in ids {
+            for target in minimizeTargetIDs(for: id) where targetSet.insert(target).inserted {
+                targets.append(target)
+            }
+        }
+        var froms: [UUID: NSRect] = [:]
+        for id in targets {
             if let view = nodeViews[id], !view.isHidden { froms[id] = view.frame }
         }
-        for i in workspace.nodes.indices where ids.contains(workspace.nodes[i].id) {
+        for i in workspace.nodes.indices where targetSet.contains(workspace.nodes[i].id) {
             workspace.nodes[i].minimized = true
         }
         clearCardSelection()
         relayout()
-        for (id, from) in froms { animateMinimize(nodeID: id, from: from) }
+        for id in targets {
+            if let from = froms[id] { animateMinimize(nodeID: id, from: from) }
+        }
         delegate?.canvasViewDidChange(self)
         onDirty?()
     }
 
     func closeSelectedCards() {
-        let ids = Array(selectedNodeIDs)
+        let ids = selectedNodeIDs
         guard !ids.isEmpty else { return }
-        if maximizedNodeID != nil { restoreMaximized(animated: false) }
-        clearCardSelection()
-        for id in ids { removeNode(id) }
-        delegate?.canvasViewDidChange(self)
-        onDirty?()
+        // 整批合并为一条撤销记录，选中状态在关闭前由快照保留
+        closeCards(rootIDs: ids, includeDescendants: true, registerUndo: true)
     }
 
     func applyBranchColorToSelected(_ colorIndex: Int) {
@@ -3183,16 +3453,33 @@ extension CanvasView: CollectionCardDelegate {
         }
     }
 
-    private func showToast(_ text: String) {
+    private func showToast(_ text: String, actionTitle: String? = nil, duration: TimeInterval = 2.2,
+                           onAction: (() -> Void)? = nil) {
         toastView.text = text
+        toastView.actionTitle = actionTitle
+        toastView.onAction = onAction
         toastView.colors = colors
+        let width = toastView.preferredWidth(for: text, actionTitle: actionTitle)
         toastView.isHidden = false
-        toastView.frame = NSRect(x: (bounds.width - 340) / 2, y: bounds.height - 62,
-                                 width: 340, height: 34)
+        toastView.frame = NSRect(x: (bounds.width - width) / 2, y: bounds.height - 62,
+                                 width: width, height: 34)
+        toastView.needsDisplay = true
+        toastView.window?.invalidateCursorRects(for: toastView)
         toastTimer?.invalidate()
-        toastTimer = Timer.scheduledTimer(withTimeInterval: 2.2, repeats: false) { [weak self] _ in
+        toastTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
             self?.toastView.isHidden = true
+            self?.toastView.onAction = nil
         }
+    }
+
+    /// 撤销栈变化时收起带操作按钮的关闭提示，避免提示条上的「撤销」指向了后面的操作
+    func dismissActionToast() {
+        guard toastView.hasAction else { return }
+        toastTimer?.invalidate()
+        toastTimer = nil
+        toastView.isHidden = true
+        toastView.onAction = nil
+        toastView.actionTitle = nil
     }
 
     func collectionCardNote(for id: UUID) -> (text: String, colorHex: String) {
@@ -3718,14 +4005,36 @@ private extension CanvasView {
     }
 }
 
-/// 选集引用变动后的轻量提示条，两秒后自动隐去
+/// 选集引用变动、关闭卡片撤销等轻量提示条；带操作按钮时可点击执行，超时自动隐去
 final class ToastBannerView: NSView {
     var text: String = ""
+    var actionTitle: String?
+    var onAction: (() -> Void)?
     var colors: ThemeColors = Formatters.colorForTheme(.dark, palette: .paper, style: .classic)
+    private var actionRect: NSRect = .zero
+    var hasAction: Bool { actionTitle != nil }
 
     override var isFlipped: Bool { true }
 
+    private var textAttributes: [NSAttributedString.Key: Any] {
+        [.font: AppFonts.font(11.5, weight: .medium), .foregroundColor: colors.primary]
+    }
+
+    private var actionAttributes: [NSAttributedString.Key: Any] {
+        [.font: AppFonts.font(11.5, weight: .semibold), .foregroundColor: Palette.color(0)]
+    }
+
+    func preferredWidth(for text: String, actionTitle: String?) -> CGFloat {
+        let textW = (text as NSString).size(withAttributes: textAttributes).width
+        if let actionTitle {
+            let actionW = (actionTitle as NSString).size(withAttributes: actionAttributes).width
+            return max(120, 16 + ceil(textW) + 10 + ceil(actionW) + 14)
+        }
+        return max(120, 16 + ceil(textW) + 16)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
+        actionRect = .zero
         let r = bounds.insetBy(dx: 0.5, dy: 0.5)
         let pill = NSBezierPath(roundedRect: r, xRadius: r.height / 2, yRadius: r.height / 2)
         colors.cardHeader.withAlphaComponent(0.97).setFill()
@@ -3733,14 +4042,29 @@ final class ToastBannerView: NSView {
         capsuleBorderColor(for: colors, strong: false).setStroke()
         pill.lineWidth = 1
         pill.stroke()
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: AppFonts.font(11.5, weight: .medium),
-            .foregroundColor: colors.primary
-        ]
         let ns = text as NSString
-        let sz = ns.size(withAttributes: attrs)
-        ns.draw(at: NSPoint(x: (bounds.width - sz.width) / 2, y: (bounds.height - sz.height) / 2),
-                withAttributes: attrs)
+        let sz = ns.size(withAttributes: textAttributes)
+        ns.draw(at: NSPoint(x: 16, y: (bounds.height - sz.height) / 2), withAttributes: textAttributes)
+        guard let actionTitle else { return }
+        let ans = actionTitle as NSString
+        let asz = ans.size(withAttributes: actionAttributes)
+        let hit = NSRect(x: bounds.width - asz.width - 18, y: 3,
+                         width: asz.width + 14, height: bounds.height - 6)
+        actionRect = hit
+        ans.draw(at: NSPoint(x: hit.minX + 7, y: (bounds.height - asz.height) / 2),
+                 withAttributes: actionAttributes)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard hasAction, actionRect.contains(convert(event.locationInWindow, from: nil)) else { return }
+        onAction?()
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if hasAction, actionRect != .zero {
+            addCursorRect(actionRect, cursor: .pointingHand)
+        }
     }
 }
 

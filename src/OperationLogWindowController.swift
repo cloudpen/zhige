@@ -39,11 +39,22 @@ final class OperationLogWindowController: NSWindowController,
             self, selector: #selector(reloadFromNotification),
             name: OperationLog.didChangeNotification, object: nil
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(syncAppearance),
+            name: .zhigeThemeDidChange, object: nil
+        )
+        DistributedNotificationCenter.default.addObserver(
+            self, selector: #selector(syncAppearance),
+            name: NSNotification.Name("AppleInterfaceThemeChangedNotification"), object: nil
+        )
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
+    @objc private func syncAppearance() { ZhigeThemeSync.apply(to: window) }
+
     func show(enabled: Bool) {
+        syncAppearance()
         enableBox.state = enabled ? .on : .off
         reload()
         window?.center()
@@ -56,9 +67,7 @@ final class OperationLogWindowController: NSWindowController,
     }
 
     private func buildContent() -> NSView {
-        let root = FlippedContainerView()
-        root.wantsLayer = true
-        root.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        let root = ThemeWindowBackgroundView()
 
         // 顶部控制条
         let bar = NSView()
