@@ -625,12 +625,15 @@ struct WorkspaceCollection: Codable {
     var checkboxSelection: Bool = true
     /// 最小化与还原是否同时应用到分枝上的所有子卡片（设置 → 画布与快照）
     var minimizeIncludesSubcards: Bool = false
+    /// 卡片最大化时是否托出为独立窗口；关闭则回到画布内最大化（设置 → 画布与快照）
+    var standaloneMaximizeEnabled: Bool = true
 
     enum CodingKeys: String, CodingKey {
         case workspaces, activeIndex, fontSize, sidebarVisible, sidebarItems, logFileOperations
         case autoCardHeight, snapshots, remoteConnections
         case newFileTemplates, newFileNameRule, newFolderNameRule, newFileMenuShowsIcons, newFileMenuExpanded
         case showsHiddenFiles, finderContextMenu, statusBarVisible, checkboxSelection, minimizeIncludesSubcards
+        case standaloneMaximizeEnabled
     }
 
     init() {}
@@ -665,6 +668,7 @@ struct WorkspaceCollection: Codable {
         statusBarVisible = try c.decodeIfPresent(Bool.self, forKey: .statusBarVisible) ?? true
         checkboxSelection = try c.decodeIfPresent(Bool.self, forKey: .checkboxSelection) ?? true
         minimizeIncludesSubcards = try c.decodeIfPresent(Bool.self, forKey: .minimizeIncludesSubcards) ?? false
+        standaloneMaximizeEnabled = try c.decodeIfPresent(Bool.self, forKey: .standaloneMaximizeEnabled) ?? true
     }
 }
 

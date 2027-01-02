@@ -3,6 +3,20 @@ import QuickLook
 import QuickLookUI
 import UniformTypeIdentifiers
 
+// MARK: - 文件拖拽剪贴板公共载荷
+
+extension NSPasteboardItem {
+    /// 填充文件拖拽所需的完整类型集合：
+    /// - fileURL：现代文件引用（Finder、本应用内部）
+    /// - NSFilenamesPboardType：旧式文件名数组——Dock 废纸篓等系统投放点以此识别文件拖拽
+    /// - string：纯路径（拖入终端窗口可直接得到路径）
+    func fillFileDragPayload(url: URL) {
+        setString(url.absoluteString, forType: .fileURL)
+        setPropertyList([url.path], forType: NSPasteboard.PasteboardType("NSFilenamesPboardType"))
+        setString(url.path, forType: .string)
+    }
+}
+
 protocol FileListViewDelegate: AnyObject {
     func fileListView(_ view: FileListView, didOpenFolder url: URL, from nodeID: UUID)
     func fileListView(_ view: FileListView, didOpenArchive url: URL, from nodeID: UUID)
@@ -495,6 +509,8 @@ final class FileListTableView: NSTableView {
     var onPaste: (() -> Void)?
     var onRename: (() -> Void)?
     var onDragEnd: (() -> Void)?
+    /// 拖入 Dock 废纸篓等删除型投放点：系统回传 .delete 后，由拖拽源自行把文件移入废纸篓
+    var onDragTrash: (([URL]) -> Void)?
     /// 普通点击行后回调（行号，-1 表示空白处），供复选框多选模型同步聚焦行
     var onMouseDownRow: ((Int, NSEvent.ModifierFlags) -> Void)?
     var onRightMouseDownRow: ((Int) -> Void)?
@@ -513,16 +529,23 @@ final class FileListTableView: NSTableView {
     private var dragOriginRow: Int = -1
     private var dragInitialSelection: IndexSet = []
     private var customDragStarted = false
+    /// 当前拖拽会话携带的文件 URL（会话结束时据此处理 .delete 投放）
+    private var activeDragURLs: [URL] = []
 
     override func mouseDown(with event: NSEvent) {
-        isTrackingMouseDown = true
-        super.mouseDown(with: event)
-        isTrackingMouseDown = false
+        // 拖拽起点必须在 super.mouseDown 之前记录：
+        // super.mouseDown 内部的事件跟踪循环会阻塞到 mouseUp 才返回，期间到达的
+        // mouseDragged 依赖此处预置的起点才能启动拖拽会话；事后补记为时已晚。
         dragStartWindow = event.locationInWindow
         dragOriginRow = row(at: convert(event.locationInWindow, from: nil))
         dragInitialSelection = selectedRowIndexes
         customDragStarted = false
-        onMouseDownRow?(dragOriginRow, event.modifierFlags)
+        activeDragURLs = []
+        let originRow = dragOriginRow
+        isTrackingMouseDown = true
+        super.mouseDown(with: event)
+        isTrackingMouseDown = false
+        onMouseDownRow?(originRow, event.modifierFlags)
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -536,6 +559,10 @@ final class FileListTableView: NSTableView {
         let provider = dataSource as? FileListView
         let items = rows.compactMap { provider?.draggingItem(forRow: $0) }
         guard !items.isEmpty else { return }
+        activeDragURLs = rows.compactMap { row in
+            guard let provider, row >= 0, row < provider.entries.count else { return nil }
+            return provider.entries[row].url
+        }
         onDragActiveChanged?(true)
         beginDraggingSession(with: items, event: event, source: self)
     }
@@ -550,14 +577,21 @@ final class FileListTableView: NSTableView {
 
     override func draggingSession(_ session: NSDraggingSession,
                                   sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
-        [.move, .copy]
+        // .delete：允许拖入 Dock 废纸篓等删除型投放点
+        [.move, .copy, .delete]
     }
 
     override func draggingSession(_ session: NSDraggingSession,
                                   endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        let dragged = activeDragURLs
+        activeDragURLs = []
         customDragStarted = false
         dragHoverHandler?(false)
         onDragEnd?()
+        if operation.contains(.delete), !dragged.isEmpty {
+            // Dock 废纸篓只回传删除意图，落盘由拖拽源完成（与 Finder 同构）
+            onDragTrash?(dragged)
+        }
         onDragActiveChanged?(false)
     }
 
@@ -915,6 +949,9 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             self?.setDropTargetRow(-1)
             self?.onDragHover?(false)
             self?.onDropPreviewEnd?()
+        }
+        tableView.onDragTrash = { [weak self] urls in
+            self?.trashDraggedItems(urls)
         }
         let menu = NSMenu()
         menu.delegate = self
@@ -1386,9 +1423,7 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     func pasteboardItem(forRow row: Int) -> NSPasteboardItem? {
         guard row >= 0, row < entries.count else { return nil }
         let item = NSPasteboardItem()
-        item.setString(entries[row].url.absoluteString, forType: .fileURL)
-        // 同时提供纯路径，拖入终端窗口可直接得到路径，拖入 Dock / Finder 仍走 fileURL
-        item.setString(entries[row].url.path, forType: .string)
+        item.fillFileDragPayload(url: entries[row].url)
         item.setString(nodeID.uuidString, forType: internalDragType)
         return item
     }
@@ -1952,6 +1987,16 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         let ok = Store.shared.trash(urls)
         reload()
         if !ok { showError("无法移到废纸篓".localized, "部分项目未能删除，请检查文件权限。".localized) }
+    }
+
+    /// 拖入 Dock 废纸篓后由拖拽源完成落盘：复用统一废纸篓通道（含撤销记录与进度提示）
+    private func trashDraggedItems(_ urls: [URL]) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !urls.isEmpty else { return }
+            let ok = Store.shared.trash(urls)
+            self.reload()
+            if !ok { self.showError("无法移到废纸篓".localized, "部分项目未能删除，请检查文件权限。".localized) }
+        }
     }
 
     @objc private func copyPath() {

@@ -252,6 +252,8 @@ final class CanvasView: NSView, NodeViewDelegate {
     }
     /// 最小化与还原是否同时应用到分枝上所有子卡片（设置 → 画布与快照）
     var minimizeIncludesSubcardsEnabled: Bool = false
+    /// 卡片最大化是否托出为独立窗口（设置 → 画布与快照，默认开启）；关闭则使用画布内最大化
+    private(set) var standaloneMaximizeEnabled: Bool = true
     private var lastFitScreenHeight: CGFloat = 0
     /// 右侧浮层（便签抽屉）覆盖的宽度：定位与带入视口时将其视为不可用区域，避免卡片落在抽屉下方
     var trailingOverlayInset: CGFloat = 0
@@ -340,6 +342,14 @@ final class CanvasView: NSView, NodeViewDelegate {
     private var animationTimer: Timer?
     private var maximizedNodeID: UUID?
     private var maximizeSavedFrame: NSRect?
+    /// 目录卡片「最大化 = 托出为独立窗口」模式的运行态：卡片仍在工作区中，视图暂时寄宿于独立窗口
+    private var standaloneMaximized = false
+    private var standaloneWindowController: StandaloneCardWindowController?
+    private var standaloneSavedLogicalFrame: NSRect = .zero
+    private var standaloneSavedMainWindowFrame: NSRect?
+    /// 独立窗口内的目录导航历史（后退/前进用）
+    private var standaloneNavURLs: [URL] = []
+    private var standaloneNavIndex: Int = 0
     private let dimOverlay = CanvasDimOverlay()
     /// 选集来源关系：平时不画引用线，选中条目并主动展开时才浮现
     private var selectedCollectionItem: (collectionID: UUID, item: CollectionItem)?
@@ -843,6 +853,7 @@ final class CanvasView: NSView, NodeViewDelegate {
         let compact = false
         for node in workspace.nodes {
             guard let view = nodeViews[node.id] else { continue }
+            if standaloneMaximized && node.id == maximizedNodeID { continue }
             view.isHidden = node.minimized
             view.alphaValue = 1
             view.zoomScale = zoom
@@ -854,7 +865,7 @@ final class CanvasView: NSView, NodeViewDelegate {
         }
         syncMinimizedIcons()
         syncOpenBranchColors()
-        if let mid = maximizedNodeID, let mv = nodeViews[mid] {
+        if let mid = maximizedNodeID, !standaloneMaximized, let mv = nodeViews[mid] {
             if mv.superview !== self { addSubview(mv) }
             mv.frame = maximizedFrame()
             mv.alphaValue = 1
@@ -1222,7 +1233,7 @@ final class CanvasView: NSView, NodeViewDelegate {
         syncTrashCapsuleFrame()
         if !dimOverlay.isDescendant(of: self) { return }
         dimOverlay.frame = bounds
-        if let mid = maximizedNodeID, let mv = nodeViews[mid], !cardAnimations.keys.contains(mid) {
+        if let mid = maximizedNodeID, !standaloneMaximized, let mv = nodeViews[mid], !cardAnimations.keys.contains(mid) {
             mv.frame = maximizedFrame()
         }
     }
@@ -1243,6 +1254,12 @@ final class CanvasView: NSView, NodeViewDelegate {
     private func maximize(nodeID: UUID) {
         guard let view = nodeViews[nodeID] else { return }
         if maximizedNodeID == nodeID { return }
+        // 目录卡片最大化：开启「托出为独立窗口」时托出为类似 Finder 的独立窗口，主窗口隐藏
+        if standaloneMaximizeEnabled && !view.isSearchCard && !view.isArchiveCard {
+            maximizeStandalone(nodeID: nodeID, view: view)
+            return
+        }
+        // 搜索卡与压缩包卡，或关闭独立窗口选项时：使用画布内最大化（遮罩 + 满幅卡片）
         setFocused(nodeID: nodeID, collectionID: nil)
         for idx in workspace.collections.indices where workspace.collections[idx].maximized {
             workspace.collections[idx].maximized = false
@@ -1280,6 +1297,10 @@ final class CanvasView: NSView, NodeViewDelegate {
     }
 
     func restoreMaximized(animated: Bool = true) {
+        if standaloneMaximized {
+            restoreStandalone()
+            return
+        }
         guard let mid = maximizedNodeID, let view = nodeViews[mid] else { return }
         let currentScreen = view.frame
         maximizedNodeID = nil
@@ -1321,6 +1342,196 @@ final class CanvasView: NSView, NodeViewDelegate {
 
     func nodeViewDidRequestMaximize(_ view: NodeView) { maximize(nodeID: view.nodeID) }
     func nodeViewDidRequestRestore(_ view: NodeView) { restoreMaximized() }
+
+    /// 切换「最大化托出为独立窗口」选项：关闭时若正处于独立窗口，先还原回画布
+    func setStandaloneMaximizeEnabled(_ on: Bool) {
+        standaloneMaximizeEnabled = on
+        if !on && standaloneMaximized { restoreMaximized() }
+    }
+
+    // MARK: - 目录卡片独立窗口最大化 / 还原
+
+    /// 将目录卡片托出为独立窗口：记住卡片在画布中的逻辑帧，主窗口隐藏，
+    /// 独立窗口从卡片屏幕位置过渡到适配尺寸；关闭窗口即还原回画布
+    private func maximizeStandalone(nodeID: UUID, view: NodeView) {
+        guard let win = view.window ?? self.window else { return }
+        guard let screen = win.screen ?? NSScreen.main else { return }
+        setFocused(nodeID: nodeID, collectionID: nil)
+        for idx in workspace.collections.indices where workspace.collections[idx].maximized {
+            workspace.collections[idx].maximized = false
+        }
+        if maximizedNodeID != nil { restoreMaximized(animated: false) }
+        syncCollectionCards()
+        cancelAnimations()
+        standaloneSavedLogicalFrame = view.frame
+        maximizedNodeID = nodeID
+        standaloneMaximized = true
+        view.isMaximized = true
+        view.zoomScale = 1
+        view.standaloneWindowMode = true
+        let visible = screen.visibleFrame
+        let cardScreen = win.convertToScreen(view.convert(view.bounds, to: nil))
+        let target = standaloneFrame(for: cardScreen, in: visible)
+        standaloneSavedMainWindowFrame = win.frame
+        let controller = StandaloneCardWindowController(card: view,
+                                                        from: cardScreen,
+                                                        to: target,
+                                                        animate: !reduceMotion)
+        controller.onRequestRestore = { [weak self] in self?.restoreMaximized() }
+        wireStandaloneChrome(view: view)
+        standaloneNavURLs = [view.nodeURL]
+        standaloneNavIndex = 0
+        standaloneWindowController = controller
+        controller.present()
+        syncStandaloneChrome()
+        win.orderOut(nil)
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+    }
+
+    /// 独立窗口目标帧：从卡片屏幕帧出发，钳制到合理尺寸并完整落在可视区内
+    private func standaloneFrame(for cardRect: NSRect, in visible: NSRect) -> NSRect {
+        let w = max(640, min(max(cardRect.width, 640), visible.width - 48))
+        let h = max(430, min(max(cardRect.height, 430), visible.height - 48))
+        var x = cardRect.isEmpty ? visible.midX - w / 2 : cardRect.origin.x
+        var y = cardRect.isEmpty ? visible.midY - h / 2 : cardRect.maxY - h
+        x = max(visible.minX + 12, min(x, visible.maxX - w - 12))
+        y = max(visible.minY + 12, min(y, visible.maxY - h - 12))
+        return NSRect(x: x, y: y, width: w, height: h)
+    }
+
+    /// 独立窗口还原：卡片送回画布原位，主窗口重新显示
+    private func restoreStandalone() {
+        guard let mid = maximizedNodeID, let view = nodeViews[mid] else { return }
+        clearStandaloneChrome(view: view)
+        maximizedNodeID = nil
+        standaloneMaximized = false
+        let controller = standaloneWindowController
+        standaloneWindowController = nil
+        controller?.tearDown()
+        view.isMaximized = false
+        view.standaloneWindowMode = false
+        cardStage.addSubview(view)
+        // 回画布后恢复显式坐标定位（独立窗口内由约束布局）
+        view.translatesAutoresizingMaskIntoConstraints = true
+        view.setLogicalFrame(standaloneSavedLogicalFrame)
+        view.zoomScale = zoom
+        // 独立窗口内可能已导航至子目录；还原画布时回到模型登记的原始目录
+        if let node = workspace.nodes.first(where: { $0.id == mid }),
+           node.path != view.nodeURL.path, !view.isSearchCard {
+            view.updateNodeURL(URL(fileURLWithPath: node.path))
+        }
+        standaloneSavedLogicalFrame = .zero
+        if let frame = standaloneSavedMainWindowFrame {
+            standaloneSavedMainWindowFrame = nil
+            self.window?.setFrame(frame, display: false)
+        }
+        self.window?.makeKeyAndOrderFront(nil)
+        controller?.dismiss()
+        relayout()
+        delegate?.canvasViewDidChange(self)
+        onDirty?()
+    }
+
+    // MARK: - 独立窗口快捷按钮栏与状态栏联动
+
+    /// 接线：快捷按钮栏的后退/前进/撤销/重做，以及状态栏与按钮态的刷新钩子
+    private func wireStandaloneChrome(view: NodeView) {
+        view.toolbar.onBack = { [weak self] in self?.standaloneNavigate(delta: -1) }
+        view.toolbar.onForward = { [weak self] in self?.standaloneNavigate(delta: 1) }
+        view.toolbar.onUp = { [weak self] in self?.standaloneNavigateUp() }
+        view.toolbar.onToggleHidden = {
+            // 与主窗口「显示隐藏文件」共用同一工作区设置，由主窗口控制器执行并刷新全部卡片
+            NotificationCenter.default.post(name: .zhigeHiddenFilesToggleRequested, object: nil)
+        }
+        view.toolbar.onUndo = { [weak self] in self?.standaloneRequestUndo() }
+        view.toolbar.onRedo = { [weak self] in self?.standaloneRequestRedo() }
+        view.toolbar.onTogglePreview = { [weak self] in self?.standaloneTogglePreview() }
+        view.onSelectionChanged = { [weak self] in self?.syncStandaloneChrome() }
+        view.onContentChanged = { [weak self] in self?.syncStandaloneChrome() }
+        view.onHeaderDoubleClick = { [weak self] in self?.standaloneWindowController?.toggleZoom() }
+    }
+
+    /// 还原回画布前摘除钩子，避免残留闭包持有画布
+    private func clearStandaloneChrome(view: NodeView) {
+        view.toolbar.onBack = nil
+        view.toolbar.onForward = nil
+        view.toolbar.onUp = nil
+        view.toolbar.onToggleHidden = nil
+        view.toolbar.onUndo = nil
+        view.toolbar.onRedo = nil
+        view.toolbar.onTogglePreview = nil
+        view.onSelectionChanged = nil
+        view.onContentChanged = nil
+        view.onHeaderDoubleClick = nil
+        standaloneNavURLs = []
+        standaloneNavIndex = 0
+    }
+
+    /// 独立窗口内后退/前进：沿导航历史切换卡片目录并同步标题、状态栏与按钮态
+    private func standaloneNavigate(delta: Int) {
+        guard standaloneMaximized, let mid = maximizedNodeID, let view = nodeViews[mid] else { return }
+        let target = standaloneNavIndex + delta
+        guard standaloneNavURLs.indices.contains(target) else { return }
+        standaloneNavIndex = target
+        let url = standaloneNavURLs[target]
+        view.updateNodeURL(url)
+        standaloneWindowController?.navigate(to: url)
+        syncStandaloneChrome()
+    }
+
+    /// 独立窗口内进入父目录：作为一次新导航记入历史，供后退/前进往返
+    private func standaloneNavigateUp() {
+        guard standaloneMaximized, let mid = maximizedNodeID, let view = nodeViews[mid] else { return }
+        guard standaloneNavURLs.indices.contains(standaloneNavIndex) else { return }
+        let current = standaloneNavURLs[standaloneNavIndex]
+        let parent = current.deletingLastPathComponent()
+        guard parent.path != current.path else { return }   // 已到根卷
+        if standaloneNavIndex < standaloneNavURLs.count - 1 {
+            standaloneNavURLs.removeSubrange((standaloneNavIndex + 1)...)
+        }
+        standaloneNavURLs.append(parent)
+        standaloneNavIndex = standaloneNavURLs.count - 1
+        view.updateNodeURL(parent)
+        standaloneWindowController?.navigate(to: parent)
+        syncStandaloneChrome()
+    }
+
+    /// 快捷按钮栏的撤销/重做：交由主窗口控制器执行统一撤销栈操作（与「编辑」菜单同一实现）
+    private func standaloneRequestUndo() {
+        NotificationCenter.default.post(name: .zhigeUndoRequested, object: nil)
+        DispatchQueue.main.async { [weak self] in self?.syncStandaloneChrome() }
+    }
+
+    private func standaloneRequestRedo() {
+        NotificationCenter.default.post(name: .zhigeRedoRequested, object: nil)
+        DispatchQueue.main.async { [weak self] in self?.syncStandaloneChrome() }
+    }
+
+    /// 独立窗口预览开关：切换右侧预览面板并同步按钮高亮与面板内容
+    private func standaloneTogglePreview() {
+        standaloneWindowController?.togglePreview()
+        syncStandaloneChrome()
+    }
+
+    /// 同步独立窗口的按钮可用状态与状态栏内容
+    private func syncStandaloneChrome() {
+        guard standaloneMaximized, let mid = maximizedNodeID, let view = nodeViews[mid] else { return }
+        let canGoUp: Bool = {
+            guard standaloneNavURLs.indices.contains(standaloneNavIndex) else { return false }
+            let current = standaloneNavURLs[standaloneNavIndex]
+            return current.deletingLastPathComponent().path != current.path
+        }()
+        view.toolbar.updateState(back: standaloneNavIndex > 0,
+                                 forward: standaloneNavIndex < standaloneNavURLs.count - 1,
+                                 up: canGoUp,
+                                 undo: UndoStack.shared.canUndo,
+                                 redo: UndoStack.shared.canRedo,
+                                 hiddenOn: Store.shared.showsHiddenFiles,
+                                 previewOn: standaloneWindowController?.isPreviewVisible ?? false)
+        standaloneWindowController?.refreshStatusBar()
+        standaloneWindowController?.refreshPreviewPanel()
+    }
 
     // MARK: - 卡片开合动画与分支配色同步
 
@@ -3076,6 +3287,19 @@ final class CanvasView: NSView, NodeViewDelegate {
     func nodeViewDidClose(_ view: NodeView) { removeNode(view.nodeID) }
 
     func nodeView(_ view: NodeView, didOpenFolder url: URL) {
+        // 独立窗口中的目录卡片：双击子文件夹在窗口内直接进入（类 Finder 导航），不在画布开新卡
+        if standaloneMaximized, view.nodeID == maximizedNodeID, !view.isSearchCard {
+            // 导航历史：截断前进分支后入栈，供快捷按钮栏后退/前进
+            if standaloneNavIndex < standaloneNavURLs.count - 1 {
+                standaloneNavURLs.removeSubrange((standaloneNavIndex + 1)...)
+            }
+            standaloneNavURLs.append(url)
+            standaloneNavIndex = standaloneNavURLs.count - 1
+            view.updateNodeURL(url)
+            standaloneWindowController?.navigate(to: url)
+            syncStandaloneChrome()
+            return
+        }
         // 从搜索结果卡片打开的文件夹独立成卡，不建立父子连线
         addNode(at: url.path, parentID: view.isSearchCard ? nil : view.nodeID)
     }

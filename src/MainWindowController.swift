@@ -86,6 +86,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
     private var sideWidthConstraint: NSLayoutConstraint?
     private var sidebarMenuItem: NSMenuItem?
     private var statusBarMenuItem: NSMenuItem?
+    private var undoRequestObserver: NSObjectProtocol?
+    private var redoRequestObserver: NSObjectProtocol?
+    private var hiddenFilesRequestObserver: NSObjectProtocol?
     private var statusBarHeightConstraint: NSLayoutConstraint?
     private var statusBarMouseMonitor: Any?
     private var notesDrawer: CardNotesDrawer?
@@ -134,6 +137,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         canvas.autoCardHeightEnabled = loaded.autoCardHeight
         canvas.checkboxSelectionEnabled = loaded.checkboxSelection
         canvas.minimizeIncludesSubcardsEnabled = loaded.minimizeIncludesSubcards
+        canvas.setStandaloneMaximizeEnabled(loaded.standaloneMaximizeEnabled)
         self.canvas = canvas
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1400, height: 860),
@@ -216,6 +220,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
         if let observer = appearanceObserver { DistributedNotificationCenter.default.removeObserver(observer) }
         for observer in volumeObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         if let observer = remoteStatusObserver { NotificationCenter.default.removeObserver(observer) }
+        if let observer = undoRequestObserver { NotificationCenter.default.removeObserver(observer) }
+        if let observer = redoRequestObserver { NotificationCenter.default.removeObserver(observer) }
+        if let observer = hiddenFilesRequestObserver { NotificationCenter.default.removeObserver(observer) }
     }
 
     /// 点击任意卡片时切换状态栏的“当前卡片”；点击后的选中项由下一轮事件循环再刷新
@@ -248,6 +255,23 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, CanvasVi
             forName: .remoteConnectionChanged, object: nil, queue: .main
         ) { [weak self] _ in
             self?.refreshSidebar()
+        }
+        // 卡片独立窗口的快捷按钮栏触发撤销/重做：与「编辑」菜单共用同一实现
+        undoRequestObserver = NotificationCenter.default.addObserver(
+            forName: .zhigeUndoRequested, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.undoFileOperation()
+        }
+        redoRequestObserver = NotificationCenter.default.addObserver(
+            forName: .zhigeRedoRequested, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.redoFileOperation()
+        }
+        // 独立窗口快捷按钮栏触发的显示/隐藏文件切换：与「视图」菜单、工具栏按钮同一实现
+        hiddenFilesRequestObserver = NotificationCenter.default.addObserver(
+            forName: .zhigeHiddenFilesToggleRequested, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.toggleHiddenFiles()
         }
     }
 
@@ -2482,6 +2506,12 @@ extension MainWindowController: SettingsHost {
     func settingsSetMinimizeIncludesSubcards(_ on: Bool) {
         collection.minimizeIncludesSubcards = on
         canvas.minimizeIncludesSubcardsEnabled = on
+        persist()
+    }
+
+    func settingsSetStandaloneMaximizeEnabled(_ on: Bool) {
+        collection.standaloneMaximizeEnabled = on
+        canvas.setStandaloneMaximizeEnabled(on)
         persist()
     }
 

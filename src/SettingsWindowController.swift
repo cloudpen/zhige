@@ -21,6 +21,7 @@ protocol SettingsHost: AnyObject {
     func settingsSetTintSubfolders(_ on: Bool)
     func settingsSetAutoCardHeight(_ on: Bool)
     func settingsSetMinimizeIncludesSubcards(_ on: Bool)
+    func settingsSetStandaloneMaximizeEnabled(_ on: Bool)
     func settingsSetSidebarVisible(_ on: Bool)
     func settingsSetLayoutMode(_ raw: String)
     func settingsSetLogFileOperations(_ on: Bool)
@@ -376,6 +377,16 @@ final class SettingsWindowController: NSWindowController {
         minimizeHint.font = AppFonts.font(11)
         minimizeHint.textColor = .secondaryLabelColor
         stack.addArrangedSubview(minimizeHint)
+
+        stack.addArrangedSubview(sectionTitle("卡片最大化".localized))
+        stack.addArrangedSubview(checkRow("最大化时托出为独立窗口".localized,
+                                          on: host.settingsCollection.standaloneMaximizeEnabled) { on in
+            host.settingsSetStandaloneMaximizeEnabled(on)
+        })
+        let maximizeHint = NSTextField(wrappingLabelWithString: "开启后，点击目录卡片的最大化按钮时，卡片会托出为类似 Finder 的独立窗口（含快捷按钮栏、底部状态栏与预览面板）。关闭时仍使用画布内最大化，仅在画布上放大当前卡片。搜索卡与压缩包卡始终在画布内最大化。".localized)
+        maximizeHint.font = AppFonts.font(11)
+        maximizeHint.textColor = .secondaryLabelColor
+        stack.addArrangedSubview(maximizeHint)
 
         stack.addArrangedSubview(sectionTitle("画布快照"))
         stack.addArrangedSubview(actionButton("保存当前快照…".localized) {

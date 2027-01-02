@@ -35,6 +35,8 @@ final class CardHeaderView: NSView {
     weak var owner: NodeView?
     private var dragStart: NSPoint?
     private var dragActive = false
+    /// 独立窗口模式：卡片自带窗口按钮隐藏，由宿主窗口原生红绿灯接管；按下标题栏改为移动窗口
+    private var standaloneWindowMode = false
     private let closeButton = NSButton()
     private var maximizeButton = NSButton()
     private var restoreButton = NSButton()
@@ -286,6 +288,16 @@ final class CardHeaderView: NSView {
         didSet { pinButton.contentTintColor = pinned ? NSColor.controlAccentColor : (owner?.colors.secondary ?? .secondaryLabelColor) }
     }
 
+    /// 独立窗口模式：隐藏卡片自带的关闭／最小化／最大化／还原按钮，原生红绿灯顶替其位
+    func setStandaloneWindowMode(_ on: Bool) {
+        standaloneWindowMode = on
+        closeButton.isHidden = on
+        minimizeButton.isHidden = on
+        maximizeButton.isHidden = on
+        restoreButton.isHidden = on
+        if !on { updateMaximizeState(owner?.isMaximized ?? false) }
+    }
+
     func updateSearchCardState(_ isSearchCard: Bool, pinned: Bool) {
         refreshButton.isHidden = !isSearchCard
         pinButton.isHidden = !isSearchCard
@@ -316,12 +328,22 @@ final class CardHeaderView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        if standaloneWindowMode {
+            // 独立窗口：双击标题栏在最大化与还原间切换，单击按下则拖动窗口
+            if event.clickCount == 2 {
+                owner?.onHeaderDoubleClick?()
+            } else {
+                owner?.window?.performDrag(with: event)
+            }
+            return
+        }
         dragStart = event.locationInWindow
         dragActive = false
         // 明确消费按下事件，避免窗口背景拖动机制接管
     }
 
     override func mouseDragged(with event: NSEvent) {
+        guard !standaloneWindowMode else { return }
         guard let start = dragStart, let owner = owner else { return }
         let cur = event.locationInWindow
         if !dragActive {
@@ -336,6 +358,7 @@ final class CardHeaderView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        guard !standaloneWindowMode else { return }
         if dragActive, let owner = owner {
             owner.delegate?.nodeViewDidEndDrag(owner)
         }
@@ -471,11 +494,19 @@ final class NodeView: NSView, FileListViewDelegate {
     var nodeURL: URL
     var branchColor: NSColor
     var header: CardHeaderView!
+    /// 快捷按钮栏（后退/前进/撤销/重做），仅独立窗口模式下显示
+    let toolbar = CardToolbarView()
+    /// 独立窗口模式下的状态联动钩子：选中变化 / 列表内容变化时由画布刷新窗口状态栏与按钮态
+    var onSelectionChanged: (() -> Void)?
+    var onContentChanged: (() -> Void)?
+    /// 独立窗口模式下双击标题栏（由 CardHeaderView 触发）
+    var onHeaderDoubleClick: (() -> Void)?
     let fileList: FileListView
     let noteBar = CardNoteBarView()
     /// 圆角裁剪蒙版：保留阴影（masksToBounds = false）的同时，裁掉标题栏与列表在四角溢出的方形白角
     private let cornerMask = CAShapeLayer()
     private var noteBarHeightConstraint: NSLayoutConstraint?
+    private var toolbarHeightConstraint: NSLayoutConstraint?
     var colors: ThemeColors
     var style: AppearanceStyle = .classic
     var compact: Bool = false
@@ -507,6 +538,27 @@ final class NodeView: NSView, FileListViewDelegate {
         didSet {
             header?.updateMaximizeState(isMaximized)
             resizeHandle.isHidden = compact || isMaximized
+        }
+    }
+    /// 独立窗口模式：卡片被托出为独立窗口后，隐藏卡片自带窗口按钮、抹平圆角与阴影以贴合窗口轮廓
+    var standaloneWindowMode: Bool = false {
+        didSet {
+            guard standaloneWindowMode != oldValue else { return }
+            header?.setStandaloneWindowMode(standaloneWindowMode)
+            resizeHandle.isHidden = compact || isMaximized || standaloneWindowMode
+            toolbar.isHidden = !standaloneWindowMode
+            toolbarHeightConstraint?.constant = standaloneWindowMode ? CardToolbarView.height : 0
+            if standaloneWindowMode {
+                layer?.mask = nil
+                layer?.cornerRadius = 0
+                layer?.shadowOpacity = 0
+                layer?.shadowRadius = 0
+                layer?.borderWidth = 0
+            } else {
+                layer?.mask = cornerMask
+                applyTheme(colors: colors, style: style, compact: compact,
+                           sortField: fileList.sortField, ascending: fileList.sortAscending)
+            }
         }
     }
     var itemCount: Int = 0
@@ -597,6 +649,7 @@ final class NodeView: NSView, FileListViewDelegate {
             self.delegate?.nodeViewDidRequestEditNote(self)
         }
         addSubview(header)
+        addSubview(toolbar)
         addSubview(noteBar)
         addSubview(fileList)
         addSubview(resizeHandle)
@@ -605,12 +658,19 @@ final class NodeView: NSView, FileListViewDelegate {
         addSubview(dropPreview)
         let noteHeight = noteBar.heightAnchor.constraint(equalToConstant: 0)
         noteBarHeightConstraint = noteHeight
+        toolbar.isHidden = true
+        let toolbarHeight = toolbar.heightAnchor.constraint(equalToConstant: 0)
+        toolbarHeightConstraint = toolbarHeight
         NSLayoutConstraint.activate([
             header.topAnchor.constraint(equalTo: topAnchor),
             header.leadingAnchor.constraint(equalTo: leadingAnchor),
             header.trailingAnchor.constraint(equalTo: trailingAnchor),
             header.heightAnchor.constraint(equalToConstant: 36),
-            fileList.topAnchor.constraint(equalTo: header.bottomAnchor),
+            toolbar.topAnchor.constraint(equalTo: header.bottomAnchor),
+            toolbar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            toolbar.trailingAnchor.constraint(equalTo: trailingAnchor),
+            toolbarHeight,
+            fileList.topAnchor.constraint(equalTo: toolbar.bottomAnchor),
             fileList.leadingAnchor.constraint(equalTo: leadingAnchor),
             fileList.trailingAnchor.constraint(equalTo: trailingAnchor),
             fileList.bottomAnchor.constraint(equalTo: noteBar.topAnchor),
@@ -625,7 +685,7 @@ final class NodeView: NSView, FileListViewDelegate {
         ])
         dropPreviewWidth = dropPreview.widthAnchor.constraint(equalToConstant: 160)
         NSLayoutConstraint.activate([
-            dropPreview.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 8),
+            dropPreview.topAnchor.constraint(equalTo: fileList.topAnchor, constant: 8),
             dropPreview.centerXAnchor.constraint(equalTo: centerXAnchor),
             dropPreview.heightAnchor.constraint(equalToConstant: 26),
             dropPreviewWidth
@@ -709,6 +769,7 @@ final class NodeView: NSView, FileListViewDelegate {
         layer?.shadowOffset = NSSize(width: 0, height: style == .crisp ? -2 : -3)
         updateCornerMask()
         header.updateButtonColors(colors.secondary)
+        toolbar.colors = colors
         header.updateSearchCardState(isSearchCard, pinned: isPinned)
         header.needsDisplay = true
         syncFilterButton()
@@ -823,6 +884,7 @@ final class NodeView: NSView, FileListViewDelegate {
         nodeURL = url
         fileList.directoryURL = url
         fileList.reload()
+        header?.needsDisplay = true
     }
 
     // MARK: - 缩略图视图与文件标记
@@ -935,6 +997,7 @@ final class NodeView: NSView, FileListViewDelegate {
     func fileListViewDidChange(_ view: FileListView) {
         itemCount = view.entries.count
         header.needsDisplay = true
+        onContentChanged?()
         delegate?.nodeViewDidChange(self)
     }
 
@@ -943,6 +1006,7 @@ final class NodeView: NSView, FileListViewDelegate {
     }
 
     func fileListView(_ view: FileListView, didSelect urls: [URL]) {
+        onSelectionChanged?()
         delegate?.nodeView(self, didSelect: urls)
     }
 

@@ -15,9 +15,9 @@
     <key>CFBundlePackageType</key>
     <string>XPC!</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.6.4</string>
+    <string>2.7.0</string>
     <key>CFBundleVersion</key>
-    <string>32</string>
+    <string>34</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleSupportedPlatforms</key>

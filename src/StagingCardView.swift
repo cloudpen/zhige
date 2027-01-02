@@ -163,6 +163,9 @@ final class StagingCardView: NSView,
         tableView.addTableColumn(column)
         tableView.columnAutoresizingStyle = .noColumnAutoresizing
         tableView.owner = self
+        tableView.onDragTrash = { [weak self] urls in
+            self?.trashDraggedItems(urls)
+        }
         tableView.dataSource = self
         tableView.delegate = self
         tableView.headerView = nil
@@ -176,6 +179,7 @@ final class StagingCardView: NSView,
         tableView.menu?.delegate = self
         tableView.registerForDraggedTypes([stagingDragType])
         tableView.setDraggingSourceOperationMask(.move, forLocal: true)
+        tableView.setDraggingSourceOperationMask([.move, .delete], forLocal: false)
         tableView.target = self
         tableView.doubleAction = #selector(revealSelectedInFinder)
 
@@ -429,8 +433,7 @@ final class StagingCardView: NSView,
         guard row < items.count else { return nil }
         let item = items[row]
         let pbItem = NSPasteboardItem()
-        pbItem.setString(item.url.absoluteString, forType: .fileURL)
-        pbItem.setString(item.sourcePath, forType: .string)
+        pbItem.fillFileDragPayload(url: item.url)
         return pbItem
     }
 
@@ -444,16 +447,42 @@ final class StagingCardView: NSView,
     func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession,
                    endedAt screenPoint: NSPoint, operation: NSDragOperation) {
         draggingIDs.removeAll()
-        if operation == .move, let pb = session.draggingPasteboard.string(forType: stagingDragType) {
-            let ids = pb.split(separator: ",").compactMap { UUID(uuidString: String($0)) }
+        guard let pb = session.draggingPasteboard.string(forType: stagingDragType) else { return }
+        let ids = pb.split(separator: ",").compactMap { UUID(uuidString: String($0)) }
+        if operation.contains(.delete) {
+            // 拖入 Dock 废纸篓：源文件实际移入系统废纸篓，再清出暂存
+            trashDraggedItems(items.filter { ids.contains($0.id) }.map(\.url))
+            return
+        }
+        // .move：拖到目录完成移动
+        if operation == .move {
             let before = items.count
             items.removeAll { ids.contains($0.id) }
             if items.count != before { delegate?.stagingCardDidChange(self) }
         }
     }
 
+    /// 拖入 Dock 废纸篓：将暂存项对应的源文件移入系统废纸篓并清出暂存列表
+    func trashDraggedItems(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            // 仍留在暂存列表且磁盘上存在的条目才执行，避免重复回调误伤
+            let live = urls.filter { url in
+                self.items.contains { $0.sourcePath == url.path }
+                    && FileManager.default.fileExists(atPath: url.path)
+            }
+            guard !live.isEmpty else { return }
+            _ = Store.shared.trash(live)
+            let paths = Set(live.map(\.path))
+            let before = self.items.count
+            self.items.removeAll { paths.contains($0.sourcePath) }
+            if self.items.count != before { self.delegate?.stagingCardDidChange(self) }
+        }
+    }
+
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
-        .move
+        [.move, .delete]
     }
 
     // MARK: - 右键菜单
@@ -535,17 +564,23 @@ final class StagingCardView: NSView,
 private final class StagingTableView: NSTableView {
     weak var owner: StagingCardView?
     var onDragActiveChanged: ((Bool) -> Void)?
+    /// 拖入 Dock 废纸篓等删除型投放点后回调（携带本次拖拽的源文件 URL）
+    var onDragTrash: (([URL]) -> Void)?
     private var dragStart: NSPoint?
     private var originRow = -1
     private var initialSelection = IndexSet()
     private var started = false
+    private var draggedURLs: [URL] = []
 
     override func mouseDown(with event: NSEvent) {
-        super.mouseDown(with: event)
+        // 起点须在 super 之前记录：super.mouseDown 的事件跟踪循环阻塞到 mouseUp，
+        // 期间的 mouseDragged 依赖此处预置的起点才能启动拖拽会话
         dragStart = event.locationInWindow
         originRow = row(at: convert(event.locationInWindow, from: nil))
         initialSelection = selectedRowIndexes
         started = false
+        draggedURLs = []
+        super.mouseDown(with: event)
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -558,14 +593,14 @@ private final class StagingTableView: NSTableView {
             guard row < owner.items.count else { return nil }
             let item = owner.items[row]
             let pb = NSPasteboardItem()
-            pb.setString(item.url.absoluteString, forType: .fileURL)
-            pb.setString(item.sourcePath, forType: .string)
+            pb.fillFileDragPayload(url: item.url)
             let di = NSDraggingItem(pasteboardWriter: pb)
             let image = NSWorkspace.shared.icon(forFile: item.sourcePath)
             di.setDraggingFrame(NSRect(x: 0, y: 0, width: 32, height: 32), contents: image)
             return di
         }
         guard !items.isEmpty else { return }
+        draggedURLs = rows.compactMap { $0 < owner.items.count ? owner.items[$0].url : nil }
         owner.draggingIDs = rows.compactMap { $0 < owner.items.count ? owner.items[$0].id : nil }
         onDragActiveChanged?(true)
         beginDraggingSession(with: items, event: event, source: self)
@@ -581,7 +616,13 @@ private final class StagingTableView: NSTableView {
 
     override func draggingSession(_ session: NSDraggingSession,
                                   endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        let urls = draggedURLs
+        draggedURLs = []
         onDragActiveChanged?(false)
+        if operation.contains(.delete), !urls.isEmpty {
+            // Dock 废纸篓只回传删除意图，移入废纸篓由拖拽源完成
+            onDragTrash?(urls)
+        }
     }
 
     override func draggingSession(_ session: NSDraggingSession,
@@ -590,7 +631,8 @@ private final class StagingTableView: NSTableView {
             session.draggingPasteboard.setString(owner.draggingIDs.map(\.uuidString).joined(separator: ","),
                                                  forType: stagingDragType)
         }
-        return .move
+        // .delete：允许拖入 Dock 废纸篓等删除型投放点
+        return [.move, .delete]
     }
 }
 
